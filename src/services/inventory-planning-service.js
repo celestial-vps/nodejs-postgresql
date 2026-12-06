@@ -1,0 +1,669 @@
+import { randomUUID } from 'node:crypto';
+import { Op, QueryTypes } from 'sequelize';
+import { sequelize } from '../config/database.js';
+import {
+  InventoryBalance,
+  InventoryLot,
+  InventoryLocation,
+  InventoryPutawayTask,
+  InventoryReservation,
+  InventorySerial,
+  InventoryWarehouse,
+  Product,
+  RawMaterial
+} from '../config/models.js';
+import { AppError } from '../utils/errors.js';
+import { inventoryService } from './inventory-service.js';
+
+const itemKey = (itemType, itemId) => itemType === 'product'
+  ? { itemType, productId: itemId, rawMaterialId: null }
+  : { itemType, productId: null, rawMaterialId: itemId };
+
+export function createInventoryPlanningService({
+  db = sequelize,
+  inventory = inventoryService,
+  models = {
+    InventoryBalance,
+    InventoryLot,
+    InventoryLot,
+    InventoryLocation,
+    InventoryPutawayTask,
+    InventoryReservation,
+    InventorySerial,
+    InventoryWarehouse,
+    Product,
+    RawMaterial
+  },
+  idGenerator = randomUUID
+} = {}) {
+  const reservationIncludes = [
+    { model: models.Product, as: 'product', attributes: ['id', 'sku', 'name', 'unit'], required: false },
+    { model: models.RawMaterial, as: 'rawMaterial', attributes: ['id', 'sku', 'name', 'unit'], required: false },
+    {
+      model: models.InventoryLocation,
+      as: 'location',
+      attributes: ['id', 'code', 'name', 'warehouseId'],
+      include: [{ model: models.InventoryWarehouse, as: 'warehouse', attributes: ['id', 'code', 'name'] }]
+    }
+  ];
+
+  const putawayIncludes = [
+    { model: models.Product, as: 'product', attributes: ['id', 'sku', 'name', 'unit'], required: false },
+    { model: models.RawMaterial, as: 'rawMaterial', attributes: ['id', 'sku', 'name', 'unit'], required: false },
+    { model: models.InventoryLocation, as: 'sourceLocation', attributes: ['id', 'code', 'name'] },
+    { model: models.InventoryLocation, as: 'binLocation', attributes: ['id', 'code', 'name'] }
+  ];
+
+  async function getBalance(itemType, itemId, locationId, transaction, lock = false) {
+    const key = itemKey(itemType, itemId);
+    const [balance] = await models.InventoryBalance.findOrCreate({
+      where: { ...key, locationId },
+      defaults: { ...key, locationId, onHand: '0', reserved: '0', averageCost: '0' },
+      transaction
+    });
+    if (lock) await balance.reload({ transaction, lock: transaction.LOCK.UPDATE });
+    return balance;
+  }
+
+  return {
+    async forecast({ page = 1, limit = 20, search = '', warehouseId, periodDays = 90, leadTimeDays = 14, safetyDays = 7 }) {
+      const warehouseFilter = warehouseId ? 'AND w.id = :warehouseId' : '';
+      const searchFilter = search
+        ? 'AND (item_name ILIKE :search OR sku ILIKE :search)'
+        : '';
+      const rows = await db.query(
+        `WITH stock AS (
+           SELECT b.item_type, b.product_id, b.raw_material_id, l.warehouse_id,
+                  SUM(b.on_hand)::numeric AS on_hand,
+                  SUM(b.reserved)::numeric AS reserved
+           FROM inventory_balances b
+           JOIN inventory_locations l ON l.id = b.location_id
+           JOIN inventory_warehouses w ON w.id = l.warehouse_id
+           WHERE w.active = true ${warehouseFilter}
+           GROUP BY b.item_type, b.product_id, b.raw_material_id, l.warehouse_id
+         ), demand AS (
+           SELECT m.item_type, m.product_id, m.raw_material_id, l.warehouse_id,
+                  SUM(-m.quantity_delta)::numeric AS sold_quantity
+           FROM inventory_movements m
+           JOIN inventory_events e ON e.id = m.event_id AND e.event_type = 'sale'
+           JOIN sales s ON s.id::text = e.reference AND s.status = 'done'
+           JOIN inventory_locations l ON l.id = m.location_id
+           JOIN inventory_warehouses w ON w.id = l.warehouse_id
+           WHERE e.occurred_at >= CURRENT_DATE - (:periodDays * INTERVAL '1 day')
+             AND e.occurred_at < CURRENT_DATE + INTERVAL '1 day'
+             AND w.active = true ${warehouseFilter}
+           GROUP BY m.item_type, m.product_id, m.raw_material_id, l.warehouse_id
+         ), item_rows AS (
+           SELECT s.item_type AS \"itemType\",
+                  COALESCE(s.product_id, s.raw_material_id) AS \"itemId\",
+                  COALESCE(p.name, rm.name) AS item_name,
+                  COALESCE(p.sku, rm.sku) AS sku,
+                  COALESCE(p.unit, rm.unit) AS unit,
+                  w.id AS \"warehouseId\", w.name AS \"warehouseName\",
+                  s.on_hand AS \"onHand\", s.reserved,
+                  (s.on_hand - s.reserved)::numeric AS available,
+                  COALESCE(d.sold_quantity, 0)::numeric AS \"soldQuantity\",
+                  (COALESCE(d.sold_quantity, 0) / :periodDays)::numeric AS \"averageDailyDemand\",
+                  ((COALESCE(d.sold_quantity, 0) / :periodDays) * (:leadTimeDays + :safetyDays))::numeric AS \"targetStock\",
+                  GREATEST(((COALESCE(d.sold_quantity, 0) / :periodDays) * (:leadTimeDays + :safetyDays))
+                    - (s.on_hand - s.reserved), 0)::numeric AS \"suggestedQuantity\"
+           FROM stock s
+           JOIN inventory_warehouses w ON w.id = s.warehouse_id
+           LEFT JOIN demand d ON d.item_type = s.item_type
+             AND d.product_id IS NOT DISTINCT FROM s.product_id
+             AND d.raw_material_id IS NOT DISTINCT FROM s.raw_material_id
+             AND d.warehouse_id = s.warehouse_id
+           LEFT JOIN products p ON s.item_type = 'product' AND p.id = s.product_id
+           LEFT JOIN raw_materials rm ON s.item_type = 'raw-material' AND rm.id = s.raw_material_id
+           WHERE (p.active = true OR rm.active = true)
+         ), filtered AS (
+           SELECT * FROM item_rows WHERE true ${searchFilter}
+         ), totals AS (
+           SELECT COUNT(*)::integer AS total FROM filtered
+         ), page_rows AS (
+           SELECT * FROM filtered ORDER BY \"warehouseName\", item_name, sku
+           LIMIT :limit OFFSET :offset
+         )
+         SELECT totals.total, page_rows.*
+         FROM totals LEFT JOIN page_rows ON true
+         ORDER BY page_rows.\"warehouseName\", page_rows.item_name, page_rows.sku`,
+        {
+          replacements: {
+            page,
+            limit,
+            offset: (page - 1) * limit,
+            periodDays,
+            leadTimeDays,
+            safetyDays,
+            ...(warehouseId ? { warehouseId } : {}),
+            ...(search ? { search: `%${search.replace(/[\\%_]/g, '\\$&')}%` } : {})
+          },
+          type: QueryTypes.SELECT
+        }
+      );
+      const total = Number(rows[0]?.total ?? 0);
+      return {
+        data: rows.filter((row) => row.itemId).map((row) => ({
+          itemType: row.itemType,
+          itemId: row.itemId,
+          itemName: row.item_name,
+          sku: row.sku,
+          unit: row.unit,
+          warehouseId: row.warehouseId,
+          warehouseName: row.warehouseName,
+          onHand: Number(row.onHand),
+          reserved: Number(row.reserved),
+          available: Number(row.available),
+          soldQuantity: Number(row.soldQuantity),
+          averageDailyDemand: Number(row.averageDailyDemand),
+          targetStock: Number(row.targetStock),
+          suggestedQuantity: Number(row.suggestedQuantity)
+        })),
+        assumptions: { periodDays, leadTimeDays, safetyDays },
+        pagination: { page, limit, total }
+      };
+    },
+
+    async supplierScorecards({ days = 90, page = 1, limit = 20, search = '' } = {}) {
+      const searchFilter = search ? 'AND v.name ILIKE :search' : '';
+      const rows = await db.query(
+        `WITH order_lines AS (
+           SELECT po.id, po.vendor_id, po.order_date, po.expected_date, po.status,
+                  COALESCE(SUM(pol.ordered_quantity), 0)::numeric AS ordered_quantity,
+                  COALESCE(SUM(pol.received_quantity), 0)::numeric AS received_quantity
+           FROM purchase_orders po
+           LEFT JOIN purchase_order_lines pol ON pol.purchase_order_id = po.id
+           WHERE po.order_date >= CURRENT_DATE - (:days * INTERVAL '1 day')
+           GROUP BY po.id
+         ), receipt_dates AS (
+           SELECT r.purchase_order_id, MAX(r.received_date) AS last_received_date
+           FROM purchase_order_receipts r
+           GROUP BY r.purchase_order_id
+         ), return_metrics AS (
+           SELECT sr.vendor_id, COALESCE(SUM(srl.quantity), 0)::numeric AS return_quantity,
+                  COUNT(DISTINCT sr.id)::integer AS return_count
+           FROM supplier_returns sr
+           JOIN supplier_return_lines srl ON srl.supplier_return_id = sr.id
+           WHERE sr.created_at >= CURRENT_DATE - (:days * INTERVAL '1 day')
+             AND sr.status IN ('accepted', 'credited')
+           GROUP BY sr.vendor_id
+         ), supplier_orders AS (
+           SELECT ol.vendor_id,
+                  COUNT(*) FILTER (WHERE ol.status IN ('ordered', 'partially_received', 'received'))::integer AS order_count,
+                  COALESCE(SUM(ol.ordered_quantity) FILTER (
+                    WHERE ol.status IN ('ordered', 'partially_received', 'received')
+                  ), 0)::numeric AS ordered_quantity,
+                  COALESCE(SUM(ol.received_quantity) FILTER (
+                    WHERE ol.status IN ('ordered', 'partially_received', 'received')
+                  ), 0)::numeric AS received_quantity,
+                  COUNT(*) FILTER (
+                    WHERE ol.status = 'received' AND ol.expected_date IS NOT NULL
+                      AND rd.last_received_date <= ol.expected_date
+                  )::integer AS on_time_orders,
+                  COUNT(*) FILTER (
+                    WHERE ol.status = 'received' AND ol.expected_date IS NOT NULL
+                  )::integer AS scheduled_received_orders,
+                  AVG(rd.last_received_date - ol.order_date)
+                    FILTER (WHERE ol.status = 'received' AND rd.last_received_date IS NOT NULL) AS average_lead_days
+           FROM order_lines ol
+           LEFT JOIN receipt_dates rd ON rd.purchase_order_id = ol.id
+           GROUP BY ol.vendor_id
+         ), score_rows AS (
+           SELECT v.id AS \"vendorId\", v.name AS \"vendorName\",
+                  COALESCE(so.order_count, 0)::integer AS \"orderCount\",
+                  COALESCE(so.ordered_quantity, 0)::numeric AS \"orderedQuantity\",
+                  COALESCE(so.received_quantity, 0)::numeric AS \"receivedQuantity\",
+                  CASE WHEN COALESCE(so.ordered_quantity, 0) > 0
+                    THEN LEAST(100, so.received_quantity / so.ordered_quantity * 100) ELSE 0 END::numeric AS \"fulfillmentRate\",
+                  CASE WHEN COALESCE(so.scheduled_received_orders, 0) > 0
+                    THEN so.on_time_orders::numeric / so.scheduled_received_orders * 100 ELSE 0 END::numeric AS \"onTimeRate\",
+                  COALESCE(so.average_lead_days, 0)::numeric AS \"averageLeadDays\",
+                  COALESCE(sr.return_count, 0)::integer AS \"returnCount\",
+                  COALESCE(sr.return_quantity, 0)::numeric AS \"returnQuantity\",
+                  CASE WHEN COALESCE(so.received_quantity, 0) > 0
+                    THEN LEAST(100, COALESCE(sr.return_quantity, 0) / so.received_quantity * 100) ELSE 0 END::numeric AS \"returnRate\"
+           FROM vendors v
+           LEFT JOIN supplier_orders so ON so.vendor_id = v.id
+           LEFT JOIN return_metrics sr ON sr.vendor_id = v.id
+           WHERE v.active = true ${searchFilter}
+         ), filtered AS (
+           SELECT *, CASE WHEN \"orderCount\" > 0 THEN (
+             (\"fulfillmentRate\" * 0.4) +
+             (\"onTimeRate\" * 0.4) +
+             ((100 - LEAST(\"returnRate\", 100)) * 0.2)
+           )::numeric ELSE 0::numeric END AS score
+           FROM score_rows
+         ), totals AS (SELECT COUNT(*)::integer AS total FROM filtered),
+         page_rows AS (
+           SELECT * FROM filtered ORDER BY score DESC, \"vendorName\"
+           LIMIT :limit OFFSET :offset
+         )
+         SELECT totals.total, page_rows.* FROM totals
+         LEFT JOIN page_rows ON true ORDER BY page_rows.score DESC, page_rows.\"vendorName\"`,
+        {
+          replacements: {
+            days,
+            limit,
+            offset: (page - 1) * limit,
+            ...(search ? { search: `%${search.replace(/[\\%_]/g, '\\$&')}%` } : {})
+          },
+          type: QueryTypes.SELECT
+        }
+      );
+      return {
+        data: rows.filter((row) => row.vendorId).map((row) => ({
+          vendorId: row.vendorId,
+          vendorName: row.vendorName,
+          orderCount: Number(row.orderCount),
+          orderedQuantity: Number(row.orderedQuantity),
+          receivedQuantity: Number(row.receivedQuantity),
+          fulfillmentRate: Number(row.fulfillmentRate),
+          onTimeRate: Number(row.onTimeRate),
+          averageLeadDays: Number(row.averageLeadDays),
+          returnCount: Number(row.returnCount),
+          returnQuantity: Number(row.returnQuantity),
+          returnRate: Number(row.returnRate),
+          score: Number(row.score)
+        })),
+        periodDays: days,
+        pagination: { page, limit, total: Number(rows[0]?.total ?? 0) }
+      };
+    },
+
+    async auditReport({ from, to, page = 1, limit = 20, eventType = 'all', search = '' }) {
+      const eventFilter = eventType === 'all' ? '' : 'AND e.event_type = :eventType';
+      const searchFilter = search
+        ? 'AND (COALESCE(p.name, rm.name) ILIKE :search OR COALESCE(p.sku, rm.sku) ILIKE :search)'
+        : '';
+      const rows = await db.query(
+        `WITH audit_rows AS (
+           SELECT e.id AS \"eventId\", e.event_type AS \"eventType\", e.reference,
+                  e.occurred_at AS \"occurredAt\", e.notes,
+                  m.item_type AS \"itemType\", COALESCE(m.product_id, m.raw_material_id) AS \"itemId\",
+                  COALESCE(p.name, rm.name) AS \"itemName\", COALESCE(p.sku, rm.sku) AS sku,
+                  l.id AS \"locationId\", l.code AS \"locationCode\", l.name AS \"locationName\",
+                  w.name AS \"warehouseName\", m.quantity_delta AS \"quantityDelta\",
+                  m.unit_cost AS \"unitCost\", m.value_delta AS \"valueDelta\",
+                  u.name AS \"actorName\"
+           FROM inventory_events e
+           JOIN inventory_movements m ON m.event_id = e.id
+           JOIN inventory_locations l ON l.id = m.location_id
+           JOIN inventory_warehouses w ON w.id = l.warehouse_id
+           LEFT JOIN products p ON m.item_type = 'product' AND p.id = m.product_id
+           LEFT JOIN raw_materials rm ON m.item_type = 'raw-material' AND rm.id = m.raw_material_id
+           LEFT JOIN users u ON u.id = e.actor_id
+           WHERE e.occurred_at >= :fromDate::date
+             AND e.occurred_at < (:toDate::date + INTERVAL '1 day')
+             AND e.event_type IN ('adjustment', 'stocktake', 'writeoff', 'transfer', 'receipt')
+             ${eventFilter} ${searchFilter}
+         ), totals AS (
+           SELECT COUNT(*)::integer AS total,
+                  COUNT(DISTINCT \"eventId\")::integer AS \"eventCount\",
+                  COALESCE(SUM(ABS(\"quantityDelta\")), 0)::numeric AS \"absoluteQuantityDelta\",
+                  COALESCE(SUM(ABS(\"valueDelta\")), 0)::numeric AS \"absoluteValueDelta\",
+                  COUNT(*) FILTER (WHERE \"eventType\" = 'stocktake')::integer AS \"stocktakeLineCount\",
+                  COUNT(*) FILTER (WHERE \"eventType\" = 'writeoff')::integer AS \"writeoffLineCount\"
+           FROM audit_rows
+         ), page_rows AS (
+           SELECT * FROM audit_rows ORDER BY \"occurredAt\" DESC, \"eventId\", \"itemName\"
+           LIMIT :limit OFFSET :offset
+         )
+         SELECT totals.*, page_rows.* FROM totals
+         LEFT JOIN page_rows ON true
+         ORDER BY page_rows.\"occurredAt\" DESC, page_rows.\"eventId\", page_rows.\"itemName\"`,
+        {
+          replacements: {
+            fromDate: from,
+            toDate: to,
+            limit,
+            offset: (page - 1) * limit,
+            ...(eventType !== 'all' ? { eventType } : {}),
+            ...(search ? { search: `%${search.replace(/[\\%_]/g, '\\$&')}%` } : {})
+          },
+          type: QueryTypes.SELECT
+        }
+      );
+      const summary = rows[0] ?? {};
+      return {
+        from,
+        to,
+        summary: {
+          eventCount: Number(summary.eventCount ?? 0),
+          absoluteQuantityDelta: Number(summary.absoluteQuantityDelta ?? 0),
+          absoluteValueDelta: Number(summary.absoluteValueDelta ?? 0),
+          stocktakeLineCount: Number(summary.stocktakeLineCount ?? 0),
+          writeoffLineCount: Number(summary.writeoffLineCount ?? 0)
+        },
+        data: rows.filter((row) => row.eventId).map((row) => ({
+          eventId: row.eventId,
+          eventType: row.eventType,
+          reference: row.reference,
+          occurredAt: row.occurredAt,
+          notes: row.notes,
+          itemType: row.itemType,
+          itemId: row.itemId,
+          itemName: row.itemName,
+          sku: row.sku,
+          locationId: row.locationId,
+          locationCode: row.locationCode,
+          locationName: row.locationName,
+          warehouseName: row.warehouseName,
+          quantityDelta: Number(row.quantityDelta),
+          unitCost: Number(row.unitCost),
+          valueDelta: Number(row.valueDelta),
+          actorName: row.actorName
+        })),
+        pagination: { page, limit, total: Number(summary.total ?? 0) }
+      };
+    },
+
+    async listReservations({ page = 1, limit = 20, status = 'all' } = {}) {
+      const result = await models.InventoryReservation.findAndCountAll({
+        where: status === 'all' ? {} : { status },
+        include: reservationIncludes,
+        order: [['createdAt', 'DESC']],
+        limit,
+        offset: (page - 1) * limit,
+        distinct: true
+      });
+      return { data: result.rows, pagination: { page, limit, total: result.count } };
+    },
+
+    async createReservation(input, actorId) {
+      return db.transaction(async (transaction) => {
+        const Item = input.itemType === 'product' ? models.Product : models.RawMaterial;
+        const item = await Item.findByPk(input.itemId, { transaction, lock: transaction.LOCK.UPDATE });
+        if (!item?.active) throw new AppError(404, 'INVENTORY_ITEM_NOT_FOUND', 'Barang tidak ditemukan atau nonaktif');
+        const location = await models.InventoryLocation.findByPk(input.locationId, {
+          include: [{ model: models.InventoryWarehouse, as: 'warehouse' }],
+          transaction,
+          lock: transaction.LOCK.UPDATE
+        });
+        if (!location?.active || !location.warehouse?.active) {
+          throw new AppError(404, 'INVENTORY_LOCATION_NOT_FOUND', 'Lokasi gudang tidak ditemukan atau nonaktif');
+        }
+        const quantity = Number(input.quantity);
+        const balance = await getBalance(input.itemType, input.itemId, location.id, transaction, true);
+        const available = Number(balance.onHand) - Number(balance.reserved);
+        const serialNumbers = input.serialNumbers ?? [];
+        const submittedSerialNumbers = [...serialNumbers];
+        if (item.trackingMode === 'serial_number' && quantity % 1 !== 0) {
+          throw new AppError(400, 'SERIAL_QUANTITY_INVALID', 'Barang serial harus menggunakan jumlah bulat');
+        }
+        if (item.trackingMode === 'serial_number' &&
+            serialNumbers.length && (quantity % 1 !== 0 || serialNumbers.length !== quantity)) {
+          throw new AppError(400, 'SERIALS_REQUIRED', 'Nomor seri harus sama dengan jumlah reservasi');
+        }
+        if (item.trackingMode !== 'serial_number' && serialNumbers.length) {
+          throw new AppError(400, 'SERIALS_NOT_ALLOWED', 'Nomor seri hanya dapat dimasukkan untuk barang serial');
+        }
+        let serialRows = [];
+        if (item.trackingMode === 'serial_number') {
+          const requestedSerialNumbers = serialNumbers.length
+            ? serialNumbers
+            : (await models.InventorySerial.findAll({
+                where: {
+                  ...itemKey(input.itemType, input.itemId),
+                  locationId: location.id,
+                  status: 'available',
+                  isOnHold: false
+                },
+                order: [['serialNumber', 'ASC']],
+                limit: quantity,
+                transaction,
+                lock: transaction.LOCK.UPDATE
+              })).map((serial) => serial.serialNumber);
+          serialRows = await models.InventorySerial.findAll({
+            where: {
+              ...itemKey(input.itemType, input.itemId),
+              locationId: location.id,
+              status: 'available',
+              isOnHold: false,
+              serialNumber: { [Op.in]: requestedSerialNumbers }
+            },
+            transaction,
+            lock: transaction.LOCK.UPDATE
+          });
+          if (serialRows.length === quantity && await models.InventoryLot.findOne({
+            where: {
+              id: { [Op.in]: serialRows.map((serial) => serial.lotId).filter(Boolean) },
+              isOnHold: true
+            },
+            transaction,
+            lock: transaction.LOCK.UPDATE
+          })) {
+            throw new AppError(409, 'RECALLED_STOCK_BLOCKED', 'Nomor seri dari lot yang ditahan tidak dapat direservasi');
+          }
+          serialNumbers.splice(
+            0,
+            serialNumbers.length,
+            ...(submittedSerialNumbers.length || requestedSerialNumbers.length === quantity ? requestedSerialNumbers : [])
+          );
+        }
+        const allocated = available >= quantity &&
+          (item.trackingMode !== 'serial_number' || serialRows.length === quantity);
+        if (allocated) {
+          await balance.update({ reserved: (Number(balance.reserved) + quantity).toFixed(3) }, { transaction });
+          for (const serial of serialRows) await serial.update({ status: 'reserved' }, { transaction });
+        }
+        return models.InventoryReservation.create({
+          id: idGenerator(),
+          ...itemKey(input.itemType, input.itemId),
+          locationId: location.id,
+          quantity: quantity.toFixed(3),
+          status: allocated ? 'reserved' : 'backordered',
+          serialNumbers: allocated ? serialRows.map((serial) => serial.serialNumber) : serialNumbers,
+          reference: input.reference ?? null,
+          requestedBy: actorId,
+          allocatedAt: allocated ? new Date() : null
+        }, { transaction });
+      });
+    },
+
+    async allocateReservation(id) {
+      return db.transaction(async (transaction) => {
+        const reservation = await models.InventoryReservation.findByPk(id, {
+          transaction,
+          lock: transaction.LOCK.UPDATE
+        });
+        if (!reservation) throw new AppError(404, 'RESERVATION_NOT_FOUND', 'Reservasi tidak ditemukan');
+        if (reservation.status !== 'backordered') {
+          throw new AppError(409, 'RESERVATION_NOT_BACKORDERED', 'Hanya backorder yang dapat dialokasikan');
+        }
+        const itemId = reservation.productId ?? reservation.rawMaterialId;
+        const balance = await getBalance(reservation.itemType, itemId, reservation.locationId, transaction, true);
+        const quantity = Number(reservation.quantity);
+        if (Number(balance.onHand) - Number(balance.reserved) < quantity) {
+          throw new AppError(409, 'INSUFFICIENT_AVAILABLE_STOCK', 'Stok tersedia belum cukup untuk mengalokasikan backorder');
+        }
+        const Item = reservation.itemType === 'product' ? models.Product : models.RawMaterial;
+        const item = await Item.findByPk(itemId, { transaction, lock: transaction.LOCK.UPDATE });
+        let serialRows = [];
+        if (item.trackingMode === 'serial_number') {
+          const serialNumbers = reservation.serialNumbers?.length
+            ? reservation.serialNumbers
+            : (await models.InventorySerial.findAll({
+                where: { ...itemKey(reservation.itemType, itemId), locationId: reservation.locationId, status: 'available', isOnHold: false },
+                order: [['serialNumber', 'ASC']],
+                limit: quantity,
+                transaction,
+                lock: transaction.LOCK.UPDATE
+              })).map((serial) => serial.serialNumber);
+          if (serialNumbers.length !== quantity) {
+            throw new AppError(409, 'RESERVATION_SERIAL_UNAVAILABLE', 'Belum tersedia nomor seri yang cukup untuk reservasi ini');
+          }
+          serialRows = await models.InventorySerial.findAll({
+            where: {
+              ...itemKey(reservation.itemType, itemId),
+              locationId: reservation.locationId,
+              status: 'available',
+              isOnHold: false,
+              serialNumber: { [Op.in]: serialNumbers }
+            },
+            transaction,
+            lock: transaction.LOCK.UPDATE
+          });
+          if (serialRows.length !== quantity) {
+            throw new AppError(409, 'RESERVATION_SERIAL_UNAVAILABLE', 'Nomor seri reservasi tidak tersedia');
+          }
+          if (await models.InventoryLot.findOne({
+            where: {
+              id: { [Op.in]: serialRows.map((serial) => serial.lotId).filter(Boolean) },
+              isOnHold: true
+            },
+            transaction,
+            lock: transaction.LOCK.UPDATE
+          })) {
+            throw new AppError(409, 'RECALLED_STOCK_BLOCKED', 'Nomor seri dari lot yang ditahan tidak dapat direservasi');
+          }
+          for (const serial of serialRows) await serial.update({ status: 'reserved' }, { transaction });
+          await reservation.update({ serialNumbers }, { transaction });
+        }
+        await balance.update({ reserved: (Number(balance.reserved) + quantity).toFixed(3) }, { transaction });
+        await reservation.update({ status: 'reserved', allocatedAt: new Date() }, { transaction });
+        return reservation;
+      });
+    },
+
+    async releaseReservation(id) {
+      return db.transaction(async (transaction) => {
+        const reservation = await models.InventoryReservation.findByPk(id, {
+          transaction,
+          lock: transaction.LOCK.UPDATE
+        });
+        if (!reservation) throw new AppError(404, 'RESERVATION_NOT_FOUND', 'Reservasi tidak ditemukan');
+        if (!['reserved', 'backordered'].includes(reservation.status)) {
+          throw new AppError(409, 'RESERVATION_INVALID_STATE', 'Reservasi checkout atau terpenuhi tidak dapat dilepas');
+        }
+        if (reservation.status === 'reserved') {
+          const itemId = reservation.productId ?? reservation.rawMaterialId;
+          const balance = await getBalance(reservation.itemType, itemId, reservation.locationId, transaction, true);
+          const reserved = Number(balance.reserved) - Number(reservation.quantity);
+          if (reserved < 0) throw new AppError(409, 'RESERVATION_BALANCE_MISMATCH', 'Saldo reservasi inventory tidak konsisten');
+          await balance.update({ reserved: reserved.toFixed(3) }, { transaction });
+          for (const serialNumber of reservation.serialNumbers ?? []) {
+            const serial = await models.InventorySerial.findOne({
+              where: {
+                ...itemKey(reservation.itemType, reservation.productId ?? reservation.rawMaterialId),
+                locationId: reservation.locationId,
+                serialNumber,
+                status: 'reserved'
+              },
+              transaction,
+              lock: transaction.LOCK.UPDATE
+            });
+            if (!serial) throw new AppError(409, 'RESERVATION_SERIAL_MISMATCH', 'Nomor seri reservasi tidak konsisten');
+            await serial.update({ status: 'available' }, { transaction });
+          }
+        }
+        await reservation.update({ status: 'released', releasedAt: new Date() }, { transaction });
+        return reservation;
+      });
+    },
+
+    async listBins({ page = 1, limit = 20, warehouseId } = {}) {
+      const result = await models.InventoryLocation.findAndCountAll({
+        where: { locationType: 'bin', active: true, ...(warehouseId ? { warehouseId } : {}) },
+        include: [
+          { model: models.InventoryWarehouse, as: 'warehouse', attributes: ['id', 'code', 'name'] },
+          { model: models.InventoryLocation, as: 'parentLocation', attributes: ['id', 'code', 'name'], required: false }
+        ],
+        order: [['warehouseId', 'ASC'], ['code', 'ASC']],
+        limit,
+        offset: (page - 1) * limit,
+        distinct: true
+      });
+      return { data: result.rows, pagination: { page, limit, total: result.count } };
+    },
+
+    async createBin(input) {
+      const warehouse = await models.InventoryWarehouse.findByPk(input.warehouseId);
+      if (!warehouse?.active) throw new AppError(404, 'WAREHOUSE_NOT_FOUND', 'Gudang aktif tidak ditemukan');
+      if (input.parentLocationId) {
+        const parent = await models.InventoryLocation.findByPk(input.parentLocationId);
+        if (!parent?.active || parent.warehouseId !== warehouse.id || parent.locationType === 'bin') {
+          throw new AppError(400, 'INVALID_BIN_PARENT', 'Lokasi induk harus aktif dan berada di gudang yang sama');
+        }
+      }
+      return models.InventoryLocation.create({
+        id: idGenerator(),
+        warehouseId: warehouse.id,
+        parentLocationId: input.parentLocationId ?? null,
+        locationType: 'bin',
+        code: input.code,
+        name: input.name
+      });
+    },
+
+    async listPutawayTasks({ page = 1, limit = 20, status = 'all' } = {}) {
+      const result = await models.InventoryPutawayTask.findAndCountAll({
+        where: status === 'all' ? {} : { status },
+        include: putawayIncludes,
+        order: [['createdAt', 'DESC']],
+        limit,
+        offset: (page - 1) * limit,
+        distinct: true
+      });
+      return { data: result.rows, pagination: { page, limit, total: result.count } };
+    },
+
+    async createPutawayTask(input, actorId) {
+      const [source, bin] = await Promise.all([
+        models.InventoryLocation.findByPk(input.fromLocationId, {
+          include: [{ model: models.InventoryWarehouse, as: 'warehouse' }]
+        }),
+        models.InventoryLocation.findByPk(input.binLocationId, {
+          include: [{ model: models.InventoryWarehouse, as: 'warehouse' }]
+        })
+      ]);
+      if (!source?.active || !bin?.active || bin.locationType !== 'bin' ||
+          source.warehouseId !== bin.warehouseId || source.id === bin.id) {
+        throw new AppError(400, 'INVALID_PUTAWAY_LOCATIONS', 'Lokasi asal dan bin tujuan harus aktif pada gudang yang sama');
+      }
+      const Item = input.itemType === 'product' ? models.Product : models.RawMaterial;
+      const item = await Item.findByPk(input.itemId);
+      if (!item?.active) throw new AppError(404, 'INVENTORY_ITEM_NOT_FOUND', 'Barang tidak ditemukan atau nonaktif');
+      const sourceBalance = await models.InventoryBalance.findOne({
+        where: { ...itemKey(input.itemType, input.itemId), locationId: source.id }
+      });
+      if (!sourceBalance || Number(sourceBalance.onHand) - Number(sourceBalance.reserved) < Number(input.quantity)) {
+        throw new AppError(409, 'INSUFFICIENT_AVAILABLE_STOCK', 'Stok tersedia di lokasi asal tidak cukup untuk tugas putaway');
+      }
+      return models.InventoryPutawayTask.create({
+        id: idGenerator(),
+        ...itemKey(input.itemType, input.itemId),
+        fromLocationId: source.id,
+        binLocationId: bin.id,
+        quantity: input.quantity,
+        reference: input.reference ?? null,
+        createdBy: actorId
+      });
+    },
+
+    async completePutawayTask(id, actorId) {
+      return db.transaction(async (transaction) => {
+        const task = await models.InventoryPutawayTask.findByPk(id, {
+          transaction,
+          lock: transaction.LOCK.UPDATE
+        });
+        if (!task) throw new AppError(404, 'PUTAWAY_TASK_NOT_FOUND', 'Tugas putaway tidak ditemukan');
+        if (task.status !== 'pending') throw new AppError(409, 'PUTAWAY_TASK_NOT_PENDING', 'Tugas putaway tidak lagi menunggu');
+        await inventory.transfer({
+          fromLocationId: task.fromLocationId,
+          toLocationId: task.binLocationId,
+          reference: task.reference ?? `PUTAWAY-${task.id}`,
+          notes: 'Inventory putaway',
+          lines: [{
+            itemType: task.itemType,
+            itemId: task.productId ?? task.rawMaterialId,
+            quantity: task.quantity
+          }]
+        }, actorId, transaction);
+        await task.update({ status: 'completed', completedBy: actorId, completedAt: new Date() }, { transaction });
+        return task;
+      });
+    }
+  };
+}
+
+export const inventoryPlanningService = createInventoryPlanningService();

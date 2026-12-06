@@ -1,0 +1,46 @@
+{
+  "name": "retail-pos-api",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "start": "node src/server.js",
+    "dev": "node --watch src/server.js",
+    "test": "node --test",
+    "admin:create": "node scripts/create-admin.js",
+    "db:migrate": "node scripts/migrate.js",
+    "db:seed-roles": "node scripts/seed-roles.js",
+    "db:seed-erp": "node scripts/seed-erp.js",
+    "db:seed-demo": "node scripts/seed-erp.js",
+    "inventory:load-test": "node scripts/inventory-load-runner.js"
+  },
+  "dependencies": {
+    "bcryptjs": "^2.4.3",
+    "cors": "^2.8.5",
+    "dotenv": "^16.4.7",
+    "express": "^4.21.2",
+    "firebase-admin": "^14.5.1",
+    "helmet": "^8.0.0",
+    "ioredis": "^5.4.2",
+    "joi": "^18.3.2",
+    "jsonwebtoken": "^9.0.2",
+    "kafkajs": "^2.2.4",
+    "multer": "^2.5.0",
+    "node-cron": "^4.6.0",
+    "nodemailer": "^10.6.1",
+    "pg": "^8.13.1",
+    "pg-hstore": "^2.3.4",
+    "pino": "^9.6.0",
+    "pino-http": "^10.4.0",
+    "sequelize": "^6.37.5",
+    "socket.io": "^4.8.1"
+  },
+  "overrides": {
+    "sequelize": {
+      "uuid": "^11.1.1"
+    }
+  }
+}

@@ -1,0 +1,20 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: pos-config
+data:
+  NODE_ENV: staging
+  PORT: "3000"
+  LOG_LEVEL: info
+  KAFKA_BROKERS: kafka:9092
+  KAFKA_CLIENT_ID: retail-pos
+  KAFKA_GROUP_ID: retail-pos-payments
+  JWT_ACCESS_TTL: 15m
+  REFRESH_TOKEN_TTL_SECONDS: "2592000"
+  PAYMENT_PROVIDER: mock
+  MOCK_PAYMENT_FAILURE_RATE: "0"
+  OUTBOX_POLL_INTERVAL_MS: "1000"
+  DAILY_REPORT_CRON: "0 21 * * *"
+  DAILY_REPORT_TIMEZONE: Asia/Jakarta
+  UPLOADS_DIR: /app/uploads
+  CORS_ORIGINS: https://pos.example.com

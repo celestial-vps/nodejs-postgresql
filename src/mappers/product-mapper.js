@@ -1,0 +1,20 @@
+export function productCreateMapper(input) {
+  return Object.fromEntries(
+    Object.entries({
+      name: input.name,
+      sku: input.sku,
+      barcode: input.barcode,
+      category: input.category,
+      categoryId: input.categoryId,
+      vendorId: input.vendorId,
+      brand: input.brand,
+      description: input.description,
+      salePrice: input.salePrice,
+      costPrice: input.costPrice,
+      stock: input.stock,
+      minStock: input.minStock,
+      unit: input.unit,
+      active: input.active
+    }).filter(([, value]) => value !== undefined)
+  );
+}

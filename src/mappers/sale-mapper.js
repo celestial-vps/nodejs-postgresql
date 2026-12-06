@@ -1,0 +1,88 @@
+import { fromCents, toCents } from '../utils/money.js';
+
+export function saleCreateMapper({ input, userId, idempotencyKey, requestHash, totals }) {
+  return {
+    sale: {
+      idempotencyKey: idempotencyKey ?? null,
+      requestHash: idempotencyKey ? requestHash : null,
+      userId,
+      customerId: input.customerId ?? null,
+      cashierShiftId: input.cashierShiftId ?? null,
+      channel: input.channel ?? 'in_store',
+      fulfillmentType: input.fulfillment?.type ?? 'counter',
+      fulfillmentDetails: input.fulfillment?.type && input.fulfillment.type !== 'counter'
+        ? {
+            recipientName: input.fulfillment.recipientName ?? null,
+            deliveryAddress: input.fulfillment.address ?? null,
+            pickupLocation: input.fulfillment.pickupLocation ?? null,
+            pickupWindowStart: input.fulfillment.pickupWindowStart ?? null,
+            pickupWindowEnd: input.fulfillment.pickupWindowEnd ?? null,
+            notes: input.fulfillment.notes ?? null
+          }
+        : null,
+      promotionId: input.promotionId ?? null,
+      couponCode: input.couponCode ?? null,
+      loyaltyPointsRedeemed: input.loyaltyPoints ?? 0,
+      ...totals,
+      discountType: input.discount.type,
+      discountValue: input.discount.value,
+      taxRate: input.taxRate,
+      paymentMethod: input.paymentMethod ?? 'cash',
+      customerEmail: input.customerEmail ?? null,
+      customerPhone: input.customerPhone ?? null,
+      customerWhatsappOptIn: input.whatsappOptIn ?? false,
+      status: 'waiting'
+    },
+    event: { amount: totals.total, currency: 'IDR' }
+  };
+}
+
+export function saleItemCreateMapper(
+  items,
+  productsById,
+  costByItemId = new Map(),
+  effectivePrices = new Map(),
+  appliedPromotions = new Map(),
+  appliedPriceRules = new Map()
+) {
+  return items.map((item) => {
+    const product = productsById.get(item.productId);
+    const unitPrice = effectivePrices.get(item.productId) ?? product.salePrice;
+    return {
+      productId: product.id,
+      promotionId: appliedPromotions.get(item.productId)?.id ?? null,
+      priceRuleId: appliedPriceRules.get(item.productId)?.id ?? null,
+      productName: product.name,
+      sku: product.sku,
+      unitPrice,
+      costPrice: costByItemId.get(item.productId) ?? product.costPrice,
+      quantity: item.quantity,
+      lineTotal: fromCents(toCents(unitPrice) * item.quantity)
+    };
+  });
+}
+
+export function saleReceiptMapper(sale) {
+  return {
+    recipient: sale.customerEmail,
+    payload: {
+      saleId: sale.id,
+      paymentStatus: sale.status,
+      failureReason: sale.failureReason,
+      createdAt: sale.createdAt,
+      subtotal: sale.subtotal,
+      discountAmount: sale.discountAmount,
+      taxAmount: sale.taxAmount,
+      total: sale.total,
+      amountPaid: sale.amountPaid,
+      changeDue: sale.changeDue,
+      items: sale.items.map((item) => ({
+        name: item.productName,
+        sku: item.sku,
+        unitPrice: item.unitPrice,
+        quantity: item.quantity,
+        lineTotal: item.lineTotal
+      }))
+    }
+  };
+}

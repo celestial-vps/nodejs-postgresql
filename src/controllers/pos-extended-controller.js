@@ -1,0 +1,115 @@
+import { createSale } from '../services/sale-service.js';
+import { createPosExtendedService } from '../services/pos-extended-service.js';
+import { asyncHandler } from '../utils/async-handler.js';
+import { successResponse } from '../utils/api-response.js';
+
+const pos = createPosExtendedService({ saleCreator: createSale });
+
+export const getCurrentShift = asyncHandler(async (request, response) => {
+  response.json(successResponse(await pos.getCurrentShift(request.user.id)));
+});
+
+export const openShift = asyncHandler(async (request, response) => {
+  response.status(201).json(successResponse(await pos.openShift({
+    userId: request.user.id,
+    ...request.body
+  })));
+});
+
+export const closeShift = asyncHandler(async (request, response) => {
+  response.json(successResponse(await pos.closeShift({
+    id: request.params.id,
+    userId: request.user.id,
+    requester: request.user,
+    ...request.body
+  })));
+});
+
+export const listShifts = asyncHandler(async (request, response) => {
+  response.json(successResponse(await pos.listShifts(request.validatedQuery)));
+});
+
+export const listPromotions = asyncHandler(async (request, response) => {
+  response.json(successResponse(await pos.listPromotions({
+    activeOnly: request.query.activeOnly === 'true'
+  })));
+});
+
+export const listActivePromotions = asyncHandler(async (_request, response) => {
+  response.json(successResponse(await pos.listPromotions({ activeOnly: true })));
+});
+
+export const createPromotion = asyncHandler(async (request, response) => {
+  response.status(201).json(successResponse(await pos.createPromotion(request.body, request.user.id)));
+});
+
+export const getBusinessPolicy = asyncHandler(async (_request, response) => {
+  response.json(successResponse(await pos.getBusinessPolicy()));
+});
+
+export const updateBusinessPolicy = asyncHandler(async (request, response) => {
+  response.json(successResponse(await pos.updateBusinessPolicy(request.body, request.user.id)));
+});
+
+export const listPriceRules = asyncHandler(async (request, response) => {
+  response.json(successResponse(await pos.listPriceRules(request.validatedQuery)));
+});
+
+export const quoteCurrentPrices = asyncHandler(async (request, response) => {
+  response.json(successResponse(await pos.quoteCurrentPrices(request.body)));
+});
+
+export const createPriceRule = asyncHandler(async (request, response) => {
+  response.status(201).json(successResponse(await pos.createPriceRule(request.body, request.user.id)));
+});
+
+export const archivePriceRule = asyncHandler(async (request, response) => {
+  response.json(successResponse(await pos.archivePriceRule(request.params.id)));
+});
+
+export const enqueueOfflineSale = asyncHandler(async (request, response) => {
+  const entry = await pos.enqueueOfflineSale({
+    userId: request.user.id,
+    ...request.body
+  });
+  response.status(201).json(successResponse(entry));
+});
+
+export const listOfflineSubmissions = asyncHandler(async (request, response) => {
+  response.json(successResponse(await pos.listOfflineSubmissions({
+    userId: request.user.id,
+    requester: request.user,
+    ...request.validatedQuery
+  })));
+});
+
+export const syncOfflineSubmission = asyncHandler(async (request, response) => {
+  response.json(successResponse(await pos.syncOfflineSubmission({
+    id: request.params.id,
+    userId: request.user.id,
+    requester: request.user
+  })));
+});
+
+export const importSettlementCsv = asyncHandler(async (request, response) => {
+  response.status(201).json(successResponse(await pos.importSettlementCsv({
+    sourceName: request.body.sourceName,
+    csv: request.body.csv,
+    actorId: request.user.id
+  })));
+});
+
+export const syncXenditSettlements = asyncHandler(async (request, response) => {
+  response.status(201).json(successResponse(await pos.syncXenditSettlements({
+    ...request.body,
+    actorId: request.user.id
+  })));
+});
+
+export const listSettlementImports = asyncHandler(async (_request, response) => {
+  response.json(successResponse(await pos.listSettlementImports()));
+});
+
+export const getAnalytics = asyncHandler(async (request, response) => {
+  response.json(successResponse(await pos.getAnalytics(request.validatedQuery)));
+});

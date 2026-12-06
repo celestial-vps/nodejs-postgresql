@@ -1,0 +1,217 @@
+import 'dotenv/config';
+import Joi from 'joi';
+import { resolve } from 'node:path';
+import { validate as validateCronExpression } from 'node-cron';
+
+const schema = Joi.object({
+  NODE_ENV: Joi.string().valid('development', 'test', 'staging', 'production').default('development'),
+  PORT: Joi.number().integer().min(1).max(65535).default(3000),
+  LOG_LEVEL: Joi.string().valid('fatal', 'error', 'warn', 'info', 'debug', 'trace', 'silent').default('info'),
+  ERROR_LOG_PATH: Joi.string().trim().min(1).default('logs/error.log'),
+  DATABASE_URL: Joi.string().uri({ scheme: ['postgres', 'postgresql'] }).optional(),
+  DB_HOST: Joi.alternatives().try(
+    Joi.string().hostname(),
+    Joi.string().ip({ version: ['ipv4', 'ipv6'] })
+  ).optional(),
+  DB_PORT: Joi.number().integer().min(1).max(65535).optional(),
+  DB_USERNAME: Joi.string().optional(),
+  DB_PASSWORD: Joi.string().allow('').optional(),
+  DATABASE: Joi.string().optional(),
+  DB_DIALECT: Joi.string().valid('postgres').optional(),
+  REDIS_URL: Joi.string().uri({ scheme: ['redis', 'rediss'] }).optional(),
+  REDIS_HOST: Joi.alternatives().try(
+    Joi.string().hostname(),
+    Joi.string().ip({ version: ['ipv4', 'ipv6'] })
+  ).optional(),
+  REDIS_PORT: Joi.number().integer().min(1).max(65535).optional(),
+  REDIS_PASSWORD: Joi.string().allow('').optional(),
+  KAFKA_BROKERS: Joi.string().min(1).custom((value, helpers) => {
+    const valid = value.split(',').every((broker) => {
+      const match = /^(?:\[[\da-fA-F:]+\]|[^:,]+):(\d{1,5})$/.exec(broker.trim());
+      return match && Number(match[1]) >= 1 && Number(match[1]) <= 65535;
+    });
+    return valid ? value : helpers.error('string.kafkaBrokers');
+  }).messages({ 'string.kafkaBrokers': '"KAFKA_BROKERS" must be a comma-separated list of host:port values' }).required(),
+  KAFKA_CLIENT_ID: Joi.string().default('retail-pos'),
+  KAFKA_GROUP_ID: Joi.string().default('retail-pos-payments'),
+  JWT_ACCESS_SECRET: Joi.string().min(32).required(),
+  JWT_ACCESS_TTL: Joi.string().pattern(/^\d+[smhd]$/).default('15m'),
+  REFRESH_TOKEN_TTL_SECONDS: Joi.number().integer().min(60).default(2592000),
+  MFA_ENCRYPTION_KEY: Joi.string().optional(),
+  CORS_ORIGINS: Joi.string().default('').custom((value, helpers) => {
+    const valid = value.split(',').filter(Boolean).every((origin) => {
+      try {
+        const parsed = new URL(origin.trim());
+        return ['http:', 'https:'].includes(parsed.protocol) && parsed.origin === origin.trim();
+      } catch {
+        return false;
+      }
+    });
+    return valid ? value : helpers.error('string.corsOrigins');
+  }).messages({ 'string.corsOrigins': '"CORS_ORIGINS" must contain comma-separated HTTP origins' }),
+  PAYMENT_PROVIDER: Joi.string().valid('mock', 'custom', 'xendit').default('mock'),
+  PAYMENT_ADAPTER_MODULE: Joi.string().allow('').default(''),
+  XENDIT_SECRET_KEY: Joi.string().min(1).optional(),
+  XENDIT_CALLBACK_TOKEN: Joi.string().min(20).optional(),
+  OUTBOX_POLL_INTERVAL_MS: Joi.number().integer().min(100).default(1000),
+  DAILY_REPORT_CRON: Joi.string().default('0 21 * * *').custom((value, helpers) => (
+    validateCronExpression(value) ? value : helpers.error('string.cron')
+  )).messages({ 'string.cron': '"DAILY_REPORT_CRON" must be a valid cron expression' }),
+  DAILY_REPORT_TIMEZONE: Joi.string().default('Asia/Jakarta').custom((value, helpers) => {
+    try {
+      new Intl.DateTimeFormat('en-US', { timeZone: value });
+      return value;
+    } catch {
+      return helpers.error('string.timezone');
+    }
+  }).messages({ 'string.timezone': '"DAILY_REPORT_TIMEZONE" must be a valid IANA timezone' }),
+  DAILY_REPORT_RECIPIENT: Joi.string().email().optional(),
+  MOCK_PAYMENT_FAILURE_RATE: Joi.number().min(0).max(1).default(0),
+  UPLOADS_DIR: Joi.string().trim().min(1).default('uploads'),
+  HR_DOCUMENTS_DIR: Joi.string().trim().min(1).default('private/hr-documents'),
+  SMTP_HOST: Joi.alternatives().try(
+    Joi.string().hostname(),
+    Joi.string().ip({ version: ['ipv4', 'ipv6'] })
+  ).optional(),
+  SMTP_PORT: Joi.number().integer().min(1).max(65535).default(587),
+  SMTP_SECURE: Joi.boolean().default(false),
+  SMTP_USER: Joi.string().allow('').optional(),
+  SMTP_PASSWORD: Joi.string().allow('').optional(),
+  SMTP_FROM: Joi.string().email().optional(),
+  FIREBASE_SERVICE_ACCOUNT_JSON: Joi.string().optional().custom((value, helpers) => {
+    try {
+      const account = JSON.parse(value);
+      if (!account.project_id || !account.client_email || !account.private_key) {
+        return helpers.error('string.firebaseCredentials');
+      }
+      return value;
+    } catch {
+      return helpers.error('string.firebaseCredentials');
+    }
+  }).messages({ 'string.firebaseCredentials': '"FIREBASE_SERVICE_ACCOUNT_JSON" must be valid service-account JSON' }),
+  WHATSAPP_PHONE_NUMBER_ID: Joi.string().alphanum().optional(),
+  WHATSAPP_ACCESS_TOKEN: Joi.string().min(1).optional(),
+  WHATSAPP_TEMPLATE_NAME: Joi.string().pattern(/^[a-z0-9_]+$/).optional(),
+  WHATSAPP_LANGUAGE_CODE: Joi.string().pattern(/^[a-z]{2,3}([_-][A-Z]{2})?$/).default('id'),
+  WHATSAPP_GRAPH_API_VERSION: Joi.string().pattern(/^v\d+\.\d+$/).optional(),
+  ADMIN_NAME: Joi.string().default('Store Administrator'),
+  ADMIN_EMAIL: Joi.string().email().default('admin@example.com'),
+  ADMIN_PASSWORD: Joi.string().allow('').default(''),
+  DEFAULT_ROLE_ID: Joi.string().guid({ version: ['uuidv1', 'uuidv2', 'uuidv3', 'uuidv4', 'uuidv5'] })
+    .default('6350e9fd-1eaf-4a8f-b9cd-1a0847c14e7e')
+}).unknown(true);
+
+const result = schema.validate(process.env, { abortEarly: false, convert: true });
+if (result.error) {
+  throw new Error(`Invalid environment configuration: ${result.error.details.map((detail) => `${detail.path.join('.')}: ${detail.message}`).join('; ')}`);
+}
+
+const environment = result.value;
+const databaseFields = ['DB_HOST', 'DB_PORT', 'DB_USERNAME', 'DB_PASSWORD', 'DATABASE', 'DB_DIALECT'];
+const hasDatabaseFields = databaseFields.some((field) => environment[field] !== undefined);
+const configurationErrors = [];
+
+if (environment.NODE_ENV === 'production' && environment.PAYMENT_PROVIDER === 'mock') {
+  configurationErrors.push('PAYMENT_PROVIDER: mock payments are forbidden in production; configure a real payment gateway');
+}
+if (environment.PAYMENT_PROVIDER === 'custom' && !environment.PAYMENT_ADAPTER_MODULE) {
+  configurationErrors.push('PAYMENT_ADAPTER_MODULE: provide the owner-selected payment adapter module path');
+}
+if (environment.PAYMENT_PROVIDER === 'xendit' && !environment.XENDIT_SECRET_KEY) {
+  configurationErrors.push('XENDIT_SECRET_KEY: required when PAYMENT_PROVIDER=xendit');
+}
+if (environment.PAYMENT_PROVIDER === 'xendit' && !environment.XENDIT_CALLBACK_TOKEN) {
+  configurationErrors.push('XENDIT_CALLBACK_TOKEN: required when PAYMENT_PROVIDER=xendit');
+}
+if (hasDatabaseFields) {
+  for (const field of ['DB_HOST', 'DB_USERNAME', 'DATABASE']) {
+    if (!environment[field]) configurationErrors.push(`${field}: is required when configuring PostgreSQL with DB_* variables`);
+  }
+} else if (!environment.DATABASE_URL) {
+  configurationErrors.push('DATABASE_URL: provide DATABASE_URL or PostgreSQL DB_* variables');
+}
+if (!environment.REDIS_URL && !environment.REDIS_HOST) {
+  configurationErrors.push('REDIS_URL: provide REDIS_URL or REDIS_HOST');
+}
+const hasSmtpConfiguration = Boolean(environment.SMTP_HOST || environment.SMTP_FROM);
+if (hasSmtpConfiguration && (!environment.SMTP_HOST || !environment.SMTP_FROM)) {
+  configurationErrors.push('SMTP_HOST and SMTP_FROM: both are required to enable receipt email');
+}
+if (Boolean(environment.SMTP_USER) !== Boolean(environment.SMTP_PASSWORD)) {
+  configurationErrors.push('SMTP_USER and SMTP_PASSWORD: configure both or neither');
+}
+const whatsAppFields = [
+  environment.WHATSAPP_PHONE_NUMBER_ID,
+  environment.WHATSAPP_ACCESS_TOKEN,
+  environment.WHATSAPP_TEMPLATE_NAME,
+  environment.WHATSAPP_GRAPH_API_VERSION
+];
+if (whatsAppFields.some(Boolean) && !whatsAppFields.every(Boolean)) {
+  configurationErrors.push('WHATSAPP_PHONE_NUMBER_ID, WHATSAPP_ACCESS_TOKEN, WHATSAPP_TEMPLATE_NAME, and WHATSAPP_GRAPH_API_VERSION: configure all to enable WhatsApp');
+}
+if (environment.DAILY_REPORT_RECIPIENT && !hasSmtpConfiguration) {
+  configurationErrors.push('SMTP_HOST and SMTP_FROM: required when DAILY_REPORT_RECIPIENT is configured');
+}
+if (configurationErrors.length > 0) {
+  throw new Error(`Invalid environment configuration: ${configurationErrors.join('; ')}`);
+}
+
+export const config = {
+  ...environment,
+  databaseConfig: environment.DB_HOST
+    ? {
+        dialect: 'postgres',
+        host: environment.DB_HOST,
+        port: environment.DB_PORT ?? 5432,
+        username: environment.DB_USERNAME,
+        password: environment.DB_PASSWORD,
+        database: environment.DATABASE
+      }
+    : environment.DATABASE_URL,
+  redisConfig: environment.REDIS_URL
+    ? {
+        url: environment.REDIS_URL,
+        ...(environment.REDIS_PASSWORD ? { password: environment.REDIS_PASSWORD } : {})
+      }
+    : {
+        host: environment.REDIS_HOST,
+        port: environment.REDIS_PORT ?? 6379,
+        ...(environment.REDIS_PASSWORD ? { password: environment.REDIS_PASSWORD } : {})
+      },
+  corsOrigins: environment.CORS_ORIGINS.split(',').map((origin) => origin.trim()).filter(Boolean),
+  kafkaBrokers: environment.KAFKA_BROKERS.split(',').map((broker) => broker.trim()).filter(Boolean),
+  uploadsDir: resolve(environment.UPLOADS_DIR),
+  hrDocumentsDir: resolve(environment.HR_DOCUMENTS_DIR),
+  smtp: hasSmtpConfiguration
+    ? {
+        host: environment.SMTP_HOST,
+        port: environment.SMTP_PORT,
+        secure: environment.SMTP_SECURE,
+        ...(environment.SMTP_USER ? {
+          auth: { user: environment.SMTP_USER, pass: environment.SMTP_PASSWORD }
+        } : {})
+      }
+    : null,
+  firebaseServiceAccount: environment.FIREBASE_SERVICE_ACCOUNT_JSON
+    ? JSON.parse(environment.FIREBASE_SERVICE_ACCOUNT_JSON)
+    : null,
+  whatsApp: whatsAppFields.some(Boolean) && whatsAppFields.every(Boolean)
+    ? {
+        phoneNumberId: environment.WHATSAPP_PHONE_NUMBER_ID,
+        accessToken: environment.WHATSAPP_ACCESS_TOKEN,
+        templateName: environment.WHATSAPP_TEMPLATE_NAME,
+        languageCode: environment.WHATSAPP_LANGUAGE_CODE,
+        graphApiVersion: environment.WHATSAPP_GRAPH_API_VERSION
+      }
+      : null,
+  xenditCallbackToken: environment.XENDIT_CALLBACK_TOKEN,
+  xenditSecretKey: environment.XENDIT_SECRET_KEY,
+  mfaEncryptionKey: environment.MFA_ENCRYPTION_KEY,
+  dailyReport: environment.DAILY_REPORT_RECIPIENT
+      ? {
+          recipient: environment.DAILY_REPORT_RECIPIENT,
+          cron: environment.DAILY_REPORT_CRON,
+          timezone: environment.DAILY_REPORT_TIMEZONE
+        }
+      : null
+};

@@ -1,0 +1,21 @@
+function mapCustomerFields(input) {
+  return Object.fromEntries(
+    Object.entries({
+      name: input.name,
+      phone: input.phone,
+      email: input.email,
+      address: input.address,
+      notes: input.notes,
+      customerCode: input.customerCode === undefined ? undefined : input.customerCode || null,
+      customerType: input.customerType,
+      companyName: input.companyName,
+      latitude: input.latitude,
+      longitude: input.longitude,
+      salesmanId: input.salesmanId,
+      active: input.active
+    }).filter(([, value]) => value !== undefined)
+  );
+}
+
+export const customerCreateMapper = mapCustomerFields;
+export const customerUpdateMapper = mapCustomerFields;

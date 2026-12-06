@@ -1,0 +1,1172 @@
+import { Op } from 'sequelize';
+import { randomUUID } from 'node:crypto';
+import { sequelize } from '../config/database.js';
+import {
+  AccountingAccount,
+  AccountingAssetDepreciation,
+  AccountingAssetSchedule,
+  AccountingJournal,
+  AccountingJournalLine,
+  AccountingOpenItem,
+  AccountingOpenItemPayment,
+  AccountingPeriod,
+  AccountingSetting,
+  Customer,
+  Equipment,
+  Product,
+  RawMaterial,
+  Vendor
+} from '../config/models.js';
+import { AppError } from '../utils/errors.js';
+
+const DEFAULT_MAPPINGS = {
+  salesRevenue: '4000',
+  inventory: '1200',
+  cogs: '5000',
+  taxPayable: '2100',
+  receivables: '1100',
+  payables: '2000',
+  operatingExpense: '6000',
+  inventoryLossExpense: '6000',
+  fixedAssets: '1500',
+  depreciationExpense: '6100',
+  accumulatedDepreciation: '1590',
+  retainedEarnings: '3100',
+  taxRate: '0',
+  paymentMethods: { cash: '1000', bank_transfer: '1010', card: '1010' }
+};
+
+const toCents = (amount) => Math.round(Number(amount) * 100);
+const fromCents = (amount) => (amount / 100).toFixed(2);
+const amountForQuantity = (unitCost, quantity) => Math.round(toCents(unitCost) * Number(quantity));
+const rangeWhere = (from, to) => ({ [Op.gte]: from, [Op.lte]: to });
+
+function toPlain(value) {
+  return value?.get ? value.get({ plain: true }) : value;
+}
+
+function mapEntry(entry) {
+  const row = toPlain(entry);
+  return {
+    id: row.id,
+    entryDate: row.entryDate,
+    description: row.description,
+    sourceType: row.sourceType,
+    sourceId: row.sourceId,
+    createdAt: row.createdAt,
+    lines: (row.lines ?? []).map((line) => ({
+      id: line.id,
+      accountId: line.accountId,
+      accountCode: line.account?.code,
+      accountName: line.account?.name,
+      description: line.description,
+      debit: line.debit,
+      credit: line.credit
+    }))
+  };
+}
+
+function mapOpenItem(item) {
+  const row = item.get({ plain: true });
+  return {
+    id: row.id,
+    kind: row.kind,
+    customerId: row.customerId,
+    customerName: row.customer?.name ?? null,
+    vendorId: row.vendorId,
+    vendorName: row.vendor?.name ?? null,
+    reference: row.reference,
+    description: row.description,
+    issueDate: row.issueDate,
+    dueDate: row.dueDate,
+    total: row.total,
+    settledAmount: row.settledAmount,
+    outstandingAmount: fromCents(toCents(row.total) - toCents(row.settledAmount)),
+    status: row.status,
+    payments: (row.payments ?? []).map((payment) => ({
+      id: payment.id,
+      paidAt: payment.paidAt,
+      amount: payment.amount,
+      paymentMethod: payment.paymentMethod
+    }))
+  };
+}
+
+export function createAccountingService({ db = sequelize } = {}) {
+  async function getMappings(transaction) {
+    const row = await AccountingSetting.findByPk('default', { transaction });
+    return { ...DEFAULT_MAPPINGS, ...(row?.mappings ?? {}), paymentMethods: {
+      ...DEFAULT_MAPPINGS.paymentMethods,
+      ...(row?.mappings?.paymentMethods ?? {})
+    } };
+  }
+
+  async function ensureOpenPeriod(entryDate, transaction) {
+    const closed = await AccountingPeriod.findOne({
+      where: {
+        status: 'closed',
+        startDate: { [Op.lte]: entryDate },
+        endDate: { [Op.gte]: entryDate }
+      },
+      transaction,
+      ...(transaction ? { lock: transaction.LOCK.UPDATE } : {})
+    });
+    if (closed) {
+      throw new AppError(409, 'ACCOUNTING_PERIOD_CLOSED', 'Tanggal jurnal berada pada periode yang sudah ditutup');
+    }
+  }
+
+  async function createEntry({ entryDate, description, sourceType = null, sourceId = null, createdBy = null, lines }, transaction) {
+    await ensureOpenPeriod(entryDate, transaction);
+    const accountIds = [...new Set(lines.map((line) => line.accountId))];
+    const accounts = await AccountingAccount.findAll({
+      where: { id: { [Op.in]: accountIds }, active: true },
+      transaction
+    });
+    if (accounts.length !== accountIds.length) {
+      throw new AppError(400, 'INVALID_ACCOUNT', 'Satu atau lebih akun tidak ditemukan atau tidak aktif');
+    }
+
+    let debitTotal = 0;
+    let creditTotal = 0;
+    for (const line of lines) {
+      const debit = toCents(line.debit);
+      const credit = toCents(line.credit);
+      if ((debit > 0) === (credit > 0)) {
+        throw new AppError(400, 'INVALID_JOURNAL_LINE', 'Setiap baris harus memiliki debit atau kredit, bukan keduanya');
+      }
+      debitTotal += debit;
+      creditTotal += credit;
+    }
+    if (debitTotal !== creditTotal) {
+      throw new AppError(400, 'UNBALANCED_JOURNAL', 'Total debit dan kredit jurnal harus sama');
+    }
+
+    const journal = await AccountingJournal.create({
+      entryDate,
+      description,
+      sourceType,
+      sourceId,
+      createdBy
+    }, { transaction });
+    await AccountingJournalLine.bulkCreate(lines.map((line) => ({
+      journalId: journal.id,
+      accountId: line.accountId,
+      description: line.description ?? null,
+      debit: fromCents(toCents(line.debit)),
+      credit: fromCents(toCents(line.credit))
+    })), { transaction });
+    return journal.id;
+  }
+
+  async function findActiveAccountByCode(code, transaction) {
+    const account = await AccountingAccount.findOne({ where: { code, active: true }, transaction });
+    if (!account) throw new AppError(500, 'ACCOUNTING_CONFIGURATION_ERROR', `Akun ${code} tidak tersedia atau tidak aktif`);
+    return account;
+  }
+
+  async function findJournal(id, transaction) {
+    const entry = await AccountingJournal.findByPk(id, {
+      transaction,
+      include: [{
+        model: AccountingJournalLine,
+        as: 'lines',
+        include: [{ model: AccountingAccount, as: 'account' }]
+      }]
+    });
+    return mapEntry(entry);
+  }
+
+  async function reportEntries({ from, to, cumulative = false }) {
+    const where = cumulative
+      ? { entryDate: { [Op.lte]: to } }
+      : { entryDate: rangeWhere(from, to) };
+    return AccountingJournal.findAll({
+      where,
+      include: [{
+        model: AccountingJournalLine,
+        as: 'lines',
+        include: [{ model: AccountingAccount, as: 'account' }]
+      }],
+      order: [['entryDate', 'ASC'], ['createdAt', 'ASC']]
+    });
+  }
+
+  function summarize(entries) {
+    const rows = new Map();
+    for (const entry of entries) {
+      for (const line of entry.lines ?? []) {
+        const account = line.account;
+        if (!account) continue;
+        const row = rows.get(account.id) ?? {
+          accountId: account.id,
+          code: account.code,
+          name: account.name,
+          type: account.type,
+          normalBalance: account.normalBalance,
+          debit: 0,
+          credit: 0
+        };
+        row.debit += toCents(line.debit);
+        row.credit += toCents(line.credit);
+        rows.set(account.id, row);
+      }
+    }
+    return [...rows.values()].map((row) => ({
+      ...row,
+      debit: fromCents(row.debit),
+      credit: fromCents(row.credit),
+      balance: fromCents(row.normalBalance === 'debit' ? row.debit - row.credit : row.credit - row.debit)
+    }));
+  }
+
+  return {
+    async listAccounts() {
+      return AccountingAccount.findAll({ order: [['code', 'ASC']] });
+    },
+
+    async createAccount(input) {
+      return AccountingAccount.create(input);
+    },
+
+    async updateAccount(id, input) {
+      return db.transaction(async (transaction) => {
+        const account = await AccountingAccount.findByPk(id, {
+          transaction,
+          lock: transaction.LOCK.UPDATE
+        });
+        if (!account) throw new AppError(404, 'ACCOUNT_NOT_FOUND', 'Akun tidak ditemukan');
+        if (input.active === false && account.active) {
+          const [lineCount, mappings] = await Promise.all([
+            AccountingJournalLine.count({ where: { accountId: id }, transaction }),
+            getMappings(transaction)
+          ]);
+          const codes = Object.entries(mappings).flatMap(([key, value]) =>
+            key === 'paymentMethods' ? Object.values(value) : [value]
+          );
+          if (lineCount || codes.includes(account.code)) {
+            throw new AppError(409, 'ACCOUNT_IN_USE', 'Akun yang sudah dipakai jurnal atau pemetaan tidak dapat dinonaktifkan');
+          }
+        }
+        await account.update(input, { transaction });
+        return account;
+      });
+    },
+
+    async listJournals({ from, to }) {
+      const entries = await AccountingJournal.findAll({
+        where: { entryDate: rangeWhere(from, to) },
+        include: [{
+          model: AccountingJournalLine,
+          as: 'lines',
+          include: [{ model: AccountingAccount, as: 'account' }]
+        }],
+        order: [['entryDate', 'DESC'], ['createdAt', 'DESC']]
+      });
+      return entries.map(mapEntry);
+    },
+
+    async createJournal(input, userId) {
+      return db.transaction(async (transaction) => {
+        const id = await createEntry({ ...input, createdBy: userId }, transaction);
+        const entry = await AccountingJournal.findByPk(id, {
+          transaction,
+          include: [{
+            model: AccountingJournalLine,
+            as: 'lines',
+            include: [{ model: AccountingAccount, as: 'account' }]
+          }]
+        });
+        return mapEntry(entry);
+      });
+    },
+
+    async getSettings() {
+      return getMappings();
+    },
+
+    async getPosSettings(transaction) {
+      const mappings = await getMappings(transaction);
+      return { taxRate: String(mappings.taxRate ?? '0') };
+    },
+
+    async updateSettings(input) {
+      const current = await getMappings();
+      const next = {
+        ...current,
+        ...input,
+        taxRate: input.taxRate === undefined ? current.taxRate : String(input.taxRate),
+        paymentMethods: { ...current.paymentMethods, ...(input.paymentMethods ?? {}) }
+      };
+      const codes = [...new Set([
+        next.salesRevenue,
+        next.inventory,
+        next.cogs,
+        next.taxPayable,
+        next.receivables,
+        next.payables,
+        next.operatingExpense,
+        next.inventoryLossExpense,
+        next.fixedAssets,
+        next.depreciationExpense,
+        next.accumulatedDepreciation,
+        next.retainedEarnings,
+        ...Object.values(next.paymentMethods)
+      ])];
+      const accounts = await AccountingAccount.findAll({ where: { code: { [Op.in]: codes }, active: true } });
+      if (accounts.length !== codes.length) {
+        throw new AppError(400, 'INVALID_ACCOUNT_MAPPING', 'Semua pemetaan harus menunjuk akun aktif');
+      }
+      const byCode = new Map(accounts.map((account) => [account.code, account]));
+      const expectedTypes = {
+        salesRevenue: 'revenue',
+        inventory: 'asset',
+        cogs: 'expense',
+        taxPayable: 'liability',
+        receivables: 'asset',
+        payables: 'liability',
+        operatingExpense: 'expense',
+        inventoryLossExpense: 'expense',
+        fixedAssets: 'asset',
+        depreciationExpense: 'expense',
+        accumulatedDepreciation: 'asset',
+        retainedEarnings: 'equity'
+      };
+      for (const [key, expected] of Object.entries(expectedTypes)) {
+        if (byCode.get(next[key]).type !== expected) {
+          throw new AppError(400, 'INVALID_ACCOUNT_MAPPING', `Akun ${key} harus bertipe ${expected}`);
+        }
+      }
+      for (const code of Object.values(next.paymentMethods)) {
+        if (byCode.get(code).type !== 'asset') {
+          throw new AppError(400, 'INVALID_ACCOUNT_MAPPING', 'Akun metode pembayaran harus bertipe aset');
+        }
+      }
+      const [row] = await AccountingSetting.findOrCreate({
+        where: { id: 'default' },
+        defaults: { mappings: next }
+      });
+      await row.update({ mappings: next });
+      return next;
+    },
+
+    async createOpeningBalance(input, userId) {
+      return db.transaction(async (transaction) => {
+        const duplicate = await AccountingJournal.findOne({
+          where: { sourceType: 'opening_balance', entryDate: input.entryDate },
+          transaction,
+          lock: transaction.LOCK.UPDATE
+        });
+        if (duplicate) {
+          throw new AppError(409, 'OPENING_BALANCE_EXISTS', 'Saldo awal untuk tanggal ini sudah pernah dicatat');
+        }
+        const mappings = await getMappings(transaction);
+        const retainedEarnings = await findActiveAccountByCode(mappings.retainedEarnings, transaction);
+        const lines = input.lines.map((line) => ({ ...line }));
+        const debit = lines.reduce((sum, line) => sum + toCents(line.debit), 0);
+        const credit = lines.reduce((sum, line) => sum + toCents(line.credit), 0);
+        if (debit > credit) {
+          lines.push({ accountId: retainedEarnings.id, debit: '0.00', credit: fromCents(debit - credit) });
+        } else if (credit > debit) {
+          lines.push({ accountId: retainedEarnings.id, debit: fromCents(credit - debit), credit: '0.00' });
+        }
+        const id = await createEntry({
+          entryDate: input.entryDate,
+          description: input.description,
+          sourceType: 'opening_balance',
+          createdBy: userId,
+          lines
+        }, transaction);
+        return findJournal(id, transaction);
+      });
+    },
+
+    async createCashTransaction(input, userId) {
+      return db.transaction(async (transaction) => {
+        const mappings = await getMappings(transaction);
+        const paymentCode = mappings.paymentMethods[input.paymentMethod];
+        const paymentAccount = await findActiveAccountByCode(paymentCode, transaction);
+        const counterpart = await AccountingAccount.findByPk(input.counterpartAccountId, {
+          transaction,
+          lock: transaction.LOCK.UPDATE
+        });
+        if (!counterpart?.active) throw new AppError(400, 'INVALID_ACCOUNT', 'Akun lawan tidak ditemukan atau tidak aktif');
+        if (counterpart.id === paymentAccount.id) {
+          throw new AppError(400, 'INVALID_CASH_TRANSACTION', 'Akun kas/bank dan akun lawan harus berbeda');
+        }
+        const amount = fromCents(toCents(input.amount));
+        const lines = input.direction === 'receipt'
+          ? [
+              { accountId: paymentAccount.id, debit: amount, credit: '0.00' },
+              { accountId: counterpart.id, debit: '0.00', credit: amount }
+            ]
+          : [
+              { accountId: counterpart.id, debit: amount, credit: '0.00' },
+              { accountId: paymentAccount.id, debit: '0.00', credit: amount }
+            ];
+        const id = await createEntry({
+          entryDate: input.entryDate,
+          description: input.description,
+          sourceType: 'cash_transaction',
+          createdBy: userId,
+          lines
+        }, transaction);
+        return findJournal(id, transaction);
+      });
+    },
+
+    async createExpense(input, userId) {
+      return db.transaction(async (transaction) => {
+        const mappings = await getMappings(transaction);
+        const expenseAccount = input.accountId
+          ? await AccountingAccount.findByPk(input.accountId, { transaction, lock: transaction.LOCK.UPDATE })
+          : await findActiveAccountByCode(mappings.operatingExpense, transaction);
+        if (!expenseAccount?.active || expenseAccount.type !== 'expense') {
+          throw new AppError(400, 'INVALID_EXPENSE_ACCOUNT', 'Pilih akun beban yang aktif');
+        }
+        const paymentAccount = await findActiveAccountByCode(mappings.paymentMethods[input.paymentMethod], transaction);
+        const amount = fromCents(toCents(input.amount));
+        const id = await createEntry({
+          entryDate: input.entryDate,
+          description: input.description,
+          sourceType: 'operating_expense',
+          createdBy: userId,
+          lines: [
+            { accountId: expenseAccount.id, debit: amount, credit: '0.00' },
+            { accountId: paymentAccount.id, debit: '0.00', credit: amount }
+          ]
+        }, transaction);
+        return findJournal(id, transaction);
+      });
+    },
+
+    async listOpenItems(kind) {
+      const items = await AccountingOpenItem.findAll({
+        where: { kind },
+        include: [
+          { model: Customer, as: 'customer', attributes: ['name'] },
+          { model: Vendor, as: 'vendor', attributes: ['name'] },
+          { model: AccountingOpenItemPayment, as: 'payments', order: [['paidAt', 'DESC']] }
+        ],
+        order: [['issueDate', 'DESC'], ['createdAt', 'DESC']]
+      });
+      return items.map(mapOpenItem);
+    },
+
+    async createReceivable(input, userId) {
+      return db.transaction(async (transaction) => {
+        const customer = await Customer.findByPk(input.customerId, {
+          transaction,
+          lock: transaction.LOCK.UPDATE
+        });
+        if (!customer?.active) throw new AppError(400, 'INVALID_CUSTOMER', 'Pelanggan tidak ditemukan atau tidak aktif');
+        const total = toCents(input.total);
+        const tax = toCents(input.taxAmount ?? 0);
+        if (tax > total) throw new AppError(400, 'INVALID_INVOICE_TAX', 'Pajak tidak boleh melebihi nilai tagihan');
+        const mappings = await getMappings(transaction);
+        const receivables = await findActiveAccountByCode(mappings.receivables, transaction);
+        const revenue = await findActiveAccountByCode(mappings.salesRevenue, transaction);
+        const taxAccount = await findActiveAccountByCode(mappings.taxPayable, transaction);
+        const item = await AccountingOpenItem.create({
+          kind: 'receivable',
+          customerId: customer.id,
+          reference: input.reference,
+          description: input.description,
+          issueDate: input.issueDate,
+          dueDate: input.dueDate ?? null,
+          total: fromCents(total),
+          createdBy: userId,
+          sourceType: 'receivable_invoice'
+        }, { transaction });
+        const lines = [
+          { accountId: receivables.id, debit: fromCents(total), credit: '0.00' },
+          ...(total > tax ? [{ accountId: revenue.id, debit: '0.00', credit: fromCents(total - tax) }] : []),
+          ...(tax ? [{ accountId: taxAccount.id, debit: '0.00', credit: fromCents(tax) }] : [])
+        ];
+        await createEntry({
+          entryDate: input.issueDate,
+          description: `Tagihan pelanggan ${input.reference}`,
+          sourceType: 'receivable_invoice',
+          sourceId: item.id,
+          createdBy: userId,
+          lines
+        }, transaction);
+        const created = await AccountingOpenItem.findByPk(item.id, {
+          transaction,
+          include: [
+            { model: Customer, as: 'customer', attributes: ['name'] },
+            { model: AccountingOpenItemPayment, as: 'payments' }
+          ]
+        });
+        return mapOpenItem(created);
+      });
+    },
+
+    async settleOpenItem(id, input, userId) {
+      return db.transaction(async (transaction) => {
+        const item = await AccountingOpenItem.findByPk(id, {
+          transaction,
+          lock: { level: transaction.LOCK.UPDATE, of: AccountingOpenItem }
+        });
+        if (!item) throw new AppError(404, 'OPEN_ITEM_NOT_FOUND', 'Tagihan tidak ditemukan');
+        const amount = toCents(input.amount);
+        const outstanding = toCents(item.total) - toCents(item.settledAmount);
+        if (amount <= 0 || amount > outstanding) {
+          throw new AppError(409, 'INVALID_SETTLEMENT_AMOUNT', 'Pembayaran harus lebih dari nol dan tidak boleh melebihi sisa tagihan');
+        }
+        const mappings = await getMappings(transaction);
+        const paymentCode = mappings.paymentMethods[input.paymentMethod];
+        const paymentAccount = await findActiveAccountByCode(paymentCode, transaction);
+        const balanceAccount = await findActiveAccountByCode(
+          item.kind === 'receivable' ? mappings.receivables : mappings.payables,
+          transaction
+        );
+        const paymentId = randomUUID();
+        const amountText = fromCents(amount);
+        const lines = item.kind === 'receivable'
+          ? [
+              { accountId: paymentAccount.id, debit: amountText, credit: '0.00' },
+              { accountId: balanceAccount.id, debit: '0.00', credit: amountText }
+            ]
+          : [
+              { accountId: balanceAccount.id, debit: amountText, credit: '0.00' },
+              { accountId: paymentAccount.id, debit: '0.00', credit: amountText }
+            ];
+        const journalId = await createEntry({
+          entryDate: input.paidAt,
+          description: `${item.kind === 'receivable' ? 'Penerimaan piutang' : 'Pembayaran utang'} ${item.reference}`,
+          sourceType: 'open_item_payment',
+          sourceId: paymentId,
+          createdBy: userId,
+          lines
+        }, transaction);
+        const settledAmount = toCents(item.settledAmount) + amount;
+        await AccountingOpenItemPayment.create({
+          id: paymentId,
+          openItemId: item.id,
+          paidAt: input.paidAt,
+          amount: amountText,
+          paymentMethod: input.paymentMethod,
+          journalId,
+          createdBy: userId
+        }, { transaction });
+        await item.update({
+          settledAmount: fromCents(settledAmount),
+          status: settledAmount === toCents(item.total) ? 'paid' : 'partial'
+        }, { transaction });
+        return {
+          id: item.id,
+          settledAmount: fromCents(settledAmount),
+          outstandingAmount: fromCents(toCents(item.total) - settledAmount),
+          status: item.status
+        };
+      });
+    },
+
+    async listParties(kind) {
+      const Model = kind === 'customer' ? Customer : Vendor;
+      const rows = await Model.findAll({
+        where: { active: true },
+        attributes: ['id', 'name'],
+        order: [['name', 'ASC']]
+      });
+      return rows.map(({ id, name }) => ({ id, name }));
+    },
+
+    async listAssets() {
+      const equipment = await Equipment.findAll({
+        where: { active: true },
+        include: [{
+          model: AccountingAssetSchedule,
+          as: 'accountingSchedule',
+          include: [{ model: AccountingAssetDepreciation, as: 'depreciations' }]
+        }],
+        order: [['name', 'ASC']]
+      });
+      const equipmentIds = equipment.map((record) => record.id);
+      const acquisitionJournals = equipmentIds.length
+        ? await AccountingJournal.findAll({
+            where: {
+              sourceType: 'fixed_asset_acquisition',
+              sourceId: { [Op.in]: equipmentIds }
+            },
+            attributes: ['sourceId']
+          })
+        : [];
+      const capitalizedIds = new Set(acquisitionJournals.map((journal) => journal.sourceId));
+      return equipment.map((record) => {
+        const row = record.get({ plain: true });
+        const schedule = row.accountingSchedule;
+        const accumulated = (schedule?.depreciations ?? []).reduce(
+          (sum, depreciation) => sum + toCents(depreciation.amount),
+          0
+        );
+        return {
+          id: row.id,
+          name: row.name,
+          assetTag: row.assetTag,
+          purchaseDate: row.purchaseDate,
+          purchaseCost: row.purchaseCost,
+          status: row.status,
+          capitalized: capitalizedIds.has(row.id),
+          schedule: schedule ? {
+            id: schedule.id,
+            residualValue: schedule.residualValue,
+            usefulLifeMonths: schedule.usefulLifeMonths,
+            startDate: schedule.startDate,
+            active: schedule.active,
+            accumulatedDepreciation: fromCents(accumulated),
+            netBookValue: fromCents(Math.max(0, toCents(row.purchaseCost) - accumulated))
+          } : null
+        };
+      });
+    },
+
+    async capitalizeAsset(equipmentId, input, userId) {
+      return db.transaction(async (transaction) => {
+        const equipment = await Equipment.findByPk(equipmentId, {
+          transaction,
+          lock: transaction.LOCK.UPDATE
+        });
+        if (!equipment || !equipment.active || equipment.status === 'disposed') {
+          throw new AppError(404, 'FIXED_ASSET_NOT_FOUND', 'Aset aktif tidak ditemukan');
+        }
+        if (!equipment.purchaseDate || toCents(equipment.purchaseCost) <= 0) {
+          throw new AppError(400, 'INVALID_FIXED_ASSET', 'Tanggal pembelian dan harga perolehan aset diperlukan');
+        }
+        if (input.entryDate < equipment.purchaseDate) {
+          throw new AppError(400, 'INVALID_ASSET_ACQUISITION_DATE', 'Tanggal jurnal tidak boleh sebelum tanggal pembelian aset');
+        }
+        const existing = await AccountingJournal.findOne({
+          where: { sourceType: 'fixed_asset_acquisition', sourceId: equipment.id },
+          transaction
+        });
+        if (existing) return findJournal(existing.id, transaction);
+        const mappings = await getMappings(transaction);
+        const assetAccount = await findActiveAccountByCode(mappings.fixedAssets, transaction);
+        const paymentAccount = await findActiveAccountByCode(
+          mappings.paymentMethods[input.paymentMethod],
+          transaction
+        );
+        const amount = fromCents(toCents(equipment.purchaseCost));
+        const journalId = await createEntry({
+          entryDate: input.entryDate,
+          description: `Perolehan aset ${equipment.name}`,
+          sourceType: 'fixed_asset_acquisition',
+          sourceId: equipment.id,
+          createdBy: userId,
+          lines: [
+            { accountId: assetAccount.id, debit: amount, credit: '0.00' },
+            { accountId: paymentAccount.id, debit: '0.00', credit: amount }
+          ]
+        }, transaction);
+        return findJournal(journalId, transaction);
+      });
+    },
+
+    async configureAsset(equipmentId, input) {
+      return db.transaction(async (transaction) => {
+        const equipment = await Equipment.findByPk(equipmentId, {
+          transaction,
+          lock: transaction.LOCK.UPDATE
+        });
+        if (!equipment || !equipment.active || equipment.status === 'disposed' || !equipment.purchaseDate) {
+          throw new AppError(400, 'INVALID_FIXED_ASSET', 'Aset aktif dengan tanggal pembelian diperlukan untuk penyusutan');
+        }
+        const acquisition = await AccountingJournal.findOne({
+          where: { sourceType: 'fixed_asset_acquisition', sourceId: equipmentId },
+          transaction
+        });
+        if (!acquisition) {
+          throw new AppError(409, 'ASSET_NOT_CAPITALIZED', 'Catat perolehan aset sebelum membuat jadwal penyusutan');
+        }
+        if (input.startDate < equipment.purchaseDate) {
+          throw new AppError(400, 'INVALID_DEPRECIATION_START', 'Tanggal mulai penyusutan tidak boleh sebelum tanggal pembelian');
+        }
+        if (toCents(input.residualValue) > toCents(equipment.purchaseCost)) {
+          throw new AppError(400, 'INVALID_RESIDUAL_VALUE', 'Nilai residu tidak boleh melebihi harga perolehan');
+        }
+        const schedule = await AccountingAssetSchedule.findOne({
+          where: { equipmentId },
+          transaction,
+          lock: transaction.LOCK.UPDATE
+        });
+        if (schedule) {
+          const depreciationCount = await AccountingAssetDepreciation.count({
+            where: { scheduleId: schedule.id },
+            transaction
+          });
+          if (depreciationCount) {
+            throw new AppError(409, 'ASSET_ALREADY_DEPRECIATED', 'Jadwal tidak dapat diubah setelah penyusutan diposting');
+          }
+          await schedule.update(input, { transaction });
+          return schedule;
+        }
+        return AccountingAssetSchedule.create({ equipmentId, ...input }, { transaction });
+      });
+    },
+
+    async postAssetDepreciation(equipmentId, input, userId) {
+      return db.transaction(async (transaction) => {
+        const schedule = await AccountingAssetSchedule.findOne({
+          where: { equipmentId, active: true },
+          include: [{ model: Equipment, as: 'equipment' }],
+          transaction,
+          lock: { level: transaction.LOCK.UPDATE, of: AccountingAssetSchedule }
+        });
+        if (!schedule || !schedule.equipment?.active || schedule.equipment.status === 'disposed') {
+          throw new AppError(404, 'ASSET_SCHEDULE_NOT_FOUND', 'Jadwal penyusutan aset aktif tidak ditemukan');
+        }
+        const periodDate = `${input.periodDate.slice(0, 7)}-01`;
+        const startMonth = `${schedule.startDate.slice(0, 7)}-01`;
+        const monthNumber = (date) => Number(date.slice(0, 4)) * 12 + Number(date.slice(5, 7));
+        if (monthNumber(periodDate) < monthNumber(startMonth)) {
+          throw new AppError(400, 'INVALID_DEPRECIATION_PERIOD', 'Periode penyusutan mendahului tanggal mulai aset');
+        }
+        const existing = await AccountingAssetDepreciation.findOne({
+          where: { scheduleId: schedule.id, periodDate },
+          transaction
+        });
+        if (existing) throw new AppError(409, 'DEPRECIATION_ALREADY_POSTED', 'Penyusutan untuk periode ini sudah diposting');
+        const latest = await AccountingAssetDepreciation.findOne({
+          where: { scheduleId: schedule.id },
+          order: [['periodDate', 'DESC']],
+          transaction
+        });
+        const expectedMonth = latest ? monthNumber(latest.periodDate) + 1 : monthNumber(startMonth);
+        if (monthNumber(periodDate) !== expectedMonth) {
+          throw new AppError(409, 'DEPRECIATION_PERIOD_GAP', 'Penyusutan harus diposting berurutan setiap bulan');
+        }
+        const rows = await AccountingAssetDepreciation.findAll({
+          where: { scheduleId: schedule.id },
+          attributes: ['amount'],
+          transaction
+        });
+        const accumulated = rows.reduce((sum, row) => sum + toCents(row.amount), 0);
+        const depreciable = toCents(schedule.equipment.purchaseCost) - toCents(schedule.residualValue);
+        const remaining = depreciable - accumulated;
+        if (remaining <= 0) throw new AppError(409, 'ASSET_FULLY_DEPRECIATED', 'Nilai aset sudah disusutkan sepenuhnya');
+        const amount = Math.min(Math.round(depreciable / schedule.usefulLifeMonths), remaining);
+        const mappings = await getMappings(transaction);
+        const expenseAccount = await findActiveAccountByCode(mappings.depreciationExpense, transaction);
+        const accumulatedAccount = await findActiveAccountByCode(mappings.accumulatedDepreciation, transaction);
+        const depreciationId = randomUUID();
+        const journalId = await createEntry({
+          entryDate: periodDate,
+          description: `Penyusutan ${schedule.equipment.name} · ${periodDate.slice(0, 7)}`,
+          sourceType: 'asset_depreciation',
+          sourceId: depreciationId,
+          createdBy: userId,
+          lines: [
+            { accountId: expenseAccount.id, debit: fromCents(amount), credit: '0.00' },
+            { accountId: accumulatedAccount.id, debit: '0.00', credit: fromCents(amount) }
+          ]
+        }, transaction);
+        const record = await AccountingAssetDepreciation.create({
+          id: depreciationId,
+          scheduleId: schedule.id,
+          periodDate,
+          amount: fromCents(amount),
+          journalId,
+          createdBy: userId
+        }, { transaction });
+        return record;
+      });
+    },
+
+    async postInventoryLossJournal(loss, transaction) {
+      const existing = await AccountingJournal.findOne({
+        where: { sourceType: 'inventory_loss', sourceId: loss.id },
+        transaction
+      });
+      if (existing) return existing;
+      const amount = toCents(loss.totalCost);
+      if (!amount) return null;
+      const mappings = await getMappings(transaction);
+      const expense = await findActiveAccountByCode(mappings.inventoryLossExpense, transaction);
+      const inventory = await findActiveAccountByCode(mappings.inventory, transaction);
+      return createEntry({
+        entryDate: loss.occurredAt,
+        description: `Penghapusan persediaan: ${loss.itemName} (${loss.reason})`,
+        sourceType: 'inventory_loss',
+        sourceId: loss.id,
+        createdBy: loss.actorId,
+        lines: [
+          { accountId: expense.id, debit: fromCents(amount), credit: '0.00' },
+          { accountId: inventory.id, debit: '0.00', credit: fromCents(amount) }
+        ]
+      }, transaction);
+    },
+
+    async postInventoryAdjustmentJournal({ eventId, eventType, occurredAt, actorId, valueDelta }, transaction) {
+      const sourceType = eventType === 'stocktake' ? 'inventory_stocktake' : 'inventory_adjustment';
+      const existing = await AccountingJournal.findOne({
+        where: { sourceType, sourceId: eventId },
+        transaction
+      });
+      if (existing) return existing;
+      const amount = Math.abs(toCents(valueDelta));
+      if (!amount) return null;
+      const mappings = await getMappings(transaction);
+      const inventory = await findActiveAccountByCode(mappings.inventory, transaction);
+      const adjustmentAccount = await findActiveAccountByCode(mappings.inventoryLossExpense, transaction);
+      const increase = toCents(valueDelta) > 0;
+      return createEntry({
+        entryDate: new Date(occurredAt).toISOString().slice(0, 10),
+        description: `Penyesuaian nilai persediaan (${eventType})`,
+        sourceType,
+        sourceId: eventId,
+        createdBy: actorId,
+        lines: increase
+          ? [
+              { accountId: inventory.id, debit: fromCents(amount), credit: '0.00' },
+              { accountId: adjustmentAccount.id, debit: '0.00', credit: fromCents(amount) }
+            ]
+          : [
+              { accountId: adjustmentAccount.id, debit: fromCents(amount), credit: '0.00' },
+              { accountId: inventory.id, debit: '0.00', credit: fromCents(amount) }
+            ]
+      }, transaction);
+    },
+
+    async postSaleJournal(sale, transaction) {
+      const existing = await AccountingJournal.findOne({
+        where: { sourceType: 'pos_sale', sourceId: sale.id },
+        transaction
+      });
+      if (existing) return existing;
+      const mappings = await getMappings(transaction);
+      const paymentAccount = mappings.paymentMethods[sale.paymentMethod ?? 'cash'];
+      if (!paymentAccount) {
+        throw new AppError(409, 'UNMAPPED_PAYMENT_METHOD', 'Metode pembayaran belum dipetakan ke akun kas atau bank');
+      }
+      const accounts = await AccountingAccount.findAll({
+        where: {
+          code: { [Op.in]: [...new Set([
+            paymentAccount, mappings.salesRevenue, mappings.taxPayable, mappings.cogs, mappings.inventory
+          ])] },
+          active: true
+        },
+        transaction
+      });
+      const accountByCode = new Map(accounts.map((account) => [account.code, account]));
+      const accountId = (code) => {
+        const account = accountByCode.get(code);
+        if (!account) throw new AppError(500, 'ACCOUNTING_CONFIGURATION_ERROR', `Akun ${code} tidak tersedia`);
+        return account.id;
+      };
+      const entryDate = new Date(sale.createdAt ?? Date.now()).toISOString().slice(0, 10);
+      await ensureOpenPeriod(entryDate, transaction);
+      const revenue = toCents(sale.subtotal) - toCents(sale.discountAmount);
+      const tax = toCents(sale.taxAmount);
+      const cogs = (sale.items ?? []).reduce(
+        (sum, item) => sum + amountForQuantity(item.costPrice, item.quantity),
+        0
+      );
+      const lines = [
+        ...(toCents(sale.total) ? [{
+          accountId: accountId(paymentAccount), debit: fromCents(toCents(sale.total)), credit: '0.00'
+        }] : []),
+        ...(revenue ? [{ accountId: accountId(mappings.salesRevenue), debit: '0.00', credit: fromCents(revenue) }] : []),
+        ...(tax ? [{ accountId: accountId(mappings.taxPayable), debit: '0.00', credit: fromCents(tax) }] : []),
+        ...(cogs ? [
+          { accountId: accountId(mappings.cogs), debit: fromCents(cogs), credit: '0.00' },
+          { accountId: accountId(mappings.inventory), debit: '0.00', credit: fromCents(cogs) }
+        ] : [])
+      ];
+      if (!lines.length) return null;
+      return createEntry({
+        entryDate,
+        description: `Penjualan POS ${sale.id}`,
+        sourceType: 'pos_sale',
+        sourceId: sale.id,
+        createdBy: sale.userId,
+        lines
+      }, transaction);
+    },
+
+    async postSaleReturnJournal(saleReturn, transaction) {
+      const existing = await AccountingJournal.findOne({
+        where: { sourceType: 'pos_sale_return', sourceId: saleReturn.id },
+        transaction
+      });
+      if (existing) return existing;
+      const mappings = await getMappings(transaction);
+      const paymentAccount = mappings.paymentMethods[saleReturn.refundPaymentMethod];
+      if (!paymentAccount) {
+        throw new AppError(409, 'UNMAPPED_PAYMENT_METHOD', 'Metode refund belum dipetakan ke akun kas atau bank');
+      }
+      const accountCodes = [...new Set([
+        paymentAccount,
+        mappings.salesRevenue,
+        mappings.taxPayable,
+        mappings.inventory,
+        mappings.cogs
+      ])];
+      const accounts = await AccountingAccount.findAll({
+        where: { code: { [Op.in]: accountCodes }, active: true },
+        transaction
+      });
+      const accountByCode = new Map(accounts.map((account) => [account.code, account]));
+      const accountId = (code) => {
+        const account = accountByCode.get(code);
+        if (!account) throw new AppError(500, 'ACCOUNTING_CONFIGURATION_ERROR', `Akun ${code} tidak tersedia`);
+        return account.id;
+      };
+      const revenue = toCents(saleReturn.revenueAmount);
+      const tax = toCents(saleReturn.taxAmount);
+      const restockedCost = toCents(saleReturn.restockedCost);
+      const refund = toCents(saleReturn.refundAmount);
+      const lines = [
+        ...(revenue ? [{ accountId: accountId(mappings.salesRevenue), debit: fromCents(revenue), credit: '0.00' }] : []),
+        ...(tax ? [{ accountId: accountId(mappings.taxPayable), debit: fromCents(tax), credit: '0.00' }] : []),
+        ...(refund ? [{ accountId: accountId(paymentAccount), debit: '0.00', credit: fromCents(refund) }] : []),
+        ...(restockedCost ? [
+          { accountId: accountId(mappings.inventory), debit: fromCents(restockedCost), credit: '0.00' },
+          { accountId: accountId(mappings.cogs), debit: '0.00', credit: fromCents(restockedCost) }
+        ] : [])
+      ];
+      if (!lines.length) return null;
+      const entryDate = new Date(saleReturn.createdAt ?? Date.now()).toISOString().slice(0, 10);
+      return createEntry({
+        entryDate,
+        description: `Retur penjualan POS ${saleReturn.saleId}`,
+        sourceType: 'pos_sale_return',
+        sourceId: saleReturn.id,
+        createdBy: saleReturn.actorId,
+        lines
+      }, transaction);
+    },
+
+    async postPurchaseJournal(purchase, transaction) {
+      const existing = await AccountingJournal.findOne({
+        where: { sourceType: 'pos_purchase', sourceId: purchase.id },
+        transaction
+      });
+      if (existing) return existing;
+      const mappings = await getMappings(transaction);
+      const accounts = await AccountingAccount.findAll({
+        where: { code: { [Op.in]: [mappings.inventory, mappings.payables] }, active: true },
+        transaction
+      });
+      const accountByCode = new Map(accounts.map((account) => [account.code, account]));
+      const inventory = accountByCode.get(mappings.inventory);
+      const payables = accountByCode.get(mappings.payables);
+      if (!inventory || !payables) {
+        throw new AppError(500, 'ACCOUNTING_CONFIGURATION_ERROR', 'Akun persediaan atau utang usaha tidak tersedia');
+      }
+      const amount = toCents(purchase.total);
+      if (!amount) return null;
+      const entryDate = purchase.purchaseDate;
+      const journalId = await createEntry({
+        entryDate,
+        description: `Pembelian ${purchase.invoiceNumber || purchase.id}`,
+        sourceType: 'pos_purchase',
+        sourceId: purchase.id,
+        lines: [
+          { accountId: inventory.id, debit: fromCents(amount), credit: '0.00' },
+          { accountId: payables.id, debit: '0.00', credit: fromCents(amount) }
+        ]
+      }, transaction);
+      await AccountingOpenItem.create({
+        kind: 'payable',
+        vendorId: purchase.vendorId,
+        reference: purchase.invoiceNumber || purchase.id,
+        description: `Pembelian ${purchase.invoiceNumber || purchase.id}`,
+        issueDate: entryDate,
+        total: fromCents(amount),
+        sourceType: 'pos_purchase',
+        sourceId: purchase.id
+      }, { transaction });
+      return journalId;
+    },
+
+    async postPurchaseReceiptJournal(receipt, transaction) {
+      const sourceType = 'po_receipt';
+      const existing = await AccountingJournal.findOne({
+        where: { sourceType, sourceId: receipt.id },
+        transaction
+      });
+      if (existing) return existing.id;
+      const amount = toCents(receipt.total);
+      if (!amount) return null;
+      const mappings = await getMappings(transaction);
+      const inventory = await findActiveAccountByCode(mappings.inventory, transaction);
+      const payables = await findActiveAccountByCode(mappings.payables, transaction);
+      const reference = receipt.invoiceNumber || receipt.id;
+      const description = `Penerimaan PO ${reference}`;
+      const journalId = await createEntry({
+        entryDate: receipt.receivedDate,
+        description,
+        sourceType,
+        sourceId: receipt.id,
+        createdBy: receipt.createdBy,
+        lines: [
+          { accountId: inventory.id, debit: fromCents(amount), credit: '0.00' },
+          { accountId: payables.id, debit: '0.00', credit: fromCents(amount) }
+        ]
+      }, transaction);
+      await AccountingOpenItem.create({
+        kind: 'payable',
+        vendorId: receipt.vendorId,
+        reference,
+        description,
+        issueDate: receipt.receivedDate,
+        total: fromCents(amount),
+        sourceType,
+        sourceId: receipt.id,
+        createdBy: receipt.createdBy
+      }, { transaction });
+      return journalId;
+    },
+
+    async closePeriod({ startDate, endDate }, userId) {
+      return db.transaction(async (transaction) => {
+        const existing = await AccountingPeriod.findOne({
+          where: {
+            startDate: { [Op.lte]: endDate },
+            endDate: { [Op.gte]: startDate }
+          },
+          transaction,
+          lock: transaction.LOCK.UPDATE
+        });
+        if (existing) {
+          if (existing.startDate === startDate && existing.endDate === endDate) return existing;
+          throw new AppError(409, 'ACCOUNTING_PERIOD_OVERLAP', 'Periode tutup buku bertumpang tindih dengan periode yang sudah ditutup');
+        }
+        return AccountingPeriod.create({
+          startDate,
+          endDate,
+          status: 'closed',
+          closedBy: userId
+        }, { transaction });
+      });
+    },
+
+    async listPeriods() {
+      return AccountingPeriod.findAll({ order: [['startDate', 'DESC']] });
+    },
+
+    async report(type, range) {
+      const supported = [
+        'trial-balance', 'income-statement', 'balance-sheet', 'general-ledger',
+        'cash-flow', 'inventory', 'receivables', 'payables', 'sales', 'purchases', 'tax'
+      ];
+      if (!supported.includes(type)) throw new AppError(404, 'REPORT_NOT_FOUND', 'Jenis laporan akuntansi tidak ditemukan');
+      if (type === 'inventory') {
+        const [products, materials] = await Promise.all([
+          Product.findAll({ where: { active: true }, order: [['name', 'ASC']] }),
+          RawMaterial.findAll({ where: { active: true }, order: [['name', 'ASC']] })
+        ]);
+        const data = [
+          ...products.map((item) => ({
+            name: item.name, sku: item.sku, quantity: item.stock, unit: item.unit,
+            value: fromCents(amountForQuantity(item.costPrice, item.stock)), inventoryType: 'produk'
+          })),
+          ...materials.map((item) => ({
+            name: item.name, sku: item.sku, quantity: item.stock, unit: item.unit,
+            value: fromCents(amountForQuantity(item.unitCost, item.stock)), inventoryType: 'bahan baku'
+          }))
+        ];
+        return { from: range.from, to: range.to, totalValue: fromCents(data.reduce((sum, item) => sum + toCents(item.value), 0)), data };
+      }
+
+      const cumulative = type === 'trial-balance' || type === 'balance-sheet' || type === 'receivables' || type === 'payables' || type === 'tax';
+      const entries = await reportEntries({ ...range, cumulative });
+      const balances = summarize(entries);
+      if (type === 'general-ledger') {
+        return { from: range.from, to: range.to, entries: entries.map(mapEntry) };
+      }
+      if (type === 'income-statement') {
+        const data = balances.filter((row) => ['revenue', 'expense'].includes(row.type));
+        const revenue = data.filter((row) => row.type === 'revenue').reduce((sum, row) => sum + toCents(row.balance), 0);
+        const expenses = data.filter((row) => row.type === 'expense').reduce((sum, row) => sum + toCents(row.balance), 0);
+        return { from: range.from, to: range.to, revenue: fromCents(revenue), expenses: fromCents(expenses), netProfit: fromCents(revenue - expenses), data };
+      }
+      if (type === 'balance-sheet') {
+        const data = balances.filter((row) => ['asset', 'liability', 'equity'].includes(row.type));
+        const incomeRows = balances.filter((row) => ['revenue', 'expense'].includes(row.type));
+        const netIncomeCents = incomeRows
+          .filter((row) => row.type === 'revenue').reduce((sum, row) => sum + toCents(row.balance), 0)
+          - incomeRows.filter((row) => row.type === 'expense').reduce((sum, row) => sum + toCents(row.balance), 0);
+        const netIncome = fromCents(netIncomeCents);
+        if (netIncomeCents) {
+          data.push({
+            accountId: 'current-earnings',
+            code: '—',
+            name: 'Laba berjalan',
+            type: 'equity',
+            normalBalance: 'credit',
+            debit: '0.00',
+            credit: '0.00',
+            balance: netIncome
+          });
+        }
+        const totalFor = (accountType) => data
+          .filter((row) => row.type === accountType)
+          .reduce((sum, row) => sum + toCents(row.balance), 0);
+        return {
+          asOf: range.to,
+          assets: fromCents(totalFor('asset')),
+          liabilities: fromCents(totalFor('liability')),
+          equity: fromCents(totalFor('equity')),
+          netIncome,
+          data
+        };
+      }
+      if (type === 'cash-flow') {
+        const accounts = await AccountingAccount.findAll({
+          where: { code: { [Op.in]: Object.values((await getMappings()).paymentMethods) } }
+        });
+        const accountIds = new Set(accounts.map((account) => account.id));
+        const lines = entries.flatMap((entry) => (entry.lines ?? []).filter((line) => accountIds.has(line.accountId)));
+        const inflow = lines.reduce((sum, line) => sum + toCents(line.debit), 0);
+        const outflow = lines.reduce((sum, line) => sum + toCents(line.credit), 0);
+        return { from: range.from, to: range.to, inflow: fromCents(inflow), outflow: fromCents(outflow), netCashFlow: fromCents(inflow - outflow) };
+      }
+      const mappings = await getMappings();
+      const accountType = type === 'receivables' ? mappings.receivables : type === 'payables' ? mappings.payables : null;
+      const targetAccount = type === 'tax' ? mappings.taxPayable : accountType;
+      const filtered = targetAccount
+        ? balances.filter((row) => row.code === targetAccount)
+        : balances;
+      if (type === 'sales' || type === 'purchases') {
+        const source = type === 'sales' ? 'pos_sale' : 'pos_purchase';
+        const sourceEntries = entries.filter((entry) => entry.sourceType === source).map(mapEntry);
+        return { from: range.from, to: range.to, count: sourceEntries.length, entries: sourceEntries };
+      }
+      const accountRows = type === 'trial-balance' ? balances : filtered;
+      return { from: range.from, to: range.to, data: accountRows };
+    },
+
+    async dashboard(range) {
+      const [income, balances] = await Promise.all([
+        this.report('income-statement', range),
+        reportEntries({ ...range, cumulative: true }).then(summarize)
+      ]);
+      const mappings = await getMappings();
+      const balanceFor = (code) => balances.find((row) => row.code === code)?.balance ?? '0.00';
+      return {
+        from: range.from,
+        to: range.to,
+        revenue: income.revenue,
+        expenses: income.expenses,
+        netProfit: income.netProfit,
+        cash: balanceFor(mappings.paymentMethods.cash),
+        bank: balanceFor(mappings.paymentMethods.bank_transfer),
+        receivables: balanceFor(mappings.receivables),
+        payables: balanceFor(mappings.payables)
+      };
+    }
+  };
+}
+
+const defaultAccountingService = createAccountingService();
+export const postSaleJournal = (...args) => defaultAccountingService.postSaleJournal(...args);
+export const postSaleReturnJournal = (...args) => defaultAccountingService.postSaleReturnJournal(...args);
+export const postPurchaseJournal = (...args) => defaultAccountingService.postPurchaseJournal(...args);
+export const postPurchaseReceiptJournal = (...args) => defaultAccountingService.postPurchaseReceiptJournal(...args);
+export const postInventoryLossJournal = (...args) => defaultAccountingService.postInventoryLossJournal(...args);
+export const postInventoryAdjustmentJournal = (...args) => defaultAccountingService.postInventoryAdjustmentJournal(...args);
+export const getPosAccountingSettings = (...args) => defaultAccountingService.getPosSettings(...args);
+export const accountingService = defaultAccountingService;

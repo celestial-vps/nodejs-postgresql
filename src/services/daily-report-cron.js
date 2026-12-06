@@ -1,0 +1,112 @@
+import { createTransport } from 'nodemailer';
+import { schedule } from 'node-cron';
+import { config } from '../config/env.js';
+import { logger } from '../config/logger.js';
+import { DailyReportRunRepository } from '../repositories/daily-report-run-repository.js';
+import { getReport } from './report-service.js';
+import { getDateInTimeZone } from '../utils/time-zone.js';
+
+const runs = new DailyReportRunRepository();
+
+function escapeHtml(value) {
+  return String(value).replace(/[&<>"']/g, (character) => ({
+    '&': '&amp;',
+    '<': '&lt;',
+    '>': '&gt;',
+    '"': '&quot;',
+    "'": '&#39;'
+  })[character]);
+}
+
+export function dailyReportEmailContent(report) {
+  const products = report.topProducts.map((product) => (
+    `<tr><td>${escapeHtml(product.productName)}</td><td>${escapeHtml(product.sku)}</td>` +
+    `<td>${escapeHtml(product.quantity)}</td><td>${escapeHtml(product.revenue)}</td></tr>`
+  )).join('');
+  const productLines = report.topProducts.map((product) => (
+    `${product.productName} (${product.sku}): ${product.quantity} unit, Rp${product.revenue}`
+  )).join('\n') || 'Tidak ada transaksi berhasil.';
+  return {
+    subject: `Ringkasan POS ${report.date}`,
+    text: [
+      `Ringkasan transaksi ${report.date} (${report.timeZone})`,
+      `Omzet berhasil: Rp${report.revenue}`,
+      `Jumlah transaksi berhasil: ${report.transactionCount}`,
+      'Produk terlaris:',
+      productLines
+    ].join('\n'),
+    html: `<h1>Ringkasan POS ${escapeHtml(report.date)}</h1>` +
+      `<p>Zona waktu: ${escapeHtml(report.timeZone)}</p>` +
+      `<p>Omzet berhasil: Rp${escapeHtml(report.revenue)}</p>` +
+      `<p>Jumlah transaksi berhasil: ${escapeHtml(report.transactionCount)}</p>` +
+      '<h2>Produk terlaris</h2>' +
+      `<table><thead><tr><th>Produk</th><th>SKU</th><th>Qty</th><th>Omzet</th></tr></thead>` +
+      `<tbody>${products || '<tr><td colspan="4">Tidak ada transaksi berhasil.</td></tr>'}</tbody></table>`
+  };
+}
+
+export function createDailyReportJob({
+  mailer,
+  recipient,
+  timezone = config.DAILY_REPORT_TIMEZONE,
+  reportService = getReport,
+  runRepository = runs,
+  clock = () => new Date(),
+  log = logger,
+  sender = config.SMTP_FROM
+}) {
+  async function runForDate(date = getDateInTimeZone(clock(), timezone)) {
+    const claimed = await runRepository.claim(date);
+    if (!claimed) return { sent: false, skipped: true, date };
+
+    try {
+      const report = await reportService({ period: 'daily', date, timeZone: timezone });
+      await mailer.sendMail({
+        from: sender,
+        to: recipient,
+        ...dailyReportEmailContent({ ...report, date, timeZone: timezone })
+      });
+      await runRepository.markSent(date);
+      return { sent: true, date };
+    } catch (error) {
+      const errorCode = error.code ?? 'DAILY_REPORT_FAILED';
+      await runRepository.release(date, errorCode);
+      throw error;
+    }
+  }
+
+  return {
+    runForDate,
+    start(cronExpression = config.dailyReport?.cron ?? config.DAILY_REPORT_CRON) {
+      return schedule(cronExpression, () => {
+        void runForDate().catch((error) => {
+          log.error({ errorCode: error.code ?? 'DAILY_REPORT_FAILED' }, 'daily sales report failed');
+        });
+      }, {
+        timezone,
+        noOverlap: true
+      });
+    }
+  };
+}
+
+export function createConfiguredDailyReportCron() {
+  if (!config.dailyReport || !config.smtp) return null;
+  const mailer = createTransport({
+    ...config.smtp,
+    connectionTimeout: 10000,
+    socketTimeout: 30000
+  });
+  const job = createDailyReportJob({
+    mailer,
+    recipient: config.dailyReport.recipient,
+    timezone: config.dailyReport.timezone
+  });
+  const task = job.start(config.dailyReport.cron);
+  return {
+    stop() {
+      task.stop();
+      mailer.close();
+    }
+  };
+}
