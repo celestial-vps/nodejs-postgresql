@@ -1,9 +1,55 @@
 import { accountingService } from '../services/accounting-service.js';
+import { accountingRecurringJournalService } from '../services/accounting-recurring-journal-service.js';
+import { accountingCloseChecklistService } from '../services/accounting-close-checklist-service.js';
+import { bankReconciliationService } from '../services/bank-reconciliation-service.js';
 import { asyncHandler } from '../utils/async-handler.js';
 import { successResponse } from '../utils/api-response.js';
 
 export const dashboard = asyncHandler(async (request, response) => {
   response.json(successResponse(await accountingService.dashboard(request.validatedQuery)));
+});
+
+export const listFxRates = asyncHandler(async (request, response) => {
+  response.json(successResponse(await accountingService.listFxRates(request.validatedQuery.currencyCode)));
+});
+
+export const saveFxRate = asyncHandler(async (request, response) => {
+  response.status(201).json(successResponse(
+    await accountingService.saveFxRate(request.body, request.user.id)
+  ));
+});
+
+export const revalueForeignCurrency = asyncHandler(async (request, response) => {
+  response.status(201).json(successResponse(
+    await accountingService.revalueForeignCurrency(request.body, request.user.id)
+  ));
+});
+
+export const previewBankReconciliation = asyncHandler(async (request, response) => {
+  response.json(successResponse(await bankReconciliationService.preview(request.body)));
+});
+
+export const saveBankReconciliation = asyncHandler(async (request, response) => {
+  response.status(201).json(successResponse(
+    await bankReconciliationService.save(request.body, request.user.id)
+  ));
+});
+
+export const listBankReconciliations = asyncHandler(async (_request, response) => {
+  response.json(successResponse(await bankReconciliationService.list()));
+});
+
+export const listBankReconciliationLines = asyncHandler(async (request, response) => {
+  response.json(successResponse(await bankReconciliationService.listLines(request.params.reconciliationId)));
+});
+
+export const matchBankReconciliationLine = asyncHandler(async (request, response) => {
+  response.json(successResponse(await bankReconciliationService.matchLine(
+    request.params.reconciliationId,
+    request.params.lineId,
+    request.body.journalLineId,
+    request.user.id
+  )));
 });
 
 export const forecastCashFlow = asyncHandler(async (request, response) => {
@@ -32,6 +78,29 @@ export const listJournals = asyncHandler(async (request, response) => {
 
 export const createJournal = asyncHandler(async (request, response) => {
   response.status(201).json(successResponse(await accountingService.createJournal(request.body, request.user.id)));
+});
+
+export const listRecurringJournals = asyncHandler(async (_request, response) => {
+  response.json(successResponse(await accountingRecurringJournalService.list()));
+});
+
+export const createRecurringJournal = asyncHandler(async (request, response) => {
+  response.status(201).json(successResponse(
+    await accountingRecurringJournalService.create(request.body, request.user.id)
+  ));
+});
+
+export const updateRecurringJournal = asyncHandler(async (request, response) => {
+  response.json(successResponse(
+    await accountingRecurringJournalService.setActive(request.params.id, request.body.active)
+  ));
+});
+
+export const processDueRecurringJournals = asyncHandler(async (request, response) => {
+  const asOf = request.body.asOf ?? new Date().toISOString().slice(0, 10);
+  response.json(successResponse(
+    await accountingRecurringJournalService.processDue(asOf, request.user.id)
+  ));
 });
 
 export const createOpeningBalance = asyncHandler(async (request, response) => {
@@ -116,6 +185,38 @@ export const updateSettings = asyncHandler(async (request, response) => {
 
 export const listPeriods = asyncHandler(async (request, response) => {
   response.json(successResponse(await accountingService.listPeriods()));
+});
+
+export const getCloseChecklist = asyncHandler(async (request, response) => {
+  response.json(successResponse(await accountingCloseChecklistService.getByRange(request.validatedQuery)));
+});
+
+export const createCloseChecklist = asyncHandler(async (request, response) => {
+  response.status(201).json(successResponse(
+    await accountingCloseChecklistService.create(request.body, request.user.id)
+  ));
+});
+
+export const completeCloseChecklistTask = asyncHandler(async (request, response) => {
+  response.json(successResponse(
+    await accountingCloseChecklistService.completeTask(
+      request.params.checklistId,
+      request.params.taskId,
+      request.body,
+      request.user.id
+    )
+  ));
+});
+
+export const reviewCloseChecklistTask = asyncHandler(async (request, response) => {
+  response.json(successResponse(
+    await accountingCloseChecklistService.reviewTask(
+      request.params.checklistId,
+      request.params.taskId,
+      request.body,
+      request.user.id
+    )
+  ));
 });
 
 export const closePeriod = asyncHandler(async (request, response) => {

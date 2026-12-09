@@ -27,6 +27,25 @@ export const get = asyncHandler(async (request, response) => {
   ));
 });
 
+export const listBarcodeAliases = asyncHandler(async (request, response) => {
+  const aliases = await productService.listProductBarcodeAliases(request.params.id);
+  response.json(successResponse(aliases.map((alias) => alias.get({ plain: true }))));
+});
+
+export const createBarcodeAlias = asyncHandler(async (request, response) => {
+  const alias = await productService.createProductBarcodeAlias(
+    request.params.id,
+    request.body,
+    request.user.id
+  );
+  response.status(201).json(successResponse(alias.get({ plain: true })));
+});
+
+export const deactivateBarcodeAlias = asyncHandler(async (request, response) => {
+  await productService.deactivateProductBarcodeAlias(request.params.id, request.params.aliasId);
+  response.status(204).end();
+});
+
 export const create = asyncHandler(async (request, response) => {
   response.status(201).json(successResponse(
     productDto(await productService.createProduct(request.body, request.user.id), { includeCostPrice: true })

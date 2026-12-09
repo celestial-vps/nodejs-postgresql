@@ -105,7 +105,7 @@ export function createErpService({
 
     async reportSales(range) {
       const { start, end } = dateBounds(range);
-      const rows = await repo.listSales(start, new Date(end));
+      const rows = await repo.listSales(start, new Date(end), range.branchIds ?? null);
       const data = rows.map((sale) => ({
         id: sale.id, date: sale.createdAt, customerId: sale.customerId,
         customerName: sale.customer?.name ?? null, total: sale.total, status: sale.status

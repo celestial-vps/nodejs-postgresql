@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { UniqueConstraintError } from 'sequelize';
 import { sequelize } from '../config/database.js';
+import { logger } from '../config/logger.js';
 import { ProductRepository } from '../repositories/product-repository.js';
 import { SaleRepository } from '../repositories/sale-repository.js';
 import { calculateSale } from '../utils/money.js';
@@ -21,6 +22,7 @@ import { getPosAccountingSettings } from './accounting-service.js';
 import { assertCustomerCreditAvailable } from './customer-credit-service.js';
 import { getPosBusinessPolicy } from './pos-business-policy.js';
 import { resolveCurrentPriceRules } from './pos-price-rules.js';
+import { posMerchandisingService as defaultPosMerchandisingService } from './pos-merchandising-service.js';
 import { loyaltyPointsService as defaultLoyaltyPointsService } from './loyalty-points-service.js';
 import { inventoryService as defaultInventoryService } from './inventory-service.js';
 import { inventoryAlertService as defaultInventoryAlertService } from './inventory-alert-service.js';
@@ -131,6 +133,7 @@ export function createSaleService({
   loyaltyPoints = defaultLoyaltyPointsService,
   inventory = defaultInventoryService,
   inventoryAlerts = defaultInventoryAlertService,
+  merchandising = defaultPosMerchandisingService,
   userNotificationModel = UserNotification,
   models = {
     CashierShift, Customer, CustomerStoreCreditTransaction, PosPriceRule, PosPromotion,
@@ -223,6 +226,9 @@ export function createSaleService({
             const product = productById.get(productId);
             if (!product.active) throw new AppError(409, 'PRODUCT_INACTIVE', `Product ${product.sku} is inactive`);
           }
+          const merchandisingStatuses = await merchandising.assertCheckoutProducts(
+            [...quantities.keys()], input.warehouseId, transaction, quantities
+          );
 
           const now = new Date();
           const appliedPriceRules = models.PosPriceRule
@@ -244,7 +250,15 @@ export function createSaleService({
           const basePrices = new Map();
           for (const [productId, rule] of appliedPriceRules) basePrices.set(productId, rule.unitPrice);
           for (const productId of quantities.keys()) {
-            if (!basePrices.has(productId)) basePrices.set(productId, productById.get(productId).salePrice);
+            const product = productById.get(productId);
+            const merchandisingStatus = merchandisingStatuses.get(String(productId).toLowerCase());
+            const regularPrice = Number(merchandisingStatus?.markdownPrice);
+            if (merchandisingStatus?.status === 'clearance' && regularPrice > 0) {
+              const currentPrice = Number(basePrices.get(productId) ?? product.salePrice);
+              basePrices.set(productId, Math.min(currentPrice, regularPrice).toFixed(2));
+            } else if (!basePrices.has(productId)) {
+              basePrices.set(productId, product.salePrice);
+            }
           }
           const activeOffers = input.applyOffers === true
             ? await models.PosPromotion.findAll({
@@ -510,6 +524,22 @@ export function createSaleService({
           ? execute(parentTransaction)
           : sequelizeClient.transaction(execute));
       } catch (error) {
+        if (!parentTransaction && error.posBlockedCheckoutItems?.length) {
+          try {
+            const attemptId = randomUUID();
+            await merchandising.recordBlockedCheckoutAttempts(error.posBlockedCheckoutItems.map((item) => ({
+              attemptId,
+              branchId: item.branchId,
+              productId: item.productId,
+              attemptedBy: userId,
+              quantity: item.quantity,
+              channel: input.channel ?? 'in_store',
+              reason: item.reason
+            })));
+          } catch (recordError) {
+            logger.error({ err: recordError }, 'Failed to record blocked POS checkout attempt');
+          }
+        }
         if (idempotencyKey && error instanceof UniqueConstraintError) {
           const existing = await saleRepository.findByIdempotencyKey(idempotencyKey);
           if (existing) {

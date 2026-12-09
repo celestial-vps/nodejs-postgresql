@@ -38,6 +38,14 @@ const schema = Joi.object({
   JWT_ACCESS_TTL: Joi.string().pattern(/^\d+[smhd]$/).default('15m'),
   REFRESH_TOKEN_TTL_SECONDS: Joi.number().integer().min(60).default(2592000),
   MFA_ENCRYPTION_KEY: Joi.string().optional(),
+  HR_PAYROLL_FINANCE_ENABLED: Joi.boolean().default(true),
+  HR_BANK_EXPORT_COLUMNS: Joi.string().default('employee_code,employee_name,bank_name,account_holder,account_number,amount,reference').custom((value, helpers) => {
+    const allowed = new Set(['employee_id','employee_code','employee_name','bank_name','account_holder','account_number','amount','reference','branch_code']);
+    const columns = value.split(',').map((column) => column.trim());
+    if (!columns.length || columns.some((column) => !allowed.has(column)) || new Set(columns).size !== columns.length
+      || !columns.includes('account_number') || !columns.includes('amount')) return helpers.error('string.bankExportColumns');
+    return columns.join(',');
+  }).messages({ 'string.bankExportColumns': 'HR_BANK_EXPORT_COLUMNS must contain unique supported fields and include account_number and amount' }),
   CORS_ORIGINS: Joi.string().default('').custom((value, helpers) => {
     const valid = value.split(',').filter(Boolean).every((origin) => {
       try {
@@ -53,6 +61,21 @@ const schema = Joi.object({
   PAYMENT_ADAPTER_MODULE: Joi.string().allow('').default(''),
   XENDIT_SECRET_KEY: Joi.string().min(1).optional(),
   XENDIT_CALLBACK_TOKEN: Joi.string().min(20).optional(),
+  MARKETPLACE_PROVIDER: Joi.string().valid('disabled', 'custom').default('disabled'),
+  MARKETPLACE_ENABLED: Joi.boolean().default(false),
+  MARKETPLACE_ADAPTER_MODULE: Joi.string().allow('').default(''),
+  MARKETPLACE_API_BASE_URL: Joi.string().uri({ scheme: ['https'] }).allow('').default(''),
+  MARKETPLACE_API_KEY: Joi.string().allow('').default(''),
+  MARKETPLACE_API_SECRET: Joi.string().allow('').default(''),
+  MARKETPLACE_WEBHOOK_SECRET: Joi.string().allow('').default(''),
+  COURIER_PROVIDER: Joi.string().valid('disabled', 'custom').default('disabled'),
+  COURIER_ENABLED: Joi.boolean().default(false),
+  COURIER_ADAPTER_MODULE: Joi.string().allow('').default(''),
+  COURIER_API_BASE_URL: Joi.string().uri({ scheme: ['https'] }).allow('').default(''),
+  COURIER_API_KEY: Joi.string().allow('').default(''),
+  COURIER_API_SECRET: Joi.string().allow('').default(''),
+  COURIER_ACCOUNT_ID: Joi.string().allow('').default(''),
+  COURIER_WEBHOOK_SECRET: Joi.string().allow('').default(''),
   OUTBOX_POLL_INTERVAL_MS: Joi.number().integer().min(100).default(1000),
   DAILY_REPORT_CRON: Joi.string().default('0 21 * * *').custom((value, helpers) => (
     validateCronExpression(value) ? value : helpers.error('string.cron')
@@ -78,6 +101,18 @@ const schema = Joi.object({
       return helpers.error('string.timezone');
     }
   }).messages({ 'string.timezone': '"ACCOUNTING_DEPRECIATION_TIMEZONE" must be a valid IANA timezone' }),
+  ACCOUNTING_RECURRING_JOURNALS_ENABLED: Joi.boolean().default(false),
+  ACCOUNTING_RECURRING_JOURNALS_CRON: Joi.string().default('0 5 * * *').custom((value, helpers) => (
+    validateCronExpression(value) ? value : helpers.error('string.cron')
+  )).messages({ 'string.cron': '"ACCOUNTING_RECURRING_JOURNALS_CRON" must be a valid cron expression' }),
+  ACCOUNTING_RECURRING_JOURNALS_TIMEZONE: Joi.string().default('Asia/Jakarta').custom((value, helpers) => {
+    try {
+      new Intl.DateTimeFormat('en-US', { timeZone: value });
+      return value;
+    } catch {
+      return helpers.error('string.timezone');
+    }
+  }).messages({ 'string.timezone': '"ACCOUNTING_RECURRING_JOURNALS_TIMEZONE" must be a valid IANA timezone' }),
   INVENTORY_RESERVATION_MAINTENANCE_ENABLED: Joi.boolean().default(true),
   INVENTORY_RESERVATION_TTL_HOURS: Joi.number().integer().min(1).max(720).default(24),
   INVENTORY_RESERVATION_MAINTENANCE_CRON: Joi.string().default('*/15 * * * *').custom((value, helpers) => (
@@ -179,6 +214,18 @@ if (environment.PAYMENT_PROVIDER === 'xendit' && !environment.XENDIT_SECRET_KEY)
 if (environment.PAYMENT_PROVIDER === 'xendit' && !environment.XENDIT_CALLBACK_TOKEN) {
   configurationErrors.push('XENDIT_CALLBACK_TOKEN: required when PAYMENT_PROVIDER=xendit');
 }
+if (environment.MARKETPLACE_ENABLED && environment.MARKETPLACE_PROVIDER === 'disabled') {
+  configurationErrors.push('MARKETPLACE_PROVIDER: select a provider when MARKETPLACE_ENABLED=true');
+}
+if (environment.MARKETPLACE_ENABLED && !environment.MARKETPLACE_ADAPTER_MODULE) {
+  configurationErrors.push('MARKETPLACE_ADAPTER_MODULE: required when MARKETPLACE_ENABLED=true');
+}
+if (environment.COURIER_ENABLED && environment.COURIER_PROVIDER === 'disabled') {
+  configurationErrors.push('COURIER_PROVIDER: select a provider when COURIER_ENABLED=true');
+}
+if (environment.COURIER_ENABLED && !environment.COURIER_ADAPTER_MODULE) {
+  configurationErrors.push('COURIER_ADAPTER_MODULE: required when COURIER_ENABLED=true');
+}
 if (hasDatabaseFields) {
   for (const field of ['DB_HOST', 'DB_USERNAME', 'DATABASE']) {
     if (!environment[field]) configurationErrors.push(`${field}: is required when configuring PostgreSQL with DB_* variables`);
@@ -224,6 +271,8 @@ if (configurationErrors.length > 0) {
 
 export const config = {
   ...environment,
+  hrPayrollFinanceEnabled: environment.HR_PAYROLL_FINANCE_ENABLED,
+  hrBankExportColumns: environment.HR_BANK_EXPORT_COLUMNS.split(',').map((column) => column.trim()),
   databaseConfig: environment.DB_HOST
     ? {
         dialect: 'postgres',
@@ -248,6 +297,25 @@ export const config = {
   kafkaBrokers: environment.KAFKA_BROKERS.split(',').map((broker) => broker.trim()).filter(Boolean),
   paymentProvider: environment.PAYMENT_PROVIDER,
   paymentAdapterModule: environment.PAYMENT_ADAPTER_MODULE,
+  marketplace: {
+    enabled: environment.MARKETPLACE_ENABLED,
+    provider: environment.MARKETPLACE_PROVIDER,
+    adapterModule: environment.MARKETPLACE_ADAPTER_MODULE,
+    apiBaseUrl: environment.MARKETPLACE_API_BASE_URL,
+    apiKey: environment.MARKETPLACE_API_KEY,
+    apiSecret: environment.MARKETPLACE_API_SECRET,
+    webhookSecret: environment.MARKETPLACE_WEBHOOK_SECRET
+  },
+  courier: {
+    enabled: environment.COURIER_ENABLED,
+    provider: environment.COURIER_PROVIDER,
+    adapterModule: environment.COURIER_ADAPTER_MODULE,
+    apiBaseUrl: environment.COURIER_API_BASE_URL,
+    apiKey: environment.COURIER_API_KEY,
+    apiSecret: environment.COURIER_API_SECRET,
+    accountId: environment.COURIER_ACCOUNT_ID,
+    webhookSecret: environment.COURIER_WEBHOOK_SECRET
+  },
   mockPaymentFailureRate: environment.MOCK_PAYMENT_FAILURE_RATE,
   uploadsDir: resolve(environment.UPLOADS_DIR),
   hrDocumentsDir: resolve(environment.HR_DOCUMENTS_DIR),
@@ -287,6 +355,11 @@ export const config = {
     enabled: environment.ACCOUNTING_DEPRECIATION_ENABLED,
     cron: environment.ACCOUNTING_DEPRECIATION_CRON,
     timezone: environment.ACCOUNTING_DEPRECIATION_TIMEZONE
+  },
+  accountingRecurringJournals: {
+    enabled: environment.ACCOUNTING_RECURRING_JOURNALS_ENABLED,
+    cron: environment.ACCOUNTING_RECURRING_JOURNALS_CRON,
+    timezone: environment.ACCOUNTING_RECURRING_JOURNALS_TIMEZONE
   },
   inventoryReservationMaintenance: {
     enabled: environment.INVENTORY_RESERVATION_MAINTENANCE_ENABLED,

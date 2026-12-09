@@ -1,8 +1,17 @@
 import { Router } from 'express';
 import {
   closePeriod,
+  completeCloseChecklistTask,
+  createCloseChecklist,
+  listBankReconciliations,
+  listBankReconciliationLines,
+  listFxRates,
+  matchBankReconciliationLine,
+  previewBankReconciliation,
+  saveBankReconciliation,
   capitalizeAsset,
   configureAsset,
+  createRecurringJournal,
   createCashTransaction,
   createExpense,
   createAccount,
@@ -11,6 +20,7 @@ import {
   createReceivable,
   dashboard,
   forecastCashFlow,
+  getCloseChecklist,
   getPosSettings,
   getReceivablesAging,
   getSettings,
@@ -21,12 +31,18 @@ import {
   listParties,
   listPeriods,
   postAssetDepreciation,
+  processDueRecurringJournals,
+  listRecurringJournals,
   reopenPeriod,
+  reviewCloseChecklistTask,
   recordReceivableFollowUp,
   report,
+  revalueForeignCurrency,
+  saveFxRate,
   settleOpenItem,
   simulateFinancialScenario,
   updateAccount,
+  updateRecurringJournal,
   updateSettings
 } from '../controllers/accounting-controller.js';
 import { authenticate, authorize } from '../middleware/auth.js';
@@ -38,6 +54,14 @@ const router = Router();
 router.get('/pos-settings', authenticate, getPosSettings);
 router.use(authenticate, authorize('admin'));
 router.get('/dashboard', validateQuery(requestSchemas.accountingRange), dashboard);
+router.get('/fx-rates', validateQuery(requestSchemas.accountingFxRateList), listFxRates);
+router.put('/fx-rates', validate(requestSchemas.accountingFxRateCreate), saveFxRate);
+router.post('/fx-revaluations', validate(requestSchemas.accountingFxRevaluation), revalueForeignCurrency);
+router.get('/bank-reconciliations', listBankReconciliations);
+router.post('/bank-reconciliations/preview', validate(requestSchemas.accountingBankReconciliation), previewBankReconciliation);
+router.post('/bank-reconciliations', validate(requestSchemas.accountingBankReconciliation), saveBankReconciliation);
+router.get('/bank-reconciliations/:reconciliationId/lines', validate(requestSchemas.accountingBankReconciliationLinesParams, 'params'), listBankReconciliationLines);
+router.post('/bank-reconciliations/:reconciliationId/lines/:lineId/match', validate(requestSchemas.accountingBankReconciliationLinesParams, 'params'), validate(requestSchemas.accountingBankReconciliationMatch), matchBankReconciliationLine);
 router.get('/cash-flow/forecast', validateQuery(requestSchemas.accountingCashForecastQuery), forecastCashFlow);
 router.get('/financial-scenarios', validateQuery(requestSchemas.accountingFinancialScenarioQuery), simulateFinancialScenario);
 router.get('/accounts', listAccounts);
@@ -45,6 +69,10 @@ router.post('/accounts', validate(requestSchemas.accountingAccountCreate), creat
 router.patch('/accounts/:id', validateUuidParam, validate(requestSchemas.accountingAccountUpdate), updateAccount);
 router.get('/journals', validateQuery(requestSchemas.accountingRange), listJournals);
 router.post('/journals', validate(requestSchemas.accountingJournalCreate), createJournal);
+router.get('/recurring-journals', listRecurringJournals);
+router.post('/recurring-journals', validate(requestSchemas.accountingRecurringJournalCreate), createRecurringJournal);
+router.patch('/recurring-journals/:id', validateUuidParam, validate(requestSchemas.accountingRecurringJournalUpdate), updateRecurringJournal);
+router.post('/recurring-journals/process-due', validate(requestSchemas.accountingRecurringJournalProcess), processDueRecurringJournals);
 router.post('/opening-balances', validate(requestSchemas.accountingOpeningBalance), createOpeningBalance);
 router.post('/cash-transactions', validate(requestSchemas.accountingCashTransaction), createCashTransaction);
 router.post('/expenses', validate(requestSchemas.accountingExpense), createExpense);
@@ -61,6 +89,10 @@ router.post('/assets/:id/depreciations', validateUuidParam, validate(requestSche
 router.get('/settings', getSettings);
 router.patch('/settings', validate(requestSchemas.accountingSettingsUpdate), updateSettings);
 router.get('/periods', listPeriods);
+router.get('/periods/close-checklists', validateQuery(requestSchemas.accountingCloseChecklistRange), getCloseChecklist);
+router.post('/periods/close-checklists', validate(requestSchemas.accountingCloseChecklistRange), createCloseChecklist);
+router.patch('/periods/close-checklists/:checklistId/tasks/:taskId/complete', validate(requestSchemas.accountingCloseTaskParams, 'params'), validate(requestSchemas.accountingCloseTaskComplete), completeCloseChecklistTask);
+router.post('/periods/close-checklists/:checklistId/tasks/:taskId/review', validate(requestSchemas.accountingCloseTaskParams, 'params'), validate(requestSchemas.accountingCloseTaskReview), reviewCloseChecklistTask);
 router.post('/periods/close', validate(requestSchemas.accountingPeriodClose), closePeriod);
 router.post('/periods/:id/reopen', validateUuidParam, validate(requestSchemas.accountingPeriodReopen), reopenPeriod);
 router.get('/reports/:type', validateQuery(requestSchemas.accountingRange), report);

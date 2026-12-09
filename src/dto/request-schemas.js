@@ -38,6 +38,9 @@ const uuid = Joi.string().guid({
 const roleCode = Joi.string().trim().lowercase().pattern(/^[a-z][a-z0-9_-]{1,49}$/);
 
 export const requestSchemas = {
+  globalSearch: Joi.object({
+    q: Joi.string().trim().min(2).max(100).required()
+  }),
   login: Joi.object({
     email: Joi.string().trim().lowercase().email().max(254).required(),
     password: Joi.string().min(1).max(200).required()
@@ -577,6 +580,7 @@ export const requestSchemas = {
   inventoryFulfillmentCreate: Joi.object({
     saleId: uuid.required(),
     fulfillmentType: Joi.string().valid('pickup', 'delivery').default('delivery'),
+    pickupSlotId: uuid.when('fulfillmentType', { is: 'pickup', then: Joi.required(), otherwise: Joi.forbidden() }),
     recipientName: optionalText(160),
     deliveryAddress: optionalText(1000),
     pickupLocation: optionalText(240),
@@ -631,7 +635,8 @@ export const requestSchemas = {
         productId: uuid.required(),
         quantity: Joi.number().integer().min(1).max(100000).required(),
         serialNumbers: Joi.array().items(text(160)).unique().max(100000),
-        reservationId: uuid.optional()
+        reservationId: uuid.optional(),
+        note: optionalText(500)
       })).min(1).max(100).unique('productId').required(),
       warehouseId: uuid.optional(),
       discount: Joi.object({
@@ -817,15 +822,65 @@ export const requestSchemas = {
     name: text(120),
     active: Joi.boolean()
   }).min(1),
+  accountingBankReconciliation: Joi.object({
+    accountId: uuid.required(),
+    statementReference: text(120).required(),
+    statementDate: isoDate.required(),
+    lines: Joi.array().items(Joi.object({
+      transactionDate: isoDate.required(),
+      description: text(300).required(),
+      reference: optionalText(120),
+      direction: Joi.string().valid('in', 'out').required(),
+      amount: decimalString().required().custom((value, helpers) =>
+        Number(value) > 0 ? value : helpers.error('any.invalid')
+      )
+    })).min(1).max(1000).required()
+  }),
+  accountingBankReconciliationLinesParams: Joi.object({
+    reconciliationId: uuid.required(),
+    lineId: uuid.optional()
+  }).unknown(false),
+  accountingBankReconciliationMatch: Joi.object({
+    journalLineId: uuid.required()
+  }),
   accountingJournalCreate: Joi.object({
     entryDate: isoDate.required(),
     description: text(500).required(),
+    currencyCode: Joi.string().trim().uppercase().pattern(/^[A-Z]{3}$/),
+    exchangeRate: Joi.number().positive().max(1000000000).precision(8),
     lines: Joi.array().items(Joi.object({
       accountId: uuid.required(),
       description: optionalText(300),
       debit: decimalString().required(),
       credit: decimalString().required()
     })).min(2).max(100).required()
+  }),
+  accountingRecurringJournalCreate: Joi.object({
+    name: text(160).required(),
+    description: text(500).required(),
+    startDate: isoDate.required(),
+    endDate: isoDate.allow(null).optional(),
+    dayOfMonth: Joi.number().integer().min(1).max(28).required(),
+    lines: Joi.array().items(Joi.object({
+      accountId: uuid.required(),
+      description: optionalText(300),
+      debit: decimalString().required(),
+      credit: decimalString().required()
+    })).min(2).max(100).required().custom((lines, helpers) => {
+      if (lines.reduce((sum, line) => sum + Math.round(Number(line.debit) * 100), 0) !==
+          lines.reduce((sum, line) => sum + Math.round(Number(line.credit) * 100), 0)) {
+        return helpers.error('any.invalid');
+      }
+      return lines;
+    }).messages({ 'any.invalid': 'Total debit dan kredit template harus seimbang' })
+  }).custom((value, helpers) => value.endDate && value.endDate < value.startDate
+    ? helpers.error('date.range')
+    : value),
+  accountingRecurringJournalUpdate: Joi.object({
+    active: Joi.boolean().required()
+  }),
+  accountingRecurringJournalProcess: Joi.object({
+    asOf: isoDate.optional()
   }),
   accountingOpeningBalance: Joi.object({
     entryDate: isoDate.required(),
@@ -897,6 +952,7 @@ export const requestSchemas = {
     periodDate: isoDate.required()
   }),
   accountingSettingsUpdate: Joi.object({
+    functionalCurrency: Joi.string().trim().uppercase().pattern(/^[A-Z]{3}$/),
     salesRevenue: Joi.string().trim().uppercase().pattern(/^[A-Z0-9._-]{2,20}$/),
     inventory: Joi.string().trim().uppercase().pattern(/^[A-Z0-9._-]{2,20}$/),
     cogs: Joi.string().trim().uppercase().pattern(/^[A-Z0-9._-]{2,20}$/),
@@ -920,6 +976,20 @@ export const requestSchemas = {
       edc: Joi.string().trim().uppercase().pattern(/^[A-Z0-9._-]{2,20}$/)
     })
   }).min(1),
+  accountingFxRateCreate: Joi.object({
+    currencyCode: Joi.string().trim().uppercase().pattern(/^[A-Z]{3}$/).required(),
+    effectiveDate: isoDate.required(),
+    functionalUnitsPerUnit: Joi.number().positive().max(1000000000).precision(8).required(),
+    source: text(120).required()
+  }),
+  accountingFxRateList: Joi.object({
+    currencyCode: Joi.string().trim().uppercase().pattern(/^[A-Z]{3}$/).optional()
+  }),
+  accountingFxRevaluation: Joi.object({
+    asOf: isoDate.required(),
+    gainAccountId: uuid.required(),
+    lossAccountId: uuid.required()
+  }),
   accountingPeriodClose: Joi.object({
     startDate: isoDate.required(),
     endDate: isoDate.required()
@@ -930,6 +1000,27 @@ export const requestSchemas = {
   accountingPeriodReopen: Joi.object({
     reason: text(500).required()
   }),
+  accountingCloseChecklistRange: Joi.object({
+    startDate: isoDate.required(),
+    endDate: isoDate.required()
+  }).custom((value, helpers) => value.startDate > value.endDate
+    ? helpers.error('date.range')
+    : value
+  ).messages({ 'date.range': '"startDate" must be on or before "endDate"' }),
+  accountingCloseTaskParams: Joi.object({
+    checklistId: uuid.required(),
+    taskId: uuid.required()
+  }),
+  accountingCloseTaskComplete: Joi.object({
+    note: optionalText(1000)
+  }),
+  accountingCloseTaskReview: Joi.object({
+    decision: Joi.string().valid('approve', 'reject').required(),
+    note: optionalText(1000)
+  }).custom((value, helpers) => value.decision === 'reject' && !value.note?.trim()
+    ? helpers.error('any.custom')
+    : value
+  ).messages({ 'any.custom': 'Alasan wajib diisi saat menolak tugas checklist' }),
   accountingCashForecastQuery: Joi.object({
     asOf: isoDate.optional(),
     horizonDays: Joi.number().integer().min(7).max(365).default(90)
@@ -1196,6 +1287,14 @@ export const requestSchemas = {
     unit: text(30),
     active: Joi.boolean()
   }).min(1),
+  productBarcodeAliasCreate: Joi.object({
+    barcode: text(120).required(),
+    label: optionalText(80)
+  }),
+  productBarcodeAliasParams: Joi.object({
+    id: uuid.required(),
+    aliasId: uuid.required()
+  }),
 
   productList: Joi.object({
     page: Joi.number().integer().min(1).default(1),
@@ -1236,7 +1335,8 @@ export const requestSchemas = {
       productId: uuid.required(),
       quantity: Joi.number().integer().min(1).max(100000).required(),
       serialNumbers: Joi.array().items(text(160)).unique().max(100000),
-      reservationId: uuid.optional()
+      reservationId: uuid.optional(),
+      note: optionalText(500)
     })).min(1).max(100).unique('productId').required(),
     warehouseId: uuid.optional(),
     discount: Joi.object({
@@ -1269,6 +1369,12 @@ export const requestSchemas = {
     couponCode: Joi.string().trim().uppercase().max(40).pattern(/^[A-Z0-9_-]+$/).optional(),
     loyaltyPoints: Joi.number().integer().min(0).max(10000000).default(0),
     applyOffers: Joi.boolean().default(true),
+    giftReceipt: Joi.boolean().default(false),
+    businessInvoice: Joi.object({
+      companyName: text(160).required(),
+      taxId: text(64).required(),
+      billingAddress: text(500).required()
+    }).optional(),
     channel: Joi.string().valid('in_store', 'online', 'phone', 'marketplace').default('in_store'),
     fulfillment: Joi.object({
       type: Joi.string().valid('counter', 'pickup', 'delivery').required(),
@@ -1321,6 +1427,10 @@ export const requestSchemas = {
   }),
   posShiftClose: Joi.object({
     countedCash: decimalString({ maximum: 999999999.99 }).required(),
+    cashDenominations: Joi.array().items(Joi.object({
+      denomination: Joi.number().valid(100, 200, 500, 1000, 2000, 5000, 10000, 20000, 50000, 100000).required(),
+      count: Joi.number().integer().min(0).max(1000000).required()
+    })).min(1).max(10).unique('denomination'),
     closingNote: Joi.string().trim().max(500).allow('', null)
   }),
   posListQuery: Joi.object({
@@ -1573,6 +1683,8 @@ export const requestSchemas = {
     email: Joi.string().trim().lowercase().email().max(254).allow(null, ''),
     phone: phoneNumber.allow(null),
     department: text(100).required(),
+    branchCode: text(80).allow(null, ''),
+    costCenterCode: text(80).allow(null, ''),
     jobTitle: text(120).required(),
     employmentType: Joi.string().valid('permanent', 'contract', 'part_time', 'intern').default('permanent'),
     hireDate: isoDate.required(),
@@ -1593,9 +1705,12 @@ export const requestSchemas = {
     email: Joi.string().trim().lowercase().email().max(254).allow(null, ''),
     phone: phoneNumber.allow(null),
     department: text(100),
+    branchCode: text(80).allow(null, ''),
+    costCenterCode: text(80).allow(null, ''),
     jobTitle: text(120),
     employmentType: Joi.string().valid('permanent', 'contract', 'part_time', 'intern'),
     hireDate: isoDate,
+    terminationDate: isoDate.allow(null),
     monthlyBaseSalary: decimalString(),
     monthlyFixedAllowance: decimalString(),
     taxStatus: Joi.string().valid('TK0', 'TK1', 'TK2', 'TK3', 'K0', 'K1', 'K2', 'K3'),
@@ -1719,6 +1834,66 @@ export const requestSchemas = {
   hrisPayrollRunCreate: Joi.object({
     payrollMonth: Joi.string().pattern(/^\d{4}-(0[1-9]|1[0-2])-01$/).required()
   }),
+  hrisPayrollFinanceSettings: Joi.object({
+    componentAccounts: Joi.object({
+      salary: Joi.string().trim().min(1).max(20).required(),
+      allowance: Joi.string().trim().min(1).max(20),
+      overtime: Joi.string().trim().min(1).max(20).required(),
+      employer_contribution: Joi.string().trim().min(1).max(20).required(),
+      employer_contribution_payable: Joi.string().trim().min(1).max(20).required(),
+      employee_deductions: Joi.string().trim().min(1).max(20).required(),
+      net_payable: Joi.string().trim().min(1).max(20).required()
+    }).required(),
+    allocationRules: Joi.object().unknown(true).required()
+  }),
+  hrisPayrollJournalReversal: Joi.object({ reason: Joi.string().trim().min(5).max(1000).required() }),
+  hrisPayrollBankReconciliation: Joi.object({
+    statementTotal: Joi.number().min(0).precision(2).required(),
+    reference: Joi.string().trim().max(160).allow('', null)
+  }),
+  hrisPayrollBankReconciliationLines: Joi.object({ lines: Joi.array().items(Joi.object({ employeeId: uuid.required(), statementAmount: Joi.number().min(0).precision(2).required(), reference: Joi.string().trim().max(160).allow(null,'') })).min(1).max(1000).required() }),
+  hrisPayrollPaymentStatus: Joi.object({
+    status: Joi.string().valid('pending', 'paid', 'failed').required(),
+    reference: Joi.string().trim().max(160).allow('', null),
+    note: Joi.string().trim().max(500).allow('', null)
+  }),
+  hrisPayrollCloseMonth: Joi.object({ month: Joi.string().pattern(/^\d{4}-(0[1-9]|1[0-2])-01$/).required() }),
+  hrisPayrollChecklistUpdate: Joi.object({ tasks: Joi.array().items(Joi.object({
+    key: Joi.string().valid('payroll_approved','journal_posted','bank_reconciled','deductions_reviewed','payments_updated').required(),
+    complete: Joi.boolean().required()
+  })).min(1).max(5).required() }),
+  hrisWorkforceBudget: Joi.object({
+    periodStart: isoDate.required(), periodEnd: isoDate.required(), branchCode: text(80).allow(null, ''),
+    department: text(100).required(), costCenterCode: text(80).allow(null, ''),
+    payrollBudget: Joi.number().min(0).precision(2).required(), headcountBudget: Joi.number().integer().min(0).required(),
+    trainingBudget: Joi.number().min(0).precision(2).default(0), recruitmentBudget: Joi.number().min(0).precision(2).default(0)
+  }).custom((value, helpers) => value.periodStart > value.periodEnd ? helpers.error('date.range') : value),
+  hrisFinanceRange: Joi.object({ from: isoDate.required(), to: isoDate.required() }).custom((value, helpers) => value.from > value.to ? helpers.error('date.range') : value),
+  hrisCompensationChange: Joi.object({ employeeId: uuid.required(), newSalary: decimalString().required(), newAllowance: decimalString(), effectiveDate: Joi.string().pattern(/^\d{4}-(0[1-9]|1[0-2])-01$/).required(), reason: Joi.string().trim().min(5).max(1000).required() }),
+  hrisCompensationDecision: Joi.object({ decision: Joi.string().valid('approved','rejected').required(), decisionNote: Joi.string().trim().max(1000).allow(null,'') }),
+  hrisRaiseSimulation: Joi.object({ percent: Joi.number().min(-100).max(500).required(), department: text(100).allow(null,''), branchCode: text(80).allow(null,''), headcount: Joi.number().integer().min(0).default(0) }),
+  hrisLiabilitySettle: Joi.object({ settledAmount: Joi.number().min(0).precision(2).required(), dueDate: isoDate.allow(null), reference: Joi.string().trim().max(160).allow(null,'') }),
+  hrisPayrollCorrection: Joi.object({ description: text(500).required(), reason: Joi.string().trim().min(5).max(1000).required(), lines: Joi.array().items(Joi.object({
+    accountCode: text(20).required(), description: text(300).allow(null,''), debit: Joi.number().min(0).precision(2).default(0), credit: Joi.number().min(0).precision(2).default(0)
+  }).custom((line, helpers) => (Number(line.debit) > 0) !== (Number(line.credit) > 0) ? line : helpers.error('object.missing'))).min(2).max(100).required() }),
+  hrisPeriodReopen: Joi.object({ month: Joi.string().pattern(/^\d{4}-(0[1-9]|1[0-2])-01$/).required(), reason: Joi.string().trim().min(5).max(1000).required() }),
+  hrisRecruitmentBudget: Joi.object({ approvedBudget: Joi.number().min(0).precision(2).required(), actualCost: Joi.number().min(0).precision(2).default(0) }),
+  hrisTrainingCost: Joi.object({ budgetAmount: Joi.number().min(0).precision(2).required(), actualCost: Joi.number().min(0).precision(2).required() }),
+  hrisExpiryWindow: Joi.object({ withinDays: Joi.number().integer().min(1).max(365).default(60) }),
+  hrisExpensePolicy: Joi.object({ category: text(80).required(), department: text(100).allow(null,''), jobTitle: text(120).allow(null,''),
+    maxAmount: Joi.number().min(0).precision(2).required(), monthlyLimit: Joi.number().min(0).precision(2).allow(null),
+    requiresReceipt: Joi.boolean().default(true), effectiveFrom: isoDate.required(), effectiveTo: isoDate.allow(null), expenseAccountCode: text(20).allow(null,'') }),
+  hrisExpenseApprovalTier: Joi.object({ minAmount: Joi.number().min(0).precision(2).default(0), maxAmount: Joi.number().min(0).precision(2).allow(null), approverRole: text(50).required(), step: Joi.number().integer().min(1).max(10).required() }),
+  hrisTravelAdvance: Joi.object({ employeeId: uuid.required(), purpose: text(500).required(), destination: text(160).required(), startDate: isoDate.required(), endDate: isoDate.required(), amount: Joi.number().positive().precision(2).required() }).custom((value, helpers) => value.startDate > value.endDate ? helpers.error('date.range') : value),
+  hrisTravelSettlement: Joi.object({ accountedAmount: Joi.number().min(0).precision(2).required(), returnedAmount: Joi.number().min(0).precision(2).required(), notes: text(1000).allow(null,'') }),
+  hrisTravelDecision: Joi.object({ decision: Joi.string().valid('approved','rejected','paid').required() }),
+  hrisTravelPolicy: Joi.object({ roleCode: text(50).allow(null,''), destinationRegion: text(80).allow(null,''), dailyLimit: Joi.number().min(0).precision(2).required(), requiresReceipts: Joi.boolean().default(true), effectiveFrom: isoDate.required(), effectiveTo: isoDate.allow(null) }),
+  hrisEmployeeLoan: Joi.object({ employeeId: uuid.required(), principal: Joi.number().positive().precision(2).required(), installmentAmount: Joi.number().positive().precision(2).required(), startMonth: Joi.string().pattern(/^\d{4}-(0[1-9]|1[0-2])-01$/).required(), reason: Joi.string().trim().min(5).max(500).required() }),
+  hrisBenefitPlan: Joi.object({ code: text(50).required(), name: text(120).required(), category: text(40).required(), eligibility: Joi.object().unknown(true).default({}), employerCost: Joi.number().min(0).precision(2).default(0), employeeCost: Joi.number().min(0).precision(2).default(0) }),
+  hrisEmployeeBenefit: Joi.object({ employeeId: uuid.required(), benefitPlanId: uuid.required(), dependentCount: Joi.number().integer().min(0).max(20).default(0), effectiveFrom: isoDate.required(), metadata: Joi.object().unknown(true).default({}) }),
+  hrisBenefitInvoice: Joi.object({ benefitPlanId: uuid.required(), periodStart: isoDate.required(), periodEnd: isoDate.required(), vendorReference: text(160).required(), billedAmount: Joi.number().min(0).precision(2).required() }).custom((value, helpers) => value.periodStart > value.periodEnd ? helpers.error('date.range') : value),
+  hrisMarkInvoicePaid: Joi.object({ reference: text(160).allow(null,'') }),
+  hrisTaxDocument: Joi.object({ employeeId: uuid.required(), documentType: text(60).required(), documentNumber: text(80).allow(null,''), documentDate: isoDate.allow(null), expiresAt: isoDate.allow(null), storageKey: text(500).allow(null,'') }),
 
   hrisKpiReviewCreate: Joi.object({
     employeeId: uuid.required(),
@@ -1759,12 +1934,15 @@ export const requestSchemas = {
     email: Joi.string().trim().lowercase().email().max(254).required(),
     phone: phoneNumber.allow(null),
     source: text(120).allow(null, ''),
+    sourceDetail: text(160).allow(null, ''),
+    referredByEmployeeId: uuid.allow(null),
     notes: Joi.string().trim().max(2000).allow(null, '')
   }),
 
   hrisCandidateUpdate: Joi.object({
     stage: Joi.string().valid('applied', 'screening', 'interview', 'offer', 'hired', 'rejected'),
-    notes: Joi.string().trim().max(2000).allow(null, '')
+    notes: Joi.string().trim().max(2000).allow(null, ''),
+    closureReason: Joi.string().trim().max(500).allow(null, '')
   }).min(1),
 
   hrisCandidateList: Joi.object({

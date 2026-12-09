@@ -5,6 +5,8 @@ import { successResponse } from '../utils/api-response.js';
 import { AppError } from '../utils/errors.js';
 import { createReadStream } from 'node:fs';
 import { stat } from 'node:fs/promises';
+import { hrisFinanceService } from '../services/hris-finance-service.js';
+import { hrisFinancialOperationsService } from '../services/hris-financial-operations-service.js';
 
 export const listEmployees = asyncHandler(async (request, response) => {
   response.json(successResponse(await hrisService.listEmployees(request.validatedQuery)));
@@ -78,7 +80,8 @@ export const decideLeaveRequest = asyncHandler(async (request, response) => {
     request.params.id,
     request.user.id,
     request.body.decision,
-    request.body.decisionNote
+    request.body.decisionNote,
+    request.body.paymentReference
   )));
 });
 
@@ -352,12 +355,278 @@ export const savePayoutAccount = asyncHandler(async (request, response) => {
     request.user.id
   )));
 });
+export const requestMyPayoutAccountChange = asyncHandler(async (request, response) => {
+  response.status(201).json(successResponse(await hrisService.requestMyPayoutAccountChange(request.user.id, request.body)));
+});
+export const listPayoutAccountChanges = asyncHandler(async (request, response) => {
+  response.json(successResponse(await hrisService.listPayoutAccountChanges(request.query.status ?? 'all')));
+});
+export const decidePayoutAccountChange = asyncHandler(async (request, response) => {
+  response.json(successResponse(await hrisService.decidePayoutAccountChange(request.params.id, request.user.id, request.body.decision, request.body.decisionNote)));
+});
 
 export const exportPayrollBankCsv = asyncHandler(async (request, response) => {
   const csv = await hrisService.exportPayrollBankCsv(request.params.id);
   response.type('text/csv; charset=utf-8');
   response.setHeader('Content-Disposition', `attachment; filename="payroll-${request.params.id}.csv"`);
   response.send(`\uFEFF${csv}`);
+});
+
+export const getPayrollFinanceSettings = asyncHandler(async (request, response) => {
+  response.json(successResponse(await hrisFinanceService.getSettings()));
+});
+
+export const savePayrollFinanceSettings = asyncHandler(async (request, response) => {
+  response.json(successResponse(await hrisFinanceService.saveSettings(request.body, request.user.id)));
+});
+
+export const previewPayrollJournal = asyncHandler(async (request, response) => {
+  response.json(successResponse(await hrisFinanceService.preview(request.params.id)));
+});
+
+export const listPayrollFinanceEntries = asyncHandler(async (request, response) => {
+  response.json(successResponse(await hrisFinanceService.list(request.query.runId)));
+});
+
+export const postPayrollJournal = asyncHandler(async (request, response) => {
+  response.json(successResponse(await hrisFinanceService.post(request.params.id, request.user.id)));
+});
+
+export const reversePayrollJournal = asyncHandler(async (request, response) => {
+  response.json(successResponse(await hrisFinanceService.reverse(request.params.id, request.body.reason, request.user.id)));
+});
+
+export const reconcilePayrollBank = asyncHandler(async (request, response) => {
+  response.status(201).json(successResponse(await hrisFinanceService.reconcile(
+    request.params.id, request.body.statementTotal, request.body.reference, request.user.id
+  )));
+});
+export const reconcilePayrollBankLines = asyncHandler(async (request, response) => {
+  response.status(201).json(successResponse(await hrisFinanceService.reconcileBankLines(request.params.id, request.body.lines, request.user.id)));
+});
+
+export const updatePayrollPaymentStatus = asyncHandler(async (request, response) => {
+  response.json(successResponse(await hrisFinanceService.setPayment(
+    request.params.id, request.params.employeeId, request.body.status, request.body.reference, request.body.note, request.user.id
+  )));
+});
+
+export const getPayrollFinanceAudit = asyncHandler(async (request, response) => {
+  response.json(successResponse(await hrisFinanceService.getAudit(request.params.id)));
+});
+export const getPayrollJournalReconciliation = asyncHandler(async (request, response) => {
+  response.json(successResponse(await hrisFinanceService.journalReconciliation(request.params.id)));
+});
+export const getPayrollClosePackage = asyncHandler(async (request, response) => {
+  response.json(successResponse(await hrisFinanceService.closePackage(request.params.id)));
+});
+export const exportPayrollFinanceAuditCsv = asyncHandler(async (request, response) => {
+  const rows = await hrisFinanceService.getAudit(request.params.id);
+  const csvCell = (value) => {
+    let text = String(value ?? '');
+    if (/^[\s]*[=+\-@]/.test(text)) text = `'${text}`;
+    return `"${text.replace(/"/g, '""')}"`;
+  };
+  const lines = ['created_at,action,actor_id,reason,snapshot', ...rows.map((row) => [row.created_at,row.action,row.actor_id,row.reason,JSON.stringify(row.snapshot)].map(csvCell).join(','))];
+  response.type('text/csv; charset=utf-8').setHeader('Content-Disposition', `attachment; filename="payroll-audit-${request.params.id}.csv"`);
+  response.send(`\uFEFF${lines.join('\r\n')}`);
+});
+
+export const getPayrollPayments = asyncHandler(async (request, response) => {
+  response.json(successResponse(await hrisFinanceService.getPayments(request.params.id)));
+});
+
+export const getPayrollBankReconciliations = asyncHandler(async (request, response) => {
+  response.json(successResponse(await hrisFinanceService.listReconciliations(request.params.id)));
+});
+
+export const getPayrollPeriodComparison = asyncHandler(async (request, response) => {
+  response.json(successResponse(await hrisFinanceService.comparePeriods(request.validatedQuery.from, request.validatedQuery.to)));
+});
+
+export const getWorkforceBudgetActuals = asyncHandler(async (request, response) => {
+  response.json(successResponse(await hrisFinanceService.getBudgetActuals(request.validatedQuery.from, request.validatedQuery.to)));
+});
+
+export const listWorkforceBudgets = asyncHandler(async (request, response) => {
+  response.json(successResponse(await hrisFinanceService.listBudgets(request.validatedQuery.from, request.validatedQuery.to)));
+});
+
+export const saveWorkforceBudget = asyncHandler(async (request, response) => {
+  response.status(201).json(successResponse(await hrisFinanceService.saveBudget(request.body, request.user.id)));
+});
+
+export const approveWorkforceBudget = asyncHandler(async (request, response) => {
+  response.json(successResponse(await hrisFinanceService.approveBudget(request.params.id, request.user.id)));
+});
+
+export const getPayrollCloseChecklist = asyncHandler(async (request, response) => {
+  response.json(successResponse(await hrisFinanceService.getCloseChecklist(request.validatedQuery.month, request.user.id)));
+});
+
+export const updatePayrollCloseChecklist = asyncHandler(async (request, response) => {
+  response.json(successResponse(await hrisFinanceService.updateCloseChecklist(request.params.month, request.body.tasks, request.user.id)));
+});
+
+export const lockPayrollCloseChecklist = asyncHandler(async (request, response) => {
+  response.json(successResponse(await hrisFinanceService.lockCloseChecklist(request.params.month, request.user.id)));
+});
+
+export const requestCompensationChange = asyncHandler(async (request, response) => {
+  response.status(201).json(successResponse(await hrisFinancialOperationsService.requestCompensationChange(request.body, request.user.id)));
+});
+export const listCompensationChanges = asyncHandler(async (request, response) => {
+  response.json(successResponse(await hrisFinancialOperationsService.listCompensationChanges(request.query.status ?? 'all')));
+});
+export const decideCompensationChange = asyncHandler(async (request, response) => {
+  response.json(successResponse(await hrisFinancialOperationsService.decideCompensationChange(request.params.id, request.user.id, request.body.decision, request.body.decisionNote)));
+});
+export const getCompensationHistory = asyncHandler(async (request, response) => {
+  response.json(successResponse(await hrisFinancialOperationsService.compensationHistory(request.params.id)));
+});
+export const simulateSalaryRaise = asyncHandler(async (request, response) => {
+  response.json(successResponse(await hrisFinancialOperationsService.simulateRaise(request.body)));
+});
+export const getPayrollAnomalies = asyncHandler(async (request, response) => {
+  response.json(successResponse(await hrisFinancialOperationsService.payrollAnomalies(request.params.id)));
+});
+export const getDuplicatePayoutAccounts = asyncHandler(async (request, response) => {
+  response.json(successResponse(await hrisFinancialOperationsService.duplicatePayoutAccounts()));
+});
+export const listPayrollLiabilities = asyncHandler(async (request, response) => {
+  response.json(successResponse(await hrisFinancialOperationsService.listLiabilities(request.query.runId)));
+});
+export const forecastPayrollLiabilities = asyncHandler(async (request, response) => {
+  response.json(successResponse(await hrisFinancialOperationsService.forecastLiabilities()));
+});
+export const settlePayrollLiability = asyncHandler(async (request, response) => {
+  response.json(successResponse(await hrisFinancialOperationsService.setLiabilitySettlement(request.params.id, request.body.settledAmount, request.body.dueDate, request.body.reference)));
+});
+export const createPayrollCorrection = asyncHandler(async (request, response) => {
+  response.status(201).json(successResponse(await hrisFinancialOperationsService.createPayrollCorrection(request.params.id, request.body, request.user.id)));
+});
+export const listPayrollCorrections = asyncHandler(async (request, response) => {
+  response.json(successResponse(await hrisFinancialOperationsService.listPayrollCorrections(request.query.runId)));
+});
+export const decidePayrollCorrection = asyncHandler(async (request, response) => {
+  response.json(successResponse(await hrisFinancialOperationsService.decidePayrollCorrection(request.params.id, request.user.id, request.body.decision, request.body.decisionNote)));
+});
+export const postPayrollCorrection = asyncHandler(async (request, response) => {
+  response.json(successResponse(await hrisFinancialOperationsService.postPayrollCorrection(request.params.id, request.user.id)));
+});
+export const requestPayrollPeriodReopen = asyncHandler(async (request, response) => {
+  response.status(201).json(successResponse(await hrisFinancialOperationsService.requestPeriodReopen(request.body.month, request.body.reason, request.user.id)));
+});
+export const listPayrollPeriodReopenRequests = asyncHandler(async (request, response) => {
+  response.json(successResponse(await hrisFinancialOperationsService.listPeriodReopenRequests()));
+});
+export const decidePayrollPeriodReopen = asyncHandler(async (request, response) => {
+  response.json(successResponse(await hrisFinancialOperationsService.decidePeriodReopen(request.params.id, request.user.id, request.body.decision, request.body.decisionNote)));
+});
+export const getLaborCostAnalytics = asyncHandler(async (request, response) => {
+  response.json(successResponse(await hrisFinancialOperationsService.laborCostAnalytics(request.validatedQuery.from, request.validatedQuery.to)));
+});
+export const getShiftCoverageAnalytics = asyncHandler(async (request, response) => {
+  response.json(successResponse(await hrisFinancialOperationsService.shiftCoverage(request.validatedQuery.from, request.validatedQuery.to)));
+});
+export const getShiftBudgetWarnings = asyncHandler(async (request, response) => {
+  response.json(successResponse(await hrisFinancialOperationsService.shiftBudgetWarnings(request.validatedQuery.from, request.validatedQuery.to)));
+});
+export const getTurnoverAnalytics = asyncHandler(async (request, response) => {
+  response.json(successResponse(await hrisFinancialOperationsService.turnoverAnalytics(request.validatedQuery.from, request.validatedQuery.to)));
+});
+export const getRecruitmentAnalytics = asyncHandler(async (request, response) => {
+  response.json(successResponse(await hrisFinancialOperationsService.recruitmentAnalytics(request.validatedQuery.from, request.validatedQuery.to)));
+});
+export const getTrainingCostAnalytics = asyncHandler(async (request, response) => {
+  response.json(successResponse(await hrisFinancialOperationsService.trainingCostAnalytics(request.validatedQuery.from, request.validatedQuery.to)));
+});
+export const getExpiringHrDocuments = asyncHandler(async (request, response) => {
+  response.json(successResponse(await hrisFinancialOperationsService.expiringHrDocuments(request.validatedQuery.withinDays)));
+});
+export const getTrainingKpiImpact = asyncHandler(async (request, response) => {
+  response.json(successResponse(await hrisFinancialOperationsService.trainingKpiImpact(request.validatedQuery.from, request.validatedQuery.to)));
+});
+export const getOvertimePatterns = asyncHandler(async (request, response) => {
+  response.json(successResponse(await hrisFinancialOperationsService.overtimePatterns(request.validatedQuery.from, request.validatedQuery.to)));
+});
+export const getPayrollCostForecast = asyncHandler(async (request, response) => {
+  response.json(successResponse(await hrisFinancialOperationsService.forecastPayrollCost()));
+});
+export const getExpenseAnalytics = asyncHandler(async (request, response) => {
+  response.json(successResponse(await hrisFinancialOperationsService.expenseAnalytics(request.validatedQuery.from, request.validatedQuery.to)));
+});
+export const setRecruitmentBudget = asyncHandler(async (request, response) => {
+  response.json(successResponse(await hrisFinancialOperationsService.setRecruitmentBudget(request.params.id, request.body.approvedBudget, request.body.actualCost)));
+});
+export const setTrainingCost = asyncHandler(async (request, response) => {
+  response.json(successResponse(await hrisFinancialOperationsService.setTrainingCost(request.params.id, request.body.budgetAmount, request.body.actualCost)));
+});
+export const listExpensePolicies = asyncHandler(async (request, response) => {
+  response.json(successResponse(await hrisFinancialOperationsService.listExpensePolicies()));
+});
+export const saveExpensePolicy = asyncHandler(async (request, response) => {
+  response.status(201).json(successResponse(await hrisFinancialOperationsService.saveExpensePolicy(request.body, request.user.id)));
+});
+export const listExpenseApprovalTiers = asyncHandler(async (request, response) => {
+  response.json(successResponse(await hrisFinancialOperationsService.listExpenseApprovalTiers()));
+});
+export const saveExpenseApprovalTier = asyncHandler(async (request, response) => {
+  response.status(201).json(successResponse(await hrisFinancialOperationsService.saveExpenseApprovalTier(request.body)));
+});
+export const createTravelAdvance = asyncHandler(async (request, response) => {
+  response.status(201).json(successResponse(await hrisFinancialOperationsService.createTravelAdvance(request.body, request.user.id)));
+});
+export const listTravelAdvances = asyncHandler(async (request, response) => {
+  response.json(successResponse(await hrisFinancialOperationsService.listTravelAdvances(request.query.status ?? 'all')));
+});
+export const decideTravelAdvance = asyncHandler(async (request, response) => {
+  response.json(successResponse(await hrisFinancialOperationsService.decideTravelAdvance(request.params.id, request.user.id, request.body.decision)));
+});
+export const settleTravelAdvance = asyncHandler(async (request, response) => {
+  response.json(successResponse(await hrisFinancialOperationsService.settleTravelAdvance(request.params.id, request.body.accountedAmount, request.body.returnedAmount, request.body.notes)));
+});
+export const createEmployeeLoan = asyncHandler(async (request, response) => {
+  response.status(201).json(successResponse(await hrisFinancialOperationsService.createEmployeeLoan(request.body, request.user.id)));
+});
+export const listEmployeeLoans = asyncHandler(async (request, response) => {
+  response.json(successResponse(await hrisFinancialOperationsService.listEmployeeLoans(request.query.status ?? 'all')));
+});
+export const decideEmployeeLoan = asyncHandler(async (request, response) => {
+  response.json(successResponse(await hrisFinancialOperationsService.decideEmployeeLoan(request.params.id, request.user.id, request.body.decision)));
+});
+export const listBenefitPlans = asyncHandler(async (request, response) => {
+  response.json(successResponse(await hrisFinancialOperationsService.listBenefitPlans()));
+});
+export const createBenefitPlan = asyncHandler(async (request, response) => {
+  response.status(201).json(successResponse(await hrisFinancialOperationsService.createBenefitPlan(request.body, request.user.id)));
+});
+export const listEmployeeBenefits = asyncHandler(async (request, response) => {
+  response.json(successResponse(await hrisFinancialOperationsService.listEmployeeBenefits()));
+});
+export const enrollEmployeeBenefit = asyncHandler(async (request, response) => {
+  response.status(201).json(successResponse(await hrisFinancialOperationsService.enrollEmployeeBenefit(request.body, request.user.id)));
+});
+export const createBenefitInvoice = asyncHandler(async (request, response) => {
+  response.status(201).json(successResponse(await hrisFinancialOperationsService.createBenefitInvoice(request.body, request.user.id)));
+});
+export const listBenefitInvoices = asyncHandler(async (request, response) => {
+  response.json(successResponse(await hrisFinancialOperationsService.listBenefitInvoices()));
+});
+export const markBenefitInvoicePaid = asyncHandler(async (request, response) => {
+  response.json(successResponse(await hrisFinancialOperationsService.markBenefitInvoicePaid(request.params.id, request.body.reference)));
+});
+export const listTaxDocuments = asyncHandler(async (request, response) => {
+  response.json(successResponse(await hrisFinancialOperationsService.listTaxDocuments(request.query.employeeId)));
+});
+export const createTaxDocument = asyncHandler(async (request, response) => {
+  response.status(201).json(successResponse(await hrisFinancialOperationsService.createTaxDocument(request.body, request.user.id)));
+});
+export const listTravelPolicies = asyncHandler(async (request, response) => {
+  response.json(successResponse(await hrisFinancialOperationsService.listTravelPolicies()));
+});
+export const saveTravelPolicy = asyncHandler(async (request, response) => {
+  response.status(201).json(successResponse(await hrisFinancialOperationsService.saveTravelPolicy(request.body, request.user.id)));
 });
 
 export const getPayrollTaxReport = asyncHandler(async (request, response) => {

@@ -6,6 +6,7 @@ import {
   createPriceRule,
   enqueueOfflineSale,
   getAnalytics,
+  getProfitabilityAnalytics,
   getBusinessPolicy,
   getCurrentShift,
   getGiftCardHistory,
@@ -31,6 +32,21 @@ import {
   createPaymentDispute,
   listPaymentDisputes
 } from '../controllers/payment-dispute-controller.js';
+import {
+  createCashFund,
+  createCashHandoff,
+  createPickupSlot,
+  decideCashHandoff,
+  importBankStatement,
+  listBankStatementRows,
+  listBankStatements,
+  listCashFundTransactions,
+  listCashFunds,
+  listCashHandoffs,
+  listPickupSlots,
+  postCashFundTransaction
+} from '../controllers/pos-operational-controls-controller.js';
+import { posOperationalControlsSchemas as controlSchemas } from '../dto/pos-operational-controls-schemas.js';
 import { authenticate, authorize } from '../middleware/auth.js';
 import { validate, validateQuery, validateUuidParam } from '../middleware/validate.js';
 import { requestSchemas as schemas } from '../dto/request-schemas.js';
@@ -42,9 +58,7 @@ router.use(authenticate);
 
 router.get('/shifts/current', authorize('admin', 'cashier', 'kasir', 'salesman'), getCurrentShift);
 router.post('/shifts', authorize('admin', 'cashier', 'kasir', 'salesman'), validate(schemas.posShiftOpen), asyncHandler(async (request, _response, next) => {
-  if (request.user.role !== 'admin') {
-    await assertUserCanAccessWarehouse(request.user, request.body.warehouseId);
-  }
+  await assertUserCanAccessWarehouse(request.user, request.body.warehouseId);
   next();
 }), openShift);
 router.post('/shifts/:id/close', authorize('admin', 'cashier', 'kasir', 'salesman'), validateUuidParam, validate(schemas.posShiftClose), closeShift);
@@ -53,6 +67,19 @@ router.post('/offline-queue', authorize('admin', 'cashier', 'kasir', 'salesman')
 router.post('/offline-queue/:id/sync', authorize('admin', 'cashier', 'kasir', 'salesman'), validateUuidParam, syncOfflineSubmission);
 router.get('/promotions/active', authorize('admin', 'cashier', 'kasir', 'salesman'), listActivePromotions);
 router.post('/gift-cards/lookup', authorize('admin', 'cashier', 'kasir', 'salesman'), validate(schemas.posGiftCardLookup), lookupGiftCard);
+router.get('/fulfillment/pickup-slots', authorize('admin', 'cashier', 'kasir', 'salesman', 'customer'), validateQuery(controlSchemas.pickupSlotList), listPickupSlots);
+router.post('/cash-handoffs', authorize('admin', 'cashier', 'kasir', 'salesman'), validate(controlSchemas.cashHandoffCreate), createCashHandoff);
+
+router.get('/cash-funds', authorize('admin'), listCashFunds);
+router.post('/cash-funds', authorize('admin'), validate(controlSchemas.cashFundCreate), createCashFund);
+router.post('/cash-funds/:id/transactions', authorize('admin'), validateUuidParam, validate(controlSchemas.cashFundTransaction), postCashFundTransaction);
+router.get('/cash-funds/:id/transactions', authorize('admin'), validateUuidParam, validateQuery(controlSchemas.list), listCashFundTransactions);
+router.get('/cash-handoffs', authorize('admin'), validateQuery(controlSchemas.handoffList), listCashHandoffs);
+router.patch('/cash-handoffs/:id/decision', authorize('admin'), validateUuidParam, validate(controlSchemas.cashHandoffDecision), decideCashHandoff);
+router.post('/bank-statements/import', authorize('admin'), validate(controlSchemas.bankStatementImport), importBankStatement);
+router.get('/bank-statements', authorize('admin'), validateQuery(controlSchemas.list), listBankStatements);
+router.get('/bank-statements/:id/rows', authorize('admin'), validateUuidParam, listBankStatementRows);
+router.post('/fulfillment/pickup-slots', authorize('admin'), validate(controlSchemas.pickupSlotCreate), createPickupSlot);
 
 router.get('/shifts', authorize('admin'), validateQuery(schemas.posListQuery), listShifts);
 router.get('/promotions', authorize('admin'), listPromotions);
@@ -63,9 +90,7 @@ router.get('/gift-cards/:id', authorize('admin'), validateUuidParam, getGiftCard
 router.get('/business-policy', authorize('admin', 'cashier', 'kasir', 'salesman'), getBusinessPolicy);
 router.patch('/business-policy', authorize('admin'), validate(schemas.posBusinessPolicyUpdate), updateBusinessPolicy);
 router.post('/price-rules/quote', authorize('admin', 'cashier', 'kasir', 'salesman'), validate(schemas.posPriceQuote), asyncHandler(async (request, _response, next) => {
-  if (request.user.role !== 'admin') {
-    await assertUserCanAccessWarehouse(request.user, request.body.warehouseId);
-  }
+  await assertUserCanAccessWarehouse(request.user, request.body.warehouseId);
   next();
 }), quoteCurrentPrices);
 router.get('/price-rules', authorize('admin'), validateQuery(schemas.posPriceRuleList), listPriceRules);
@@ -79,5 +104,6 @@ router.get('/payment-disputes', authorize('admin'), validateQuery(schemas.posPay
 router.post('/payment-disputes', authorize('admin'), validate(schemas.posPaymentDisputeCreate), createPaymentDispute);
 router.patch('/payment-disputes/:id/status', authorize('admin'), validateUuidParam, validate(schemas.posPaymentDisputeStatus), changePaymentDisputeStatus);
 router.get('/analytics', authorize('admin'), validateQuery(schemas.posAnalyticsQuery), getAnalytics);
+router.get('/analytics/profitability', authorize('admin'), validateQuery(schemas.posAnalyticsQuery), getProfitabilityAnalytics);
 
 export default router;

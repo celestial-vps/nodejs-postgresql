@@ -44,7 +44,7 @@ const { encryptMfaSecret } = await import('../src/services/mfa-secret-crypto.js'
 const { hashMfaRecoveryCode } = await import('../src/services/mfa-recovery-codes.js');
 const Joi = (await import('joi')).default;
 const { requestSchemas } = await import('../src/dto/request-schemas.js');
-const { saleItemCreateMapper } = await import('../src/mappers/sale-mapper.js');
+const { saleItemCreateMapper, saleReceiptMapper } = await import('../src/mappers/sale-mapper.js');
 const { createProductService } = await import('../src/services/product-service.js');
 const { createInventoryService } = await import('../src/services/inventory-service.js');
 const { createInventoryApprovalService } = await import('../src/services/inventory-approval-service.js');
@@ -381,6 +381,25 @@ test('Joi sale DTO rejects duplicate products and invalid money values', () => {
   assert.equal(valid.value.warehouseId, '00000000-0000-4000-8000-000000000002');
   assert.deepEqual(valid.value.discount, { type: 'amount', value: '0' });
   assert.equal(valid.value.whatsappOptIn, false);
+  const checkoutDetails = requestSchemas.saleCreate.validate({
+    items: [{ productId, quantity: 1, note: 'Gift wrap' }],
+    amountPaid: '100',
+    giftReceipt: true,
+    businessInvoice: {
+      companyName: 'Example Ltd',
+      taxId: 'TAX-123',
+      billingAddress: '1 Example Street'
+    }
+  }, { abortEarly: false, convert: true });
+  assert.equal(checkoutDetails.error, undefined);
+  assert.equal(checkoutDetails.value.items[0].note, 'Gift wrap');
+  assert.equal(checkoutDetails.value.giftReceipt, true);
+  assert.equal(checkoutDetails.value.businessInvoice.companyName, 'Example Ltd');
+  assert.ok(requestSchemas.saleCreate.validate({
+    items: [{ productId, quantity: 1 }],
+    amountPaid: '100',
+    businessInvoice: { companyName: 'Example Ltd' }
+  }).error);
   for (const paymentMethod of ['cash', 'qris', 'edc']) {
     assert.equal(requestSchemas.saleCreate.validate({
       items: [{ productId, quantity: 1 }],
@@ -1219,21 +1238,45 @@ test('product image replacement rejects forged image types and removes temporary
   await assert.rejects(() => readFile(source), { code: 'ENOENT' });
 });
 
-test('sale item mapper creates immutable product snapshots', () => {
+test('sale item mapper creates immutable product snapshots with receipt notes', () => {
   const productId = 'product-1';
   const product = { id: productId, name: 'Coffee', sku: 'COF-1', salePrice: '1250.00', costPrice: '800.00', warrantyDays: 180 };
-  assert.deepEqual(saleItemCreateMapper([{ productId, quantity: 2 }], new Map([[productId, product]])), [{
+  assert.deepEqual(saleItemCreateMapper([{ productId, quantity: 2, note: 'Gift wrap' }], new Map([[productId, product]])), [{
     productId,
     promotionId: null,
     priceRuleId: null,
     productName: 'Coffee',
     sku: 'COF-1',
     warrantyDays: 180,
+    itemNote: 'Gift wrap',
     unitPrice: '1250.00',
     costPrice: '800.00',
     quantity: 2,
     lineTotal: '2500.00'
   }]);
+});
+
+test('gift receipt mapper omits monetary values while preserving item notes', () => {
+  const mapped = saleReceiptMapper({
+    id: 'sale-1',
+    giftReceipt: true,
+    status: 'done',
+    subtotal: '100.00',
+    total: '100.00',
+    createdAt: new Date('2026-01-01T00:00:00.000Z'),
+    items: [{
+      productName: 'Coffee',
+      sku: 'COF-1',
+      quantity: 1,
+      itemNote: 'Gift wrap',
+      unitPrice: '100.00',
+      lineTotal: '100.00'
+    }]
+  });
+  assert.equal(mapped.payload.giftReceipt, true);
+  assert.equal(Object.hasOwn(mapped.payload, 'total'), false);
+  assert.equal(Object.hasOwn(mapped.payload.items[0], 'unitPrice'), false);
+  assert.equal(mapped.payload.items[0].note, 'Gift wrap');
 });
 
 test('cashier product DTO does not expose product cost', () => {
@@ -1633,7 +1676,14 @@ test('mounts salesman and ERP resource routes behind authentication', async (con
   }
 });
 
-function saleServiceFixture({ stock = 5, reserveResult = true, emailEnabled = false, models, userNotificationModel } = {}) {
+function saleServiceFixture({
+  stock = 5,
+  reserveResult = true,
+  emailEnabled = false,
+  models,
+  userNotificationModel,
+  merchandising
+} = {}) {
   let saved;
   let reserveCalls = 0;
   let reservedItems = [];
@@ -1692,6 +1742,7 @@ function saleServiceFixture({ stock = 5, reserveResult = true, emailEnabled = fa
       sequelizeClient,
       productRepository,
       inventory,
+      merchandising: merchandising ?? { async assertCheckoutProducts() { return new Map(); } },
       saleRepository,
       emailEnabled,
       inventoryAlerts: { async notifyPosSaleLowStock() {} },
@@ -1723,12 +1774,44 @@ test('reserves stock and creates a waiting sale with product snapshots and outbo
     userId: randomUUID(),
     idempotencyKey: 'checkout-00001'
   });
+
   assert.equal(sale.status, 'waiting');
   assert.equal(sale.total, '10450.00');
   assert.equal(sale.taxRate, '10');
   assert.equal(sale.items[0].productName, 'Coffee');
   assert.equal(sale.items[0].sku, 'COF-1');
   assert.equal(fixture.product.stock, 4);
+});
+
+test('checkout blocks branch-held products and applies a configured clearance price', async () => {
+  const productId = '00000000-0000-4000-8000-000000000001';
+  const fixture = saleServiceFixture({
+    merchandising: {
+      async assertCheckoutProducts(productIds) {
+        assert.deepEqual(productIds, [productId]);
+        return new Map([[productId, { status: 'clearance', markdownPrice: '8000.00' }]]);
+      }
+    }
+  });
+  const sale = await fixture.service.createSale({
+    input: saleInput(),
+    userId: randomUUID()
+  });
+  assert.equal(sale.subtotal, '8000.00');
+  assert.equal(sale.items[0].unitPrice, '8000.00');
+
+  const blockedFixture = saleServiceFixture({
+    merchandising: {
+      async assertCheckoutProducts() {
+        throw new AppError(409, 'PRODUCT_NOT_SELLABLE', 'Held');
+      }
+    }
+  });
+  await assert.rejects(() => blockedFixture.service.createSale({
+    input: saleInput(),
+    userId: randomUUID()
+  }), { code: 'PRODUCT_NOT_SELLABLE' });
+  assert.equal(blockedFixture.getReserveCalls(), 0);
 });
 
 test('POS store-credit tender debits the locked customer balance and records its ledger entry', async () => {

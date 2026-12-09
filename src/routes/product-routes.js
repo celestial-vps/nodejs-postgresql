@@ -1,5 +1,17 @@
 import { Router } from 'express';
-import { changeStock, create, deactivate, get, list, previewImport, update, uploadImage } from '../controllers/product-controller.js';
+import {
+  changeStock,
+  create,
+  createBarcodeAlias,
+  deactivate,
+  deactivateBarcodeAlias,
+  get,
+  list,
+  listBarcodeAliases,
+  previewImport,
+  update,
+  uploadImage
+} from '../controllers/product-controller.js';
 import { authenticate, authorize, optionalAuthenticate } from '../middleware/auth.js';
 import { validate, validateQuery, validateUuidParam } from '../middleware/validate.js';
 import { uploadProductImage } from '../middleware/upload-product-image.js';
@@ -10,6 +22,9 @@ const router = Router();
 router.param('id', validateUuidParam);
 router.get('/', optionalAuthenticate, validateQuery(requestSchemas.productList), list);
 router.post('/import-preview', authenticate, authorize('admin'), validate(requestSchemas.productImportPreview), previewImport);
+router.get('/:id/barcode-aliases', authenticate, authorize('admin'), listBarcodeAliases);
+router.post('/:id/barcode-aliases', authenticate, authorize('admin'), validate(requestSchemas.productBarcodeAliasCreate), createBarcodeAlias);
+router.delete('/:id/barcode-aliases/:aliasId', authenticate, authorize('admin'), validate(requestSchemas.productBarcodeAliasParams, 'params'), deactivateBarcodeAlias);
 router.get('/:id', optionalAuthenticate, get);
 router.post('/', authenticate, authorize('admin'), validate(requestSchemas.productCreate), create);
 router.patch('/:id', authenticate, authorize('admin'), validate(requestSchemas.productUpdate), update);

@@ -221,54 +221,56 @@ test('annual leave balance subtracts approved leave from employee quota', async 
   assert.equal(balance.policies[0].remaining, 9);
 });
 
+test('HR document storage accepts only verified file signatures and keeps keys private', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'hris-document-test-'));
+  const stagingDirectory = join(directory, '.staging');
+  const stagingPath = join(stagingDirectory, 'upload.upload');
+  const storage = createHrisDocumentStorage({
+    directory,
+    idGenerator: () => '550e8400-e29b-41d4-a716-446655440030'
+  });
+  try {
+    const pdf = Buffer.from('%PDF-1.7\nprivate test document');
+    await import('node:fs/promises').then(({ mkdir }) => mkdir(stagingDirectory, { recursive: true }));
+    await writeFile(stagingPath, pdf);
+    const saved = await storage.persistUpload({
+      path: stagingPath,
+      mimetype: 'application/pdf',
+      originalname: '..\\private.pdf',
+      size: pdf.length
+    });
+    assert.equal(saved.originalFileName, 'private.pdf');
+    assert.deepEqual(await readFile(storage.resolvePath(saved.storageKey)), pdf);
+    assert.throws(() => storage.resolvePath('..\\outside'), { code: 'HR_DOCUMENT_FILE_NOT_FOUND' });
+    await storage.remove(saved.storageKey);
+
+    await writeFile(stagingPath, Buffer.from('not a PDF'));
+    await assert.rejects(storage.persistUpload({
+      path: stagingPath,
+      mimetype: 'application/pdf',
+      originalname: 'fake.pdf',
+      size: 9
+    }), { code: 'INVALID_HR_DOCUMENT_CONTENT' });
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
 test('payout account numbers are encrypted at rest and masked in the response', async () => {
   const previousKey = process.env.HR_BANK_ACCOUNT_ENCRYPTION_KEY;
   process.env.HR_BANK_ACCOUNT_ENCRYPTION_KEY = Buffer.alloc(32, 7).toString('base64');
   let stored;
   const service = createHrisService({
+    db: { query: async () => [] },
     models: {
       HREmployee: { findByPk: async () => ({ id: 'employee-1' }) },
       HREmployeePayoutAccount: {
+        findByPk: async () => null,
         findOrCreate: async ({ defaults }) => {
           stored = defaults;
           return [defaults, true];
         }
       }
-    }
-  });
-
-  test('HR document storage accepts only verified file signatures and keeps keys private', async () => {
-    const directory = await mkdtemp(join(tmpdir(), 'hris-document-test-'));
-    const stagingDirectory = join(directory, '.staging');
-    const stagingPath = join(stagingDirectory, 'upload.upload');
-    const storage = createHrisDocumentStorage({
-      directory,
-      idGenerator: () => '550e8400-e29b-41d4-a716-446655440030'
-    });
-    try {
-      const pdf = Buffer.from('%PDF-1.7\nprivate test document');
-      await import('node:fs/promises').then(({ mkdir }) => mkdir(stagingDirectory, { recursive: true }));
-      await writeFile(stagingPath, pdf);
-      const saved = await storage.persistUpload({
-        path: stagingPath,
-        mimetype: 'application/pdf',
-        originalname: '..\\private.pdf',
-        size: pdf.length
-      });
-      assert.equal(saved.originalFileName, 'private.pdf');
-      assert.deepEqual(await readFile(storage.resolvePath(saved.storageKey)), pdf);
-      assert.throws(() => storage.resolvePath('..\\outside'), { code: 'HR_DOCUMENT_FILE_NOT_FOUND' });
-      await storage.remove(saved.storageKey);
-
-      await writeFile(stagingPath, Buffer.from('not a PDF'));
-      await assert.rejects(storage.persistUpload({
-        path: stagingPath,
-        mimetype: 'application/pdf',
-        originalname: 'fake.pdf',
-        size: 9
-      }), { code: 'INVALID_HR_DOCUMENT_CONTENT' });
-    } finally {
-      await rm(directory, { recursive: true, force: true });
     }
   });
 

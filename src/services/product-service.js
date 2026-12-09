@@ -6,6 +6,7 @@ import { config } from '../config/env.js';
 import { logger } from '../config/logger.js';
 import { ProductRepository } from '../repositories/product-repository.js';
 import { sequelize } from '../config/database.js';
+import { ProductBarcodeAlias } from '../config/models.js';
 import { productCreateMapper } from '../mappers/product-mapper.js';
 import { getVerifiedImageExtension } from '../utils/image-validation.js';
 import { AppError } from '../utils/errors.js';
@@ -35,7 +36,8 @@ export function createProductService({
   productRepository = products,
   uploadsDir = config.uploadsDir,
   db = sequelize,
-  inventory = defaultInventoryService
+  inventory = defaultInventoryService,
+  barcodeAliasModel = ProductBarcodeAlias
 } = {}) {
   async function validateReferences(input, existingProduct) {
     const values = { ...input };
@@ -122,6 +124,51 @@ export function createProductService({
         throw new AppError(404, 'PRODUCT_NOT_FOUND', 'Product not found');
       }
       return product;
+    },
+
+    async listProductBarcodeAliases(productId) {
+      const product = await productRepository.findById(productId);
+      if (!product) throw new AppError(404, 'PRODUCT_NOT_FOUND', 'Product not found');
+      return barcodeAliasModel.findAll({
+        where: { productId, active: true },
+        order: [['barcode', 'ASC']]
+      });
+    },
+
+    async createProductBarcodeAlias(productId, input, actorId = null) {
+      const product = await productRepository.findById(productId);
+      if (!product) throw new AppError(404, 'PRODUCT_NOT_FOUND', 'Product not found');
+      if (product.barcode === input.barcode) {
+        throw new AppError(409, 'DUPLICATE_PRODUCT_BARCODE', 'Barcode ini sudah menjadi barcode utama produk');
+      }
+      const primaryBarcode = await productRepository.findByPrimaryBarcode(input.barcode);
+      const existingAlias = await barcodeAliasModel.findOne({
+        where: { barcode: input.barcode, active: true }
+      });
+      if (primaryBarcode || existingAlias) {
+        throw new AppError(409, 'DUPLICATE_PRODUCT_BARCODE', 'Barcode sudah digunakan oleh produk lain');
+      }
+      try {
+        return await barcodeAliasModel.create({
+          productId,
+          barcode: input.barcode,
+          label: input.label ?? null,
+          createdBy: actorId
+        });
+      } catch (error) {
+        if (error instanceof UniqueConstraintError) {
+          throw new AppError(409, 'DUPLICATE_PRODUCT_BARCODE', 'Barcode sudah digunakan oleh produk lain');
+        }
+        throw error;
+      }
+    },
+
+    async deactivateProductBarcodeAlias(productId, aliasId) {
+      const alias = await barcodeAliasModel.findOne({
+        where: { id: aliasId, productId, active: true }
+      });
+      if (!alias) throw new AppError(404, 'PRODUCT_BARCODE_ALIAS_NOT_FOUND', 'Barcode alias not found');
+      await alias.update({ active: false });
     },
 
     async createProduct(input, actorId = null) {
@@ -218,5 +265,8 @@ export const previewProductImport = (...args) => productService.previewProductIm
 export const getProduct = (...args) => productService.getProduct(...args);
 export const createProduct = (...args) => productService.createProduct(...args);
 export const updateProduct = (...args) => productService.updateProduct(...args);
+export const listProductBarcodeAliases = (...args) => productService.listProductBarcodeAliases(...args);
+export const createProductBarcodeAlias = (...args) => productService.createProductBarcodeAlias(...args);
+export const deactivateProductBarcodeAlias = (...args) => productService.deactivateProductBarcodeAlias(...args);
 export const changeProductStock = (...args) => productService.changeProductStock(...args);
 export const replaceProductImage = (...args) => productService.replaceProductImage(...args);

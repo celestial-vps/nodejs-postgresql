@@ -4,7 +4,7 @@ import { localMidnightToUtc } from '../utils/time-zone.js';
 
 const sales = new SaleRepository();
 
-export async function getReport({ period, date, timeZone = 'UTC' }) {
+export async function getReport({ period, date, timeZone = 'UTC', branchIds = null }) {
   const dateValidation = new Date(`${date}T00:00:00.000Z`);
   if (Number.isNaN(dateValidation.getTime()) || dateValidation.toISOString().slice(0, 10) !== date) {
     throw new AppError(400, 'INVALID_DATE', 'date must be a valid ISO calendar date');
@@ -16,7 +16,7 @@ export async function getReport({ period, date, timeZone = 'UTC' }) {
     : new Date(Date.UTC(year, month - 1, day + 1));
   const nextDateString = nextDate.toISOString().slice(0, 10);
   const end = localMidnightToUtc(nextDateString, timeZone);
-  const [summary, topProducts] = await sales.getReport({ start, end, topLimit: 10 });
+  const [summary, topProducts] = await sales.getReport({ start, end, topLimit: 10, branchIds });
   return {
     period,
     timeZone,

@@ -20,6 +20,7 @@ import {
   UserBranchAccess
 } from '../config/models.js';
 import { AppError } from '../utils/errors.js';
+import { assertUserCanAccessWarehouse } from './branch-access-service.js';
 import { beginInventoryOperation, completeInventoryOperation } from '../utils/inventory-idempotency.js';
 import { postInventoryAdjustmentJournal } from './accounting-service.js';
 
@@ -1350,14 +1351,12 @@ export function createInventoryService({
 
     async reservePosSale({ saleId, items, actorId, actorRole, warehouseId }, transaction) {
       const { location, warehouse } = await defaultLocation(transaction, warehouseId);
-      if (actorRole && actorRole !== 'admin') {
-        const assignment = await UserBranchAccess.findOne({
-          where: { userId: actorId, branchId: warehouse.branchId },
-          transaction
-        });
-        if (!assignment) {
-          throw new AppError(403, 'BRANCH_ACCESS_DENIED', 'Akun tidak memiliki akses ke cabang gudang ini');
-        }
+      if (actorRole) {
+        await assertUserCanAccessWarehouse(
+          { id: actorId, role: actorRole },
+          warehouse.id,
+          { transaction }
+        );
       }
       const event = await createEvent({
         eventType: 'sale', reference: saleId, notes: 'POS sale stock issue', actorId

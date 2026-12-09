@@ -93,15 +93,11 @@ const router = Router();
 
 router.get('/pos/warehouses', authenticate, listPosWarehouses);
 router.get('/pos/scan/lookup', authenticate, validateQuery(schemas.inventoryScanLookup), asyncHandler(async (request, _response, next) => {
-  if (request.user.role !== 'admin') {
-    await assertUserCanAccessWarehouse(request.user, request.validatedQuery.warehouseId);
-  }
+  await assertUserCanAccessWarehouse(request.user, request.validatedQuery.warehouseId);
   next();
 }), lookupInventoryScanCode);
 router.get('/pos/reservations', authenticate, validateQuery(schemas.inventoryPosReservationList), asyncHandler(async (request, _response, next) => {
-  if (request.user.role !== 'admin') {
-    await assertUserCanAccessWarehouse(request.user, request.validatedQuery.warehouseId);
-  }
+  await assertUserCanAccessWarehouse(request.user, request.validatedQuery.warehouseId);
   next();
 }), listMyPosReservations);
 router.post('/pos/reservations', authenticate, validate(schemas.inventoryPosReservationCreate), asyncHandler(async (request, _response, next) => {

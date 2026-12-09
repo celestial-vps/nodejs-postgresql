@@ -73,6 +73,8 @@ function mapEntry(entry) {
     description: row.description,
     sourceType: row.sourceType,
     sourceId: row.sourceId,
+    currencyCode: row.currencyCode ?? 'IDR',
+    exchangeRate: row.exchangeRate ?? '1.00000000',
     createdAt: row.createdAt,
     lines: (row.lines ?? []).map((line) => ({
       id: line.id,
@@ -81,7 +83,10 @@ function mapEntry(entry) {
       accountName: line.account?.name,
       description: line.description,
       debit: line.debit,
-      credit: line.credit
+      credit: line.credit,
+      currencyDebit: line.currencyDebit ?? line.debit,
+      currencyCredit: line.currencyCredit ?? line.credit,
+      revaluationCurrency: line.revaluationCurrency ?? null
     }))
   };
 }
@@ -140,10 +145,15 @@ export function createAccountingService({
 } = {}) {
   async function getMappings(transaction) {
     const row = await cashFlowModels.AccountingSetting.findByPk('default', { transaction });
-    return { ...DEFAULT_MAPPINGS, ...(row?.mappings ?? {}), paymentMethods: {
+    return {
+      ...DEFAULT_MAPPINGS,
+      ...(row?.mappings ?? {}),
+      functionalCurrency: row?.functionalCurrency ?? row?.functional_currency ?? 'IDR',
+      paymentMethods: {
       ...DEFAULT_MAPPINGS.paymentMethods,
       ...(row?.mappings?.paymentMethods ?? {})
-    } };
+      }
+    };
   }
 
   async function ensureOpenPeriod(entryDate, transaction) {
@@ -161,8 +171,37 @@ export function createAccountingService({
     }
   }
 
-  async function createEntry({ entryDate, description, sourceType = null, sourceId = null, createdBy = null, lines }, transaction) {
+  async function createEntry({
+    entryDate,
+    description,
+    sourceType = null,
+    sourceId = null,
+    createdBy = null,
+    currencyCode,
+    exchangeRate,
+    lines
+  }, transaction) {
     await ensureOpenPeriod(entryDate, transaction);
+    const functionalCurrency = (await getMappings(transaction)).functionalCurrency;
+    const normalizedCurrency = String(currencyCode ?? functionalCurrency).toUpperCase();
+    let resolvedRate = exchangeRate;
+    if (normalizedCurrency !== functionalCurrency && resolvedRate === undefined) {
+      const [rateRow] = await db.query(
+        `SELECT functional_units_per_unit AS rate FROM accounting_fx_rates
+         WHERE currency_code = :currencyCode AND effective_date <= :entryDate
+         ORDER BY effective_date DESC LIMIT 1`,
+        { replacements: { currencyCode: normalizedCurrency, entryDate }, type: QueryTypes.SELECT, transaction }
+      );
+      if (!rateRow) {
+        throw new AppError(409, 'FX_RATE_MISSING', `Kurs ${normalizedCurrency} belum tersedia pada atau sebelum ${entryDate}`);
+      }
+      resolvedRate = rateRow.rate;
+    }
+    const rate = Number(resolvedRate ?? 1);
+    if (!/^[A-Z]{3}$/.test(normalizedCurrency) || !Number.isFinite(rate) || rate <= 0 ||
+        (normalizedCurrency === functionalCurrency && rate !== 1)) {
+      throw new AppError(400, 'INVALID_EXCHANGE_RATE', 'Mata uang atau kurs jurnal tidak valid');
+    }
     const accountIds = [...new Set(lines.map((line) => line.accountId))];
     const accounts = await AccountingAccount.findAll({
       where: { id: { [Op.in]: accountIds }, active: true },
@@ -175,9 +214,17 @@ export function createAccountingService({
     let debitTotal = 0;
     let creditTotal = 0;
     for (const line of lines) {
-      const debit = toCents(line.debit);
-      const credit = toCents(line.credit);
-      if ((debit > 0) === (credit > 0)) {
+      const currencyDebit = toCents(line.debit);
+      const currencyCredit = toCents(line.credit);
+      const debit = line.baseDebit === undefined
+        ? Math.round(currencyDebit * rate)
+        : toCents(line.baseDebit);
+      const credit = line.baseCredit === undefined
+        ? Math.round(currencyCredit * rate)
+        : toCents(line.baseCredit);
+      if ((debit > 0) === (credit > 0) ||
+          (line.baseDebit !== undefined && currencyDebit !== 0) ||
+          (line.baseCredit !== undefined && currencyCredit !== 0)) {
         throw new AppError(400, 'INVALID_JOURNAL_LINE', 'Setiap baris harus memiliki debit atau kredit, bukan keduanya');
       }
       debitTotal += debit;
@@ -192,14 +239,23 @@ export function createAccountingService({
       description,
       sourceType,
       sourceId,
+      currencyCode: normalizedCurrency,
+      exchangeRate: rate.toFixed(8),
       createdBy
     }, { transaction });
     await AccountingJournalLine.bulkCreate(lines.map((line) => ({
       journalId: journal.id,
       accountId: line.accountId,
       description: line.description ?? null,
-      debit: fromCents(toCents(line.debit)),
-      credit: fromCents(toCents(line.credit))
+      debit: fromCents(line.baseDebit === undefined
+        ? Math.round(toCents(line.debit) * rate)
+        : toCents(line.baseDebit)),
+      credit: fromCents(line.baseCredit === undefined
+        ? Math.round(toCents(line.credit) * rate)
+        : toCents(line.baseCredit)),
+      currencyDebit: fromCents(toCents(line.debit)),
+      currencyCredit: fromCents(toCents(line.credit)),
+      revaluationCurrency: line.revaluationCurrency ?? null
     })), { transaction });
     return journal.id;
   }
@@ -330,6 +386,201 @@ export function createAccountingService({
       return getMappings();
     },
 
+    async listFxRates(currencyCode) {
+      const functionalCurrency = (await getMappings()).functionalCurrency;
+      return db.query(
+        `SELECT id, currency_code AS "currencyCode", effective_date AS "effectiveDate",
+                functional_units_per_unit AS "functionalUnitsPerUnit", source,
+                recorded_by AS "recordedBy", created_at AS "createdAt"
+         FROM accounting_fx_rates
+         WHERE (:currencyCode IS NULL OR currency_code = :currencyCode)
+         ORDER BY effective_date DESC, currency_code`,
+        {
+          replacements: { currencyCode: currencyCode ?? null },
+          type: QueryTypes.SELECT
+        }
+      ).then((rates) => ({ functionalCurrency, data: rates }));
+    },
+
+    async saveFxRate(input, actorId) {
+      const functionalCurrency = (await getMappings()).functionalCurrency;
+      const currencyCode = String(input.currencyCode).toUpperCase();
+      if (currencyCode === functionalCurrency) {
+        throw new AppError(400, 'FX_RATE_NOT_REQUIRED', 'Kurs mata uang fungsional selalu 1');
+      }
+      const [rate] = await db.query(
+        `INSERT INTO accounting_fx_rates
+           (id, currency_code, effective_date, functional_units_per_unit, source, recorded_by)
+         VALUES (:id, :currencyCode, :effectiveDate, :rate, :source, :actorId)
+         ON CONFLICT (currency_code, effective_date) DO UPDATE SET
+           functional_units_per_unit = EXCLUDED.functional_units_per_unit,
+           source = EXCLUDED.source, recorded_by = EXCLUDED.recorded_by
+         RETURNING id, currency_code AS "currencyCode", effective_date AS "effectiveDate",
+                   functional_units_per_unit AS "functionalUnitsPerUnit", source,
+                   recorded_by AS "recordedBy", created_at AS "createdAt"`,
+        {
+          replacements: {
+            id: randomUUID(),
+            currencyCode,
+            effectiveDate: input.effectiveDate,
+            rate: input.functionalUnitsPerUnit,
+            source: input.source,
+            actorId
+          },
+          type: QueryTypes.SELECT
+        }
+      );
+      return rate;
+    },
+
+    async revalueForeignCurrency(input, actorId) {
+      return db.transaction(async (transaction) => {
+        await db.query(
+          'SELECT pg_advisory_xact_lock(hashtext(:scope), hashtext(:asOf))',
+          { replacements: { scope: 'accounting-fx-revaluation', asOf: input.asOf }, transaction }
+        );
+        const [existing] = await db.query(
+          `SELECT id, as_of_date AS "asOf", journal_id AS "journalId",
+                  exchange_rates AS "exchangeRates"
+           FROM accounting_fx_revaluation_runs WHERE as_of_date = :asOf FOR UPDATE`,
+          { replacements: { asOf: input.asOf }, type: QueryTypes.SELECT, transaction }
+        );
+        if (existing) {
+          const mappings = await getMappings(transaction);
+          const [count] = await db.query(
+            `SELECT count(DISTINCT account_id)::integer AS total
+             FROM accounting_journal_lines
+             WHERE journal_id = :journalId AND revaluation_currency IS NOT NULL`,
+            {
+              replacements: { journalId: existing.journalId },
+              type: QueryTypes.SELECT,
+              transaction
+            }
+          );
+          return {
+            ...existing,
+            functionalCurrency: mappings.functionalCurrency,
+            adjustedAccounts: count?.total ?? 0,
+            status: 'already_revalued'
+          };
+        }
+
+        const mappings = await getMappings(transaction);
+        const [accounts] = await Promise.all([
+          AccountingAccount.findAll({
+            where: {
+              id: { [Op.in]: [input.gainAccountId, input.lossAccountId] },
+              active: true
+            },
+            transaction
+          })
+        ]);
+        const accountById = new Map(accounts.map((account) => [account.id, account]));
+        if (accountById.size !== 2 ||
+            accountById.get(input.gainAccountId)?.type !== 'revenue' ||
+            accountById.get(input.lossAccountId)?.type !== 'expense') {
+          throw new AppError(400, 'INVALID_FX_REVALUATION_ACCOUNTS', 'Pilih akun pendapatan selisih kurs dan beban selisih kurs yang aktif');
+        }
+
+        const exposures = await db.query(
+          `SELECT l.account_id AS "accountId", a.code AS "accountCode", a.name AS "accountName",
+                  COALESCE(l.revaluation_currency, j.currency_code) AS "currencyCode",
+                  SUM(l.currency_debit - l.currency_credit)::numeric(18,2)::text AS "foreignBalance",
+                  SUM(l.debit - l.credit)::numeric(18,2)::text AS "functionalBalance"
+           FROM accounting_journal_lines l
+           JOIN accounting_journals j ON j.id = l.journal_id
+           JOIN accounting_accounts a ON a.id = l.account_id
+           WHERE j.entry_date <= :asOf
+             AND (j.currency_code <> :functionalCurrency OR l.revaluation_currency IS NOT NULL)
+           GROUP BY l.account_id, a.code, a.name, COALESCE(l.revaluation_currency, j.currency_code)
+           HAVING SUM(l.currency_debit - l.currency_credit) <> 0`,
+          {
+            replacements: { asOf: input.asOf, functionalCurrency: mappings.functionalCurrency },
+            type: QueryTypes.SELECT,
+            transaction
+          }
+        );
+        if (!exposures.length) {
+          throw new AppError(409, 'NO_FX_EXPOSURES', 'Tidak ada saldo mata uang asing untuk direvaluasi');
+        }
+
+        const ratesByCurrency = new Map();
+        for (const currencyCode of [...new Set(exposures.map((row) => row.currencyCode))]) {
+          const [rateRow] = await db.query(
+            `SELECT functional_units_per_unit AS rate FROM accounting_fx_rates
+             WHERE currency_code = :currencyCode AND effective_date <= :asOf
+             ORDER BY effective_date DESC LIMIT 1`,
+            { replacements: { currencyCode, asOf: input.asOf }, type: QueryTypes.SELECT, transaction }
+          );
+          if (!rateRow) {
+            throw new AppError(409, 'FX_RATE_MISSING', `Kurs ${currencyCode} belum tersedia pada atau sebelum ${input.asOf}`);
+          }
+          ratesByCurrency.set(currencyCode, Number(rateRow.rate));
+        }
+
+        const lines = [];
+        for (const exposure of exposures) {
+          const newFunctionalCents = Math.round(
+            Number(exposure.foreignBalance) * ratesByCurrency.get(exposure.currencyCode) * 100
+          );
+          const difference = newFunctionalCents - toCents(exposure.functionalBalance);
+          if (difference === 0) continue;
+          lines.push({
+            accountId: exposure.accountId,
+            description: `Revaluasi ${exposure.currencyCode} ${input.asOf}`,
+            debit: '0.00',
+            credit: '0.00',
+            baseDebit: difference > 0 ? fromCents(difference) : '0.00',
+            baseCredit: difference < 0 ? fromCents(Math.abs(difference)) : '0.00',
+            revaluationCurrency: exposure.currencyCode
+          });
+          lines.push({
+            accountId: difference > 0 ? input.gainAccountId : input.lossAccountId,
+            description: `Selisih kurs ${exposure.accountCode} ${exposure.currencyCode}`,
+            debit: difference < 0 ? fromCents(Math.abs(difference)) : '0.00',
+            credit: difference > 0 ? fromCents(difference) : '0.00'
+          });
+        }
+        if (!lines.length) throw new AppError(409, 'FX_REVALUATION_NO_ADJUSTMENT', 'Saldo mata uang asing sudah sesuai kurs penutupan');
+
+        const runId = randomUUID();
+        const journalId = await createEntry({
+          entryDate: input.asOf,
+          description: `Revaluasi mata uang asing per ${input.asOf}`,
+          sourceType: 'fx_revaluation',
+          sourceId: runId,
+          createdBy: actorId,
+          currencyCode: mappings.functionalCurrency,
+          exchangeRate: 1,
+          lines
+        }, transaction);
+        await db.query(
+          `INSERT INTO accounting_fx_revaluation_runs
+             (id, as_of_date, journal_id, exchange_rates, created_by)
+           VALUES (:id, :asOf, :journalId, CAST(:rates AS jsonb), :actorId)`,
+          {
+            replacements: {
+              id: runId,
+              asOf: input.asOf,
+              journalId,
+              rates: JSON.stringify(Object.fromEntries(ratesByCurrency)),
+              actorId
+            },
+            transaction
+          }
+        );
+        return {
+          id: runId,
+          asOf: input.asOf,
+          journalId,
+          functionalCurrency: mappings.functionalCurrency,
+          exchangeRates: Object.fromEntries(ratesByCurrency),
+          adjustedAccounts: lines.filter((line) => line.revaluationCurrency).length,
+          status: 'posted'
+        };
+      });
+    },
+
     async getPosSettings(transaction) {
       const mappings = await getMappings(transaction);
       return { taxRate: String(mappings.taxRate ?? '0') };
@@ -340,9 +591,19 @@ export function createAccountingService({
       const next = {
         ...current,
         ...input,
+        functionalCurrency: input.functionalCurrency ?? current.functionalCurrency ?? 'IDR',
         taxRate: input.taxRate === undefined ? current.taxRate : String(input.taxRate),
         paymentMethods: { ...current.paymentMethods, ...(input.paymentMethods ?? {}) }
       };
+      if (next.functionalCurrency !== current.functionalCurrency) {
+        const [journalCount] = await db.query(
+          'SELECT count(*)::integer AS total FROM accounting_journals',
+          { type: QueryTypes.SELECT }
+        );
+        if (Number(journalCount.total) > 0) {
+          throw new AppError(409, 'FUNCTIONAL_CURRENCY_LOCKED', 'Mata uang fungsional tidak dapat diubah setelah jurnal dibuat');
+        }
+      }
       const codes = [...new Set([
         next.salesRevenue,
         next.inventory,
@@ -393,9 +654,12 @@ export function createAccountingService({
       }
       const [row] = await AccountingSetting.findOrCreate({
         where: { id: 'default' },
-        defaults: { mappings: next }
+        defaults: { mappings: next, functionalCurrency: next.functionalCurrency }
       });
-      await row.update({ mappings: next });
+      await row.update({
+        mappings: next,
+        functionalCurrency: next.functionalCurrency
+      });
       return next;
     },
 

@@ -22,6 +22,8 @@ export const hrisPeopleSchemas = {
     title: text(120).required(),
     grade: text(40).allow(null, ''),
     description: Joi.string().trim().max(1000).allow(null, ''),
+    jobLevelId: uuid.allow(null),
+    jobFamilyId: uuid.allow(null),
     active: Joi.boolean().default(true)
   }),
 
@@ -30,6 +32,7 @@ export const hrisPeopleSchemas = {
     orgUnitId: uuid.required(),
     positionId: uuid.required(),
     managerEmployeeId: uuid.allow(null),
+    matrixManagerEmployeeId: uuid.allow(null),
     effectiveFrom: date.required()
   }),
 
@@ -48,7 +51,10 @@ export const hrisPeopleSchemas = {
     amount: Joi.number().positive().max(100000000000).required(),
     expenseDate: date.required(),
     description: text(1000).required(),
-    receiptStorageKey: text(500).allow(null, '')
+    receiptStorageKey: text(500).allow(null, ''),
+    branchCode: text(80).allow(null, ''),
+    costCenterCode: text(80).allow(null, ''),
+    projectCode: text(80).allow(null, '')
   }),
 
   expenseClaimList: Joi.object({
@@ -58,7 +64,8 @@ export const hrisPeopleSchemas = {
 
   expenseClaimDecision: Joi.object({
     decision: Joi.string().valid('approved', 'rejected', 'paid').required(),
-    decisionNote: Joi.string().trim().max(500).allow(null, '')
+    decisionNote: Joi.string().trim().max(500).allow(null, ''),
+    paymentReference: Joi.string().trim().max(160).allow(null, '')
   }),
 
   kpiTemplateCreate: Joi.object({
@@ -120,6 +127,10 @@ export const hrisPeopleSchemas = {
     bankName: text(120).required(),
     accountHolder: text(160).required(),
     accountNumber: Joi.string().trim().pattern(/^\d{5,34}$/).required()
+  }),
+  payoutAccountChange: Joi.object({
+    bankName: text(120).required(), accountHolder: text(160).required(),
+    accountNumber: Joi.string().trim().pattern(/^\d{5,34}$/).required(), reason: Joi.string().trim().min(5).max(500).required()
   }),
 
   payrollTaxYear: Joi.object({

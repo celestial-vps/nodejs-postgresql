@@ -29,6 +29,12 @@ router.post(
   '/',
   validateHeader(requestSchemas.idempotencyKey, 'idempotency-key', 'idempotencyKey'),
   validate(requestSchemas.saleCreate),
+  asyncHandler(async (request, _response, next) => {
+    if (request.user.role !== 'customer') {
+      await assertUserCanAccessWarehouse(request.user, request.body.warehouseId);
+    }
+    next();
+  }),
   create
 );
 router.post('/:id/void-requests', authorize('admin', 'cashier', 'kasir', 'salesman'), requireSaleBranchAccess, validate(requestSchemas.saleVoidRequestCreate), requestVoid);

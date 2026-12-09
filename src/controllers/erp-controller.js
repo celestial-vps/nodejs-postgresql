@@ -22,7 +22,10 @@ export const createLoss = asyncHandler(async (request, response) => {
 });
 
 export const salesReport = asyncHandler(async (request, response) => {
-  response.json(successResponse(await erpService.reportSales(request.validatedQuery)));
+  response.json(successResponse(await erpService.reportSales({
+    ...request.validatedQuery,
+    branchIds: request.branchIds
+  })));
 });
 export const purchasesReport = asyncHandler(async (request, response) => {
   response.json(successResponse(await erpService.reportPurchases(request.validatedQuery)));

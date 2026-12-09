@@ -16,6 +16,7 @@ import { createConfiguredNotificationWorker } from './services/notification-serv
 import { createConfiguredDailyReportCron } from './services/daily-report-cron.js';
 import { createConfiguredScheduledCustomReportCron } from './services/scheduled-custom-report-cron.js';
 import { createConfiguredAssetDepreciationCron } from './services/asset-depreciation-cron.js';
+import { createConfiguredAccountingRecurringJournalCron } from './services/accounting-recurring-journal-cron.js';
 import { createConfiguredInventoryReservationMaintenanceCron } from './services/inventory-reservation-cron.js';
 import { createConfiguredReceivableReminderCron } from './services/receivable-reminder-cron.js';
 import { createLoyaltyPointsExpirationJob } from './services/loyalty-points-expiration-cron.js';
@@ -35,6 +36,7 @@ let stopNotificationWorker = async () => {};
 let stopDailyReportCron = () => {};
 let stopScheduledCustomReportCron = () => {};
 let stopAssetDepreciationCron = () => {};
+let stopAccountingRecurringJournalCron = () => {};
 let stopInventoryReservationMaintenanceCron = () => {};
 let stopReceivableReminderCron = () => {};
 let stopLoyaltyPointsExpirationCron = () => {};
@@ -184,6 +186,8 @@ async function start() {
   if (scheduledCustomReportTask) stopScheduledCustomReportCron = () => scheduledCustomReportTask.stop();
   const assetDepreciationTask = createConfiguredAssetDepreciationCron();
   if (assetDepreciationTask) stopAssetDepreciationCron = () => assetDepreciationTask.stop();
+  const recurringJournalTask = createConfiguredAccountingRecurringJournalCron();
+  if (recurringJournalTask) stopAccountingRecurringJournalCron = () => recurringJournalTask.stop();
   const reservationMaintenanceTask = createConfiguredInventoryReservationMaintenanceCron();
   if (reservationMaintenanceTask) stopInventoryReservationMaintenanceCron = () => reservationMaintenanceTask.stop();
   const receivableReminderTask = createConfiguredReceivableReminderCron();
@@ -209,6 +213,7 @@ async function start() {
     stopDailyReportCron();
     stopScheduledCustomReportCron();
     stopAssetDepreciationCron();
+    stopAccountingRecurringJournalCron();
     stopInventoryReservationMaintenanceCron();
     stopReceivableReminderCron();
     stopLoyaltyPointsExpirationCron();
@@ -237,6 +242,7 @@ start().catch(async (error) => {
   stopDailyReportCron();
   stopScheduledCustomReportCron();
   stopAssetDepreciationCron();
+  stopAccountingRecurringJournalCron();
   stopInventoryReservationMaintenanceCron();
   stopReceivableReminderCron();
   stopLoyaltyPointsExpirationCron();

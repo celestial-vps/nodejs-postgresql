@@ -49,3 +49,10 @@ export const attachBranchScope = asyncHandler(async (request, response, next) =>
   request.branchIds = await listUserBranchIds(request.user);
   return next();
 });
+
+export const requireUnscopedAccess = (request, response, next) => {
+  if (Array.isArray(request.branchIds)) {
+    return next(new AppError(403, 'BRANCH_SCOPE_UNSUPPORTED', 'Modul ini belum mendukung pembatasan data per cabang'));
+  }
+  return next();
+};

@@ -75,7 +75,30 @@ const migrations = [
   '070-supplier-portal',
   '071-branch-budgets',
   '072-accounting-period-reopen-audit',
-  '073-support-knowledge-base'
+  '073-support-knowledge-base',
+  '074-customer-privacy-controls',
+  '075-supplier-finance-workflows',
+  '076-customer-engagement',
+  '077-platform-governance',
+  '078-pos-cash-denominations',
+  '079-hr-workforce-planning',
+  '080-pos-operational-controls',
+  '081-pos-checkout-receipt-details',
+  '082-accounting-recurring-journals',
+  '083-hris-employee-experience',
+  '084-product-barcode-aliases',
+  '085-accounting-close-checklists',
+  '086-bank-statement-reconciliation',
+  '087-hris-financial-controls',
+  '088-accounting-multicurrency',
+  '089-hris-financial-extensions',
+  '090-customer-privacy-retention-actions',
+  '091-hris-governance-development',
+  '092-pos-physical-registers',
+  '093-hris-people-operations',
+  '094-pos-merchandising',
+  '095-pos-staff-productivity',
+  '096-pos-service-rental-layaway'
 ];
 
 try {

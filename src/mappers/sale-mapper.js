@@ -9,6 +9,8 @@ export function saleCreateMapper({ input, userId, idempotencyKey, requestHash, t
       customerId: input.customerId ?? null,
       cashierShiftId: input.cashierShiftId ?? null,
       channel: input.channel ?? 'in_store',
+      giftReceipt: input.giftReceipt ?? false,
+      businessInvoice: input.businessInvoice ?? null,
       fulfillmentType: input.fulfillment?.type ?? 'counter',
       fulfillmentDetails: input.fulfillment?.type && input.fulfillment.type !== 'counter'
         ? {
@@ -61,34 +63,40 @@ export function saleItemCreateMapper(
       unitPrice,
       costPrice: costByItemId.get(item.productId) ?? product.costPrice,
       quantity: item.quantity,
+      itemNote: item.note ?? null,
       lineTotal: fromCents(toCents(unitPrice) * item.quantity)
     };
   });
 }
 
 export function saleReceiptMapper(sale) {
+  const giftReceipt = Boolean(sale.giftReceipt);
   return {
     recipient: sale.customerEmail,
     payload: {
       saleId: sale.id,
+      giftReceipt,
       paymentStatus: sale.status,
       failureReason: sale.failureReason,
       createdAt: sale.createdAt,
-      subtotal: sale.subtotal,
-      discountAmount: sale.discountAmount,
-      taxAmount: sale.taxAmount,
-      total: sale.total,
-      amountPaid: sale.amountPaid,
-      changeDue: sale.changeDue,
-      giftCardAmount: sale.giftCardAmount ?? '0.00',
-      storeCreditAmount: sale.storeCreditAmount ?? '0.00',
+      ...(giftReceipt ? {} : {
+        subtotal: sale.subtotal,
+        discountAmount: sale.discountAmount,
+        taxAmount: sale.taxAmount,
+        total: sale.total,
+        amountPaid: sale.amountPaid,
+        changeDue: sale.changeDue,
+        giftCardAmount: sale.giftCardAmount ?? '0.00',
+        storeCreditAmount: sale.storeCreditAmount ?? '0.00',
+        businessInvoice: sale.businessInvoice ?? null
+      }),
       items: sale.items.map((item) => ({
         name: item.productName,
         sku: item.sku,
         warrantyDays: item.warrantyDays ?? 0,
-        unitPrice: item.unitPrice,
         quantity: item.quantity,
-        lineTotal: item.lineTotal
+        note: item.itemNote ?? null,
+        ...(giftReceipt ? {} : { unitPrice: item.unitPrice, lineTotal: item.lineTotal })
       }))
     }
   };

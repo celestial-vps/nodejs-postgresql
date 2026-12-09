@@ -143,7 +143,16 @@ export function createPosExtendedService({
       }
     },
 
-    async closeShift({ id, userId, requester, countedCash, closingNote }) {
+    async closeShift({ id, userId, requester, countedCash, cashDenominations, closingNote }) {
+      if (cashDenominations) {
+        const denominationTotal = cashDenominations.reduce(
+          (total, item) => total + item.denomination * item.count,
+          0
+        );
+        if (toCents(String(denominationTotal)) !== toCents(String(countedCash))) {
+          throw new AppError(400, 'CASH_COUNT_MISMATCH', 'Jumlah pecahan tidak sama dengan total kas yang dihitung');
+        }
+      }
       return db.transaction(async (transaction) => {
         const shift = await models.CashierShift.findByPk(id, { transaction, lock: transaction.LOCK.UPDATE });
         if (!shift || (requester.role !== 'admin' && shift.userId !== userId)) {
@@ -184,6 +193,7 @@ export function createPosExtendedService({
           status: 'closed',
           expectedCash: expected,
           countedCash,
+          cashDenominations: cashDenominations ?? null,
           cashDifference: difference,
           closingNote: closingNote || null,
           closedAt: new Date()
@@ -829,6 +839,214 @@ export function createPosExtendedService({
       }
       result.averageSale = result.transactions ? result.grossSales / result.transactions : 0;
       return result;
+    },
+
+    async getProfitabilityAnalytics({ from, to, warehouseId }) {
+      const endExclusive = new Date(`${to}T00:00:00.000Z`);
+      endExclusive.setUTCDate(endExclusive.getUTCDate() + 1);
+      const replacements = {
+        start: `${from}T00:00:00.000Z`,
+        end: endExclusive.toISOString(),
+        warehouseId: warehouseId ?? null
+      };
+      const [categoryRows, productRows, promotionRows, returnRows, exchangeRows, reconciliationRows] = await Promise.all([
+        db.query(
+          `SELECT COALESCE(b.name, 'Unassigned') AS branch_name,
+                  COALESCE(p.category, 'Uncategorized') AS category,
+                  SUM(si.line_total - CASE WHEN s.subtotal > 0
+                    THEN s.discount_amount * si.line_total / s.subtotal ELSE 0 END)::numeric(14,2) AS net_revenue,
+                  SUM(si.cost_price * si.quantity)::numeric(14,2) AS cost_of_goods,
+                  SUM(si.line_total - CASE WHEN s.subtotal > 0
+                    THEN s.discount_amount * si.line_total / s.subtotal ELSE 0 END
+                    - si.cost_price * si.quantity)::numeric(14,2) AS gross_profit,
+                  SUM(si.quantity)::integer AS units_sold
+           FROM sale_items si
+           INNER JOIN sales s ON s.id = si.sale_id
+           LEFT JOIN products p ON p.id = si.product_id
+           LEFT JOIN inventory_warehouses iw ON iw.id = s.warehouse_id
+           LEFT JOIN store_branches b ON b.id = iw.branch_id
+           WHERE s.status = 'done' AND s.created_at >= :start AND s.created_at < :end
+             AND (:warehouseId::uuid IS NULL OR s.warehouse_id = :warehouseId)
+           GROUP BY COALESCE(b.name, 'Unassigned'), COALESCE(p.category, 'Uncategorized')
+           ORDER BY SUM(si.line_total - si.cost_price * si.quantity) DESC`,
+          { replacements, type: QueryTypes.SELECT }
+        ),
+        db.query(
+          `SELECT COALESCE(b.name, 'Unassigned') AS branch_name,
+                  si.product_name, si.sku,
+                  SUM(si.quantity)::integer AS units_sold,
+                  SUM(si.line_total - CASE WHEN s.subtotal > 0
+                    THEN s.discount_amount * si.line_total / s.subtotal ELSE 0 END)::numeric(14,2) AS net_revenue,
+                  SUM(si.cost_price * si.quantity)::numeric(14,2) AS cost_of_goods,
+                  SUM(si.line_total - CASE WHEN s.subtotal > 0
+                    THEN s.discount_amount * si.line_total / s.subtotal ELSE 0 END
+                    - si.cost_price * si.quantity)::numeric(14,2) AS gross_profit
+           FROM sale_items si
+           INNER JOIN sales s ON s.id = si.sale_id
+           LEFT JOIN inventory_warehouses iw ON iw.id = s.warehouse_id
+           LEFT JOIN store_branches b ON b.id = iw.branch_id
+           WHERE s.status = 'done' AND s.created_at >= :start AND s.created_at < :end
+             AND (:warehouseId::uuid IS NULL OR s.warehouse_id = :warehouseId)
+           GROUP BY COALESCE(b.name, 'Unassigned'), si.product_name, si.sku
+           ORDER BY SUM(si.line_total - si.cost_price * si.quantity) DESC
+           LIMIT 100`,
+          { replacements, type: QueryTypes.SELECT }
+        ),
+        db.query(
+          `SELECT COALESCE(b.name, 'Unassigned') AS branch_name,
+                  COALESCE(pr.name, 'No promotion') AS promotion_name,
+                  COUNT(DISTINCT s.id)::integer AS transactions,
+                  SUM(si.line_total - CASE WHEN s.subtotal > 0
+                    THEN s.discount_amount * si.line_total / s.subtotal ELSE 0 END)::numeric(14,2) AS gross_revenue,
+                  SUM(si.cost_price * si.quantity)::numeric(14,2) AS cost_of_goods,
+                  SUM(si.line_total - CASE WHEN s.subtotal > 0
+                    THEN s.discount_amount * si.line_total / s.subtotal ELSE 0 END
+                    - si.cost_price * si.quantity)::numeric(14,2) AS gross_profit
+           FROM sales s
+           INNER JOIN sale_items si ON si.sale_id = s.id
+           LEFT JOIN pos_promotions pr ON pr.id = COALESCE(si.promotion_id, s.promotion_id)
+           LEFT JOIN inventory_warehouses iw ON iw.id = s.warehouse_id
+           LEFT JOIN store_branches b ON b.id = iw.branch_id
+           WHERE s.status = 'done' AND s.created_at >= :start AND s.created_at < :end
+             AND (:warehouseId::uuid IS NULL OR s.warehouse_id = :warehouseId)
+           GROUP BY COALESCE(b.name, 'Unassigned'), COALESCE(pr.name, 'No promotion')
+           ORDER BY SUM(si.line_total - si.cost_price * si.quantity) DESC`,
+          { replacements, type: QueryTypes.SELECT }
+        ),
+        db.query(
+          `SELECT COALESCE(b.name, 'Unassigned') AS branch_name,
+                  sr.reason, COALESCE(p.category, 'Uncategorized') AS category,
+                  COUNT(DISTINCT sr.id)::integer AS returns,
+                  SUM(srl.revenue_amount)::numeric(14,2) AS revenue_reversed,
+                  SUM(srl.cost_amount)::numeric(14,2) AS cost_returned,
+                  SUM(CASE WHEN srl.restocked THEN srl.cost_amount ELSE 0 END)::numeric(14,2) AS restocked_cost
+           FROM sale_returns sr
+           INNER JOIN sales s ON s.id = sr.sale_id
+           INNER JOIN sale_return_lines srl ON srl.return_id = sr.id
+           INNER JOIN sale_items si ON si.id = srl.sale_item_id
+           LEFT JOIN products p ON p.id = si.product_id
+           LEFT JOIN inventory_warehouses iw ON iw.id = s.warehouse_id
+           LEFT JOIN store_branches b ON b.id = iw.branch_id
+           WHERE sr.created_at >= :start AND sr.created_at < :end
+             AND (:warehouseId::uuid IS NULL OR s.warehouse_id = :warehouseId)
+           GROUP BY COALESCE(b.name, 'Unassigned'), sr.reason, COALESCE(p.category, 'Uncategorized')
+           ORDER BY SUM(srl.revenue_amount) DESC`,
+          { replacements, type: QueryTypes.SELECT }
+        ),
+        db.query(
+          `WITH exchange_legs AS (
+             SELECT se.id AS exchange_id, COALESCE(p.category, 'Uncategorized') AS category,
+                    SUM(srl.revenue_amount) AS returned_revenue,
+                    SUM(srl.cost_amount) AS returned_cost,
+                    0::numeric AS replacement_revenue,
+                    0::numeric AS replacement_cost
+             FROM sale_exchanges se
+             INNER JOIN sales source_sale ON source_sale.id = se.source_sale_id
+             INNER JOIN sale_returns sr ON sr.id = se.sale_return_id
+             INNER JOIN sale_return_lines srl ON srl.return_id = sr.id
+             INNER JOIN sale_items source_item ON source_item.id = srl.sale_item_id
+             LEFT JOIN products p ON p.id = source_item.product_id
+             WHERE se.created_at >= :start AND se.created_at < :end
+               AND (:warehouseId::uuid IS NULL OR source_sale.warehouse_id = :warehouseId)
+             GROUP BY se.id, COALESCE(p.category, 'Uncategorized')
+             UNION ALL
+             SELECT se.id, COALESCE(p.category, 'Uncategorized'),
+                    0::numeric, 0::numeric,
+                    SUM(replacement_item.line_total),
+                    SUM(replacement_item.cost_price * replacement_item.quantity)
+             FROM sale_exchanges se
+             INNER JOIN sales source_sale ON source_sale.id = se.source_sale_id
+             INNER JOIN sale_items replacement_item ON replacement_item.sale_id = se.replacement_sale_id
+             LEFT JOIN products p ON p.id = replacement_item.product_id
+             WHERE se.created_at >= :start AND se.created_at < :end
+               AND (:warehouseId::uuid IS NULL OR source_sale.warehouse_id = :warehouseId)
+             GROUP BY se.id, COALESCE(p.category, 'Uncategorized')
+           )
+           SELECT category, COUNT(DISTINCT exchange_id)::integer AS exchanges,
+                  SUM(returned_revenue)::numeric(14,2) AS returned_revenue,
+                  SUM(returned_cost)::numeric(14,2) AS returned_cost,
+                  SUM(replacement_revenue)::numeric(14,2) AS replacement_revenue,
+                  SUM(replacement_cost)::numeric(14,2) AS replacement_cost
+           FROM exchange_legs
+           GROUP BY category
+           ORDER BY SUM(returned_revenue + replacement_revenue) DESC`,
+          { replacements, type: QueryTypes.SELECT }
+        ),
+        db.query(
+          `SELECT cs.id AS shift_id, cs.user_id, cs.warehouse_id, cs.opened_at, cs.closed_at,
+                  COUNT(s.id)::integer AS completed_sales,
+                  COALESCE(SUM(s.total), 0)::numeric(14,2) AS sales_total,
+                  COUNT(s.id) FILTER (WHERE j.id IS NULL)::integer AS missing_journals,
+                  COUNT(s.id) FILTER (WHERE j.id IS NOT NULL AND COALESCE(jt.debits, 0) <> COALESCE(jt.credits, 0))::integer AS unbalanced_journals
+           FROM cashier_shifts cs
+           LEFT JOIN sales s ON s.cashier_shift_id = cs.id AND s.status = 'done'
+           LEFT JOIN accounting_journals j ON j.source_type = 'pos_sale' AND j.source_id = s.id
+           LEFT JOIN LATERAL (
+             SELECT SUM(jl.debit) AS debits, SUM(jl.credit) AS credits
+             FROM accounting_journal_lines jl WHERE jl.journal_id = j.id
+           ) jt ON true
+           WHERE cs.closed_at >= :start AND cs.closed_at < :end
+             AND (:warehouseId::uuid IS NULL OR cs.warehouse_id = :warehouseId)
+           GROUP BY cs.id
+           ORDER BY cs.closed_at DESC`,
+          { replacements, type: QueryTypes.SELECT }
+        )
+      ]);
+      return {
+        grossMarginByCategory: categoryRows.map((row) => ({
+          branchName: row.branch_name,
+          category: row.category,
+          netRevenue: Number(row.net_revenue ?? 0),
+          costOfGoods: Number(row.cost_of_goods ?? 0),
+          grossProfit: Number(row.gross_profit ?? 0),
+          unitsSold: Number(row.units_sold ?? 0)
+        })),
+        grossMarginByProduct: productRows.map((row) => ({
+          branchName: row.branch_name,
+          productName: row.product_name,
+          sku: row.sku,
+          unitsSold: Number(row.units_sold ?? 0),
+          netRevenue: Number(row.net_revenue ?? 0),
+          costOfGoods: Number(row.cost_of_goods ?? 0),
+          grossProfit: Number(row.gross_profit ?? 0)
+        })),
+        promotionPerformance: promotionRows.map((row) => ({
+          branchName: row.branch_name,
+          promotionName: row.promotion_name,
+          transactions: Number(row.transactions ?? 0),
+          grossRevenue: Number(row.gross_revenue ?? 0),
+          costOfGoods: Number(row.cost_of_goods ?? 0),
+          grossProfit: Number(row.gross_profit ?? 0)
+        })),
+        returnsByReason: returnRows.map((row) => ({
+          branchName: row.branch_name,
+          reason: row.reason,
+          category: row.category,
+          returns: Number(row.returns ?? 0),
+          revenueReversed: Number(row.revenue_reversed ?? 0),
+          costReturned: Number(row.cost_returned ?? 0),
+          restockedCost: Number(row.restocked_cost ?? 0)
+        })),
+        exchangePerformance: exchangeRows.map((row) => ({
+          category: row.category,
+          exchanges: Number(row.exchanges ?? 0),
+          returnedRevenue: Number(row.returned_revenue ?? 0),
+          returnedCost: Number(row.returned_cost ?? 0),
+          replacementRevenue: Number(row.replacement_revenue ?? 0),
+          replacementCost: Number(row.replacement_cost ?? 0)
+        })),
+        shiftJournalReconciliation: reconciliationRows.map((row) => ({
+          shiftId: row.shift_id,
+          userId: row.user_id,
+          warehouseId: row.warehouse_id,
+          openedAt: row.opened_at,
+          closedAt: row.closed_at,
+          completedSales: Number(row.completed_sales ?? 0),
+          salesTotal: Number(row.sales_total ?? 0),
+          missingJournals: Number(row.missing_journals ?? 0),
+          unbalancedJournals: Number(row.unbalanced_journals ?? 0)
+        }))
+      };
     }
   };
 }

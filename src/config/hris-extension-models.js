@@ -17,6 +17,8 @@ export const HRPosition = sequelize.define('HRPosition', {
   title: { type: DataTypes.STRING(120), allowNull: false },
   grade: { type: DataTypes.STRING(40), allowNull: true },
   description: { type: DataTypes.STRING(1000), allowNull: true },
+  jobLevelId: { type: DataTypes.UUID, allowNull: true, field: 'job_level_id' },
+  jobFamilyId: { type: DataTypes.UUID, allowNull: true, field: 'job_family_id' },
   active: { type: DataTypes.BOOLEAN, allowNull: false, defaultValue: true }
 }, { tableName: 'hr_positions', underscored: true, timestamps: true });
 
@@ -26,6 +28,7 @@ export const HREmployeeAssignment = sequelize.define('HREmployeeAssignment', {
   orgUnitId: { type: DataTypes.UUID, allowNull: false, field: 'org_unit_id' },
   positionId: { type: DataTypes.UUID, allowNull: false, field: 'position_id' },
   managerEmployeeId: { type: DataTypes.UUID, allowNull: true, field: 'manager_employee_id' },
+  matrixManagerEmployeeId: { type: DataTypes.UUID, allowNull: true, field: 'matrix_manager_employee_id' },
   effectiveFrom: { type: DataTypes.DATEONLY, allowNull: false, field: 'effective_from' },
   effectiveTo: { type: DataTypes.DATEONLY, allowNull: true, field: 'effective_to' },
   assignedBy: { type: DataTypes.UUID, allowNull: true, field: 'assigned_by' }
@@ -39,6 +42,11 @@ export const HRExpenseClaim = sequelize.define('HRExpenseClaim', {
   expenseDate: { type: DataTypes.DATEONLY, allowNull: false, field: 'expense_date' },
   description: { type: DataTypes.STRING(1000), allowNull: false },
   receiptStorageKey: { type: DataTypes.STRING(500), allowNull: true, field: 'receipt_storage_key' },
+  branchCode: { type: DataTypes.STRING(80), allowNull: true, field: 'branch_code' },
+  costCenterCode: { type: DataTypes.STRING(80), allowNull: true, field: 'cost_center_code' },
+  projectCode: { type: DataTypes.STRING(80), allowNull: true, field: 'project_code' },
+  duplicateFingerprint: { type: DataTypes.STRING(64), allowNull: true, field: 'duplicate_fingerprint' },
+  paymentReference: { type: DataTypes.STRING(160), allowNull: true, field: 'payment_reference' },
   status: { type: DataTypes.STRING(20), allowNull: false, defaultValue: 'pending' },
   decidedBy: { type: DataTypes.UUID, allowNull: true, field: 'decided_by' },
   decisionNote: { type: DataTypes.STRING(500), allowNull: true, field: 'decision_note' },
@@ -89,6 +97,7 @@ export const HREmployeePayoutAccount = sequelize.define('HREmployeePayoutAccount
   encryptedAccountNumber: { type: DataTypes.TEXT, allowNull: false, field: 'encrypted_account_number' },
   encryptionIv: { type: DataTypes.STRING(32), allowNull: false, field: 'encryption_iv' },
   encryptionTag: { type: DataTypes.STRING(32), allowNull: false, field: 'encryption_tag' },
+  accountFingerprint: { type: DataTypes.STRING(64), allowNull: true, field: 'account_fingerprint' },
   updatedBy: { type: DataTypes.UUID, allowNull: true, field: 'updated_by' }
 }, { tableName: 'hr_employee_payout_accounts', underscored: true, timestamps: true });
 

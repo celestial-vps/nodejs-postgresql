@@ -1,6 +1,7 @@
-import { createCipheriv, createDecipheriv, randomBytes, randomUUID } from 'node:crypto';
-import { Op } from 'sequelize';
+import { createCipheriv, createDecipheriv, createHash, createHmac, randomBytes, randomUUID } from 'node:crypto';
+import { Op, QueryTypes } from 'sequelize';
 import { sequelize } from '../config/database.js';
+import { config } from '../config/env.js';
 import * as defaultModels from '../config/models.js';
 import * as extensionModels from '../config/hris-extension-models.js';
 import { AppError } from '../utils/errors.js';
@@ -49,6 +50,7 @@ export function createHrisService({
 } = {}) {
   const {
     User,
+    UserNotification,
     HREmployee,
     HRShiftTemplate,
     HRShiftAssignment,
@@ -136,6 +138,10 @@ export function createHrisService({
       return db.transaction(async (transaction) => {
         const employee = await HREmployee.findByPk(id, { transaction, lock: transaction.LOCK.UPDATE });
         if (!employee) throw new AppError(404, 'HR_EMPLOYEE_NOT_FOUND', 'Karyawan tidak ditemukan');
+        if ((Object.hasOwn(input, 'monthlyBaseSalary') && Number(input.monthlyBaseSalary) !== Number(employee.monthlyBaseSalary))
+          || (Object.hasOwn(input, 'monthlyFixedAllowance') && Number(input.monthlyFixedAllowance) !== Number(employee.monthlyFixedAllowance))) {
+          throw new AppError(409, 'HR_COMPENSATION_APPROVAL_REQUIRED', 'Perubahan gaji dan tunjangan harus diajukan melalui alur persetujuan kompensasi');
+        }
         if (input.userId && input.userId !== employee.userId) {
           const linked = await HREmployee.findOne({ where: { userId: input.userId }, transaction });
           if (linked) throw new AppError(409, 'HR_USER_ALREADY_LINKED', 'Akun pengguna sudah terhubung ke karyawan lain');
@@ -143,7 +149,9 @@ export function createHrisService({
             throw new AppError(404, 'HR_USER_NOT_FOUND', 'Akun pengguna tidak ditemukan');
           }
         }
-        await employee.update(input, { transaction });
+        const updates = { ...input };
+        if (updates.status === 'terminated' && !updates.terminationDate) updates.terminationDate = jakartaDate();
+        await employee.update(updates, { transaction });
         return plain(employee);
       });
     },
@@ -486,6 +494,12 @@ export function createHrisService({
         if (await HRPayrollRun.findOne({ where: { payrollMonth }, transaction, lock: transaction.LOCK.UPDATE })) {
           throw new AppError(409, 'HR_PAYROLL_RUN_EXISTS', 'Payroll untuk bulan ini sudah dibuat');
         }
+        await db.query(`UPDATE hr_employees e SET monthly_base_salary=c.new_salary,monthly_fixed_allowance=c.new_allowance,updated_at=now()
+          FROM hr_compensation_change_requests c WHERE c.employee_id=e.id AND c.status='approved' AND c.effective_date<=:startDate`, {
+          replacements: { startDate }, transaction
+        });
+        await db.query(`UPDATE hr_compensation_change_requests SET status='applied',applied_at=now(),updated_at=now()
+          WHERE status='approved' AND effective_date<=:startDate`, { replacements: { startDate }, transaction });
         const rules = await getEffectivePayrollRules(payrollMonth, transaction);
         const employees = await HREmployee.findAll({
           where: { status: 'active' },
@@ -527,6 +541,10 @@ export function createHrisService({
               })
             ])
           : [[], [], [], [], []];
+        const activeLoans = employeeIds.length ? await db.query(`SELECT * FROM hr_employee_loans WHERE employee_id IN (:employeeIds)
+          AND status='active' AND balance>0 AND start_month<=:payrollMonth ORDER BY created_at`, {
+          replacements: { employeeIds, payrollMonth }, type: QueryTypes.SELECT, transaction
+        }) : [];
         const assignmentByEmployee = new Map(employeeIds.map((id) => [id, []]));
         for (const assignment of assignments) assignmentByEmployee.get(assignment.employeeId).push(assignment);
         const attendanceByEmployeeDate = new Map(attendances.map((record) =>
@@ -542,6 +560,8 @@ export function createHrisService({
         for (const component of payrollComponents) {
           componentsByEmployee.get(component.employeeId).push(plain(component));
         }
+        const loansByEmployee = new Map(employeeIds.map((id) => [id, []]));
+        for (const loan of activeLoans) loansByEmployee.get(loan.employee_id).push(loan);
         const [year] = payrollMonth.split('-');
         const yearStart = `${year}-01-01`;
         const previousMonthEnd = new Date(`${startDate}T00:00:00Z`);
@@ -589,6 +609,13 @@ export function createHrisService({
             sum + Number(item.hours) * Number(item.multiplier), 0);
           const overtimeMultiplier = overtimeHours ? overtimeUnits / overtimeHours : 1.5;
           const ytd = ytdByEmployee.get(employee.id);
+          const loanInstallments = (loansByEmployee.get(employee.id) ?? []).map((loan) => ({
+            loanId: loan.id, amount: Math.min(Number(loan.balance), Number(loan.installment_amount))
+          }));
+          const loanComponents = loanInstallments.map((loan, index) => ({
+            id: loan.loanId, name: `Cicilan pinjaman ${index + 1}`, componentType: 'deduction', amount: loan.amount,
+            taxable: false, includedInBpjsBase: false, active: true
+          }));
           const calculated = calculatePayrollLine({
             employee: plain(employee),
             overtimeHours,
@@ -598,7 +625,7 @@ export function createHrisService({
             payrollMonth,
             yearToDateTaxableIncome: ytd.taxable,
             yearToDatePph21: ytd.pph21,
-            components: componentsByEmployee.get(employee.id) ?? [],
+            components: [...(componentsByEmployee.get(employee.id) ?? []), ...loanComponents],
             rules
           });
           const { taxableMonthlyIncome, payrollComponents: componentSnapshot, ...line } = calculated;
@@ -610,6 +637,7 @@ export function createHrisService({
               attendanceScheduledDays: scheduled.length,
               unpaidAbsenceDays: absentDays,
               approvedOvertimeHours: overtimeHours,
+              loanInstallments,
               payrollComponents: componentSnapshot,
               taxableMonthlyIncome,
               pph21Calculation: 'annualized_progressive_with_december_reconciliation'
@@ -651,6 +679,22 @@ export function createHrisService({
         if (!run) throw new AppError(404, 'HR_PAYROLL_RUN_NOT_FOUND', 'Payroll run tidak ditemukan');
         if (run.status !== 'draft') throw new AppError(409, 'HR_PAYROLL_INVALID_STATE', 'Payroll run bukan draft');
         if (run.preparedBy === actorId) throw new AppError(403, 'HR_SELF_APPROVAL', 'Pembuat payroll tidak dapat menyetujui payroll sendiri');
+        const lines = await HRPayrollLine.findAll({ where: { payrollRunId: run.id }, transaction, lock: transaction.LOCK.UPDATE });
+        for (const line of lines) {
+          for (const installment of line.details?.loanInstallments ?? []) {
+            const loan = await db.query("SELECT * FROM hr_employee_loans WHERE id=:id AND status='active' FOR UPDATE", {
+              replacements: { id: installment.loanId }, type: QueryTypes.SELECT, plain: true, transaction
+            });
+            if (!loan) continue;
+            const amount = Math.min(Number(installment.amount), Number(loan.balance));
+            const balance = Math.max(0, Number(loan.balance) - amount);
+            await db.query(`INSERT INTO hr_employee_loan_payments(id,loan_id,payroll_run_id,amount) VALUES(:id,:loanId,:runId,:amount)
+              ON CONFLICT(loan_id,payroll_run_id) DO NOTHING`, { replacements: { id: idGenerator(), loanId: loan.id, runId: run.id, amount }, transaction });
+            await db.query("UPDATE hr_employee_loans SET balance=:balance,status=CASE WHEN :balance=0 THEN 'paid' ELSE 'active' END,updated_at=now() WHERE id=:id", {
+              replacements: { id: loan.id, balance }, transaction
+            });
+          }
+        }
         await run.update({ status: 'approved', approvedBy: actorId, approvedAt: new Date() }, { transaction });
         return plain(await HRPayrollRun.findByPk(run.id, {
           include: [{ model: HRPayrollLine, as: 'lines' }],
@@ -781,7 +825,7 @@ export function createHrisService({
     async updateCandidate(id, input) {
       const candidate = await HRCandidate.findByPk(id);
       if (!candidate) throw new AppError(404, 'HR_CANDIDATE_NOT_FOUND', 'Kandidat tidak ditemukan');
-      await candidate.update(input);
+      await candidate.update({ ...input, ...(input.stage === 'hired' && !candidate.hiredAt ? { hiredAt: new Date() } : {}) });
       return plain(candidate);
     },
 
@@ -1039,12 +1083,15 @@ export function createHrisService({
 
     async assignEmployeePosition(input, actorId) {
       return db.transaction(async (transaction) => {
-        const [employee, orgUnit, position, manager] = await Promise.all([
+        const [employee, orgUnit, position, manager, matrixManager] = await Promise.all([
           HREmployee.findByPk(input.employeeId, { transaction, lock: transaction.LOCK.UPDATE }),
           HROrgUnit.findByPk(input.orgUnitId, { transaction }),
           HRPosition.findByPk(input.positionId, { transaction }),
           input.managerEmployeeId
             ? HREmployee.findByPk(input.managerEmployeeId, { transaction })
+            : null,
+          input.matrixManagerEmployeeId
+            ? HREmployee.findByPk(input.matrixManagerEmployeeId, { transaction })
             : null
         ]);
         if (!employee || employee.status !== 'active') throw new AppError(404, 'HR_EMPLOYEE_NOT_FOUND', 'Karyawan aktif tidak ditemukan');
@@ -1053,7 +1100,11 @@ export function createHrisService({
         if (input.managerEmployeeId && (!manager || manager.status !== 'active')) {
           throw new AppError(404, 'HR_MANAGER_NOT_FOUND', 'Manajer aktif tidak ditemukan');
         }
+        if (input.matrixManagerEmployeeId && (!matrixManager || matrixManager.status !== 'active')) {
+          throw new AppError(404, 'HR_MATRIX_MANAGER_NOT_FOUND', 'Atasan matriks aktif tidak ditemukan');
+        }
         if (input.managerEmployeeId === employee.id) throw new AppError(400, 'HR_INVALID_MANAGER', 'Karyawan tidak dapat menjadi manajer dirinya sendiri');
+        if (input.matrixManagerEmployeeId === employee.id) throw new AppError(400, 'HR_INVALID_MATRIX_MANAGER', 'Karyawan tidak dapat menjadi atasan matriks dirinya sendiri');
         const overlapping = await HREmployeeAssignment.findAll({
           where: {
             employeeId: employee.id,
@@ -1062,6 +1113,7 @@ export function createHrisService({
           transaction,
           lock: transaction.LOCK.UPDATE
         });
+        const previousAssignment=overlapping.sort((a,b)=>String(b.effectiveFrom).localeCompare(String(a.effectiveFrom)))[0];
         for (const assignment of overlapping) {
           if (input.effectiveFrom <= assignment.effectiveFrom) {
             throw new AppError(409, 'HR_ASSIGNMENT_OVERLAP', 'Tanggal penempatan baru bertumpang tindih dengan penempatan yang sudah ada');
@@ -1070,9 +1122,16 @@ export function createHrisService({
         for (const assignment of overlapping) {
           await assignment.update({ effectiveTo: previousDate(input.effectiveFrom) }, { transaction });
         }
-        return plain(await HREmployeeAssignment.create({
+        const nextAssignment=plain(await HREmployeeAssignment.create({
           id: idGenerator(), ...input, assignedBy: actorId
         }, { transaction }));
+        await db.query(`INSERT INTO hr_employee_history(id,employee_id,effective_date,change_type,old_value,new_value,reason,recorded_by)
+          VALUES(:id,:employeeId,:effectiveDate,'position',:oldValue::jsonb,:newValue::jsonb,:reason,:actorId)`,{replacements:{
+          id:idGenerator(),employeeId:employee.id,effectiveDate:input.effectiveFrom,oldValue:JSON.stringify(previousAssignment?{
+            orgUnitId:previousAssignment.orgUnitId,positionId:previousAssignment.positionId,managerEmployeeId:previousAssignment.managerEmployeeId,
+            matrixManagerEmployeeId:previousAssignment.matrixManagerEmployeeId}:{}),newValue:JSON.stringify({orgUnitId:input.orgUnitId,positionId:input.positionId,
+            managerEmployeeId:input.managerEmployeeId||null,matrixManagerEmployeeId:input.matrixManagerEmployeeId||null}),reason:'Perubahan penempatan organisasi',actorId},transaction});
+        return nextAssignment;
       });
     },
 
@@ -1158,15 +1217,38 @@ export function createHrisService({
 
     async createExpenseClaim(input, userId) {
       const employee = await getEmployeeForUser(userId);
-      return plain(await HRExpenseClaim.create({
-        id: idGenerator(),
-        employeeId: employee.id,
-        ...input,
-        status: 'pending'
-      }));
+      const fingerprint = createHash('sha256').update([employee.id,input.category.toLowerCase(),Number(input.amount).toFixed(2),input.expenseDate].join('|')).digest('hex');
+      return db.transaction(async (transaction) => {
+        const duplicate = await db.query(`SELECT id FROM hr_expense_claims WHERE employee_id=:employeeId AND duplicate_fingerprint=:fingerprint AND status<>'rejected' LIMIT 1`, {
+          replacements: { employeeId: employee.id, fingerprint }, type: QueryTypes.SELECT, plain: true, transaction
+        });
+        if (duplicate) throw new AppError(409, 'HR_EXPENSE_DUPLICATE', 'Klaim dengan kategori, tanggal, dan nominal yang sama sudah tercatat');
+        const policy = await db.query(`SELECT * FROM hr_expense_policies WHERE active=true AND category=:category
+          AND effective_from<=:expenseDate AND (effective_to IS NULL OR effective_to>=:expenseDate)
+          AND (department IS NULL OR department=:department) AND (job_title IS NULL OR job_title=:jobTitle)
+          ORDER BY (department IS NOT NULL)::int DESC,(job_title IS NOT NULL)::int DESC,effective_from DESC LIMIT 1`, {
+          replacements: { category: input.category, expenseDate: input.expenseDate, department: employee.department, jobTitle: employee.jobTitle }, type: QueryTypes.SELECT, plain: true, transaction
+        });
+        if (policy) {
+          if (Number(input.amount) > Number(policy.max_amount)) throw new AppError(400, 'HR_EXPENSE_POLICY_LIMIT', 'Nominal klaim melebihi batas kebijakan');
+          if (policy.requires_receipt && !input.receiptStorageKey) throw new AppError(400, 'HR_EXPENSE_RECEIPT_REQUIRED', 'Bukti transaksi wajib disertakan sesuai kebijakan');
+          if (policy.monthly_limit) {
+            const monthStart = `${input.expenseDate.slice(0,7)}-01`;
+            const spent = await db.query(`SELECT COALESCE(SUM(amount),0) AS amount FROM hr_expense_claims WHERE employee_id=:employeeId AND category=:category
+              AND expense_date>=:monthStart AND expense_date<(:monthStart::date+INTERVAL '1 month') AND status<>'rejected'`, {
+              replacements: { employeeId: employee.id, category: input.category, monthStart }, type: QueryTypes.SELECT, plain: true, transaction
+            });
+            if (Number(spent.amount) + Number(input.amount) > Number(policy.monthly_limit)) throw new AppError(400, 'HR_EXPENSE_MONTHLY_LIMIT', 'Klaim melampaui batas bulanan kategori ini');
+          }
+        }
+        const claim = await HRExpenseClaim.create({ id: idGenerator(), employeeId: employee.id, ...input,
+          branchCode: input.branchCode || employee.branchCode, costCenterCode: input.costCenterCode || employee.costCenterCode,
+          duplicateFingerprint: fingerprint, status: 'pending' }, { transaction });
+        return plain(claim);
+      });
     },
 
-    async decideExpenseClaim(id, actorId, decision, decisionNote = null) {
+    async decideExpenseClaim(id, actorId, decision, decisionNote = null, paymentReference = null) {
       return db.transaction(async (transaction) => {
         const claim = await HRExpenseClaim.findByPk(id, {
           include: [{ model: HREmployee, as: 'employee' }],
@@ -1177,9 +1259,28 @@ export function createHrisService({
         if (claim.employee?.userId === actorId) throw new AppError(403, 'HR_SELF_APPROVAL', 'Karyawan tidak dapat menyetujui klaimnya sendiri');
         if (decision === 'paid') {
           if (claim.status !== 'approved') throw new AppError(409, 'HR_EXPENSE_INVALID_STATE', 'Hanya klaim yang disetujui dapat ditandai dibayar');
-          await claim.update({ status: 'paid', paidAt: new Date() }, { transaction });
+          await claim.update({ status: 'paid', paidAt: new Date(), paymentReference: paymentReference?.trim() || null }, { transaction });
         } else {
           if (claim.status !== 'pending') throw new AppError(409, 'HR_EXPENSE_INVALID_STATE', 'Klaim sudah diproses');
+          if (decision === 'approved') {
+            const tiers = await db.query(`SELECT * FROM hr_expense_approval_tiers WHERE active=true AND min_amount<=:amount AND (max_amount IS NULL OR max_amount>=:amount) ORDER BY step`, {
+              replacements: { amount: claim.amount }, type: QueryTypes.SELECT, transaction
+            });
+            if (tiers.length) {
+              const priorSteps = await db.query('SELECT step FROM hr_expense_approval_steps WHERE claim_id=:claimId', { replacements: { claimId: claim.id }, type: QueryTypes.SELECT, transaction });
+              const approvedSteps = new Set(priorSteps.map((step) => Number(step.step)));
+              const tier = tiers.find((item) => !approvedSteps.has(Number(item.step)));
+              if (!tier) throw new AppError(409, 'HR_EXPENSE_APPROVAL_COMPLETE', 'Semua tingkat persetujuan klaim sudah selesai');
+              const actor = await User.findByPk(actorId, { transaction });
+              if (actor?.role !== tier.approver_role) throw new AppError(403, 'HR_EXPENSE_APPROVER_ROLE_REQUIRED', `Persetujuan berikutnya memerlukan role ${tier.approver_role}`);
+              await db.query(`INSERT INTO hr_expense_approval_steps(id,claim_id,step,approver_id,decision,note) VALUES(:id,:claimId,:step,:actorId,'approved',:note)`, {
+                replacements: { id: idGenerator(), claimId: claim.id, step: tier.step, actorId, note: decisionNote?.trim() || null }, transaction
+              });
+              const nextTier = tiers.find((item) => Number(item.step) > Number(tier.step));
+              if (!nextTier) await claim.update({ status: 'approved', decidedBy: actorId, decisionNote: decisionNote?.trim() || null, decidedAt: new Date() }, { transaction });
+              return plain(claim);
+            }
+          }
           await claim.update({
             status: decision,
             decidedBy: actorId,
@@ -1261,6 +1362,13 @@ export function createHrisService({
     async savePayoutAccount(employeeId, input, actorId) {
       const employee = await HREmployee.findByPk(employeeId);
       if (!employee) throw new AppError(404, 'HR_EMPLOYEE_NOT_FOUND', 'Karyawan tidak ditemukan');
+      const currentAccount = await HREmployeePayoutAccount.findByPk(employeeId);
+      if (currentAccount) throw new AppError(409, 'HR_PAYOUT_CHANGE_APPROVAL_REQUIRED', 'Perubahan rekening yang sudah terdaftar harus diajukan melalui alur persetujuan rekening');
+      const fingerprint = createHmac('sha256', payoutEncryptionKey()).update(input.accountNumber.trim()).digest('hex');
+      const duplicates = await db.query(`SELECT e.id,e.employee_code,e.full_name FROM hr_employee_payout_accounts a
+        JOIN hr_employees e ON e.id=a.employee_id WHERE a.account_fingerprint=:fingerprint AND a.employee_id<>:employeeId`, {
+        replacements: { fingerprint, employeeId }, type: QueryTypes.SELECT
+      });
       const iv = randomBytes(12);
       const cipher = createCipheriv('aes-256-gcm', payoutEncryptionKey(), iv);
       const encrypted = Buffer.concat([
@@ -1273,6 +1381,7 @@ export function createHrisService({
         encryptedAccountNumber: encrypted.toString('base64'),
         encryptionIv: iv.toString('hex'),
         encryptionTag: cipher.getAuthTag().toString('hex'),
+        accountFingerprint: fingerprint,
         updatedBy: actorId
       };
       const [account, created] = await HREmployeePayoutAccount.findOrCreate({
@@ -1280,12 +1389,89 @@ export function createHrisService({
         defaults: { employeeId, ...values }
       });
       if (!created) await account.update(values);
+      await db.query(`INSERT INTO hr_payout_account_history(id,employee_id,bank_name,account_holder,masked_number,fingerprint,changed_by,change_reason)
+        VALUES(:id,:employeeId,:bankName,:accountHolder,:maskedNumber,:fingerprint,:actorId,:reason)`, {
+        replacements: { id: idGenerator(), employeeId, bankName: input.bankName, accountHolder: input.accountHolder,
+          maskedNumber: `****${input.accountNumber.slice(-4)}`, fingerprint, actorId, reason: input.changeReason ?? null }
+      });
       return {
         employeeId,
         bankName: input.bankName,
         accountHolder: input.accountHolder,
-        accountNumberMasked: `••••${input.accountNumber.slice(-4)}`
+        accountNumberMasked: `••••${input.accountNumber.slice(-4)}`,
+        duplicateAccountWarning: duplicates.length > 0,
+        duplicateEmployees: duplicates.map((duplicate) => ({ employeeCode: duplicate.employee_code, fullName: duplicate.full_name }))
       };
+    },
+
+    async requestPayoutAccountChange(employeeId, input, actorId) {
+      const employee = await HREmployee.findByPk(employeeId);
+      if (!employee) throw new AppError(404, 'HR_EMPLOYEE_NOT_FOUND', 'Karyawan tidak ditemukan');
+      const pending = await db.query("SELECT id FROM hr_payout_account_change_requests WHERE employee_id=:employeeId AND status='pending'", {
+        replacements: { employeeId }, type: QueryTypes.SELECT, plain: true
+      });
+      if (pending) throw new AppError(409, 'HR_PAYOUT_CHANGE_PENDING', 'Perubahan rekening karyawan masih menunggu persetujuan');
+      const key = payoutEncryptionKey();
+      const iv = randomBytes(12);
+      const cipher = createCipheriv('aes-256-gcm', key, iv);
+      const encrypted = Buffer.concat([cipher.update(input.accountNumber, 'utf8'), cipher.final()]);
+      const fingerprint = createHmac('sha256', key).update(input.accountNumber.trim()).digest('hex');
+      return db.query(`INSERT INTO hr_payout_account_change_requests(id,employee_id,bank_name,account_holder,encrypted_account_number,encryption_iv,encryption_tag,account_fingerprint,reason,requested_by)
+        VALUES(:id,:employeeId,:bankName,:accountHolder,:encrypted,:iv,:tag,:fingerprint,:reason,:actorId) RETURNING id,employee_id,bank_name,account_holder,account_fingerprint,reason,status,created_at`, {
+        replacements: { id: idGenerator(), employeeId, bankName: input.bankName, accountHolder: input.accountHolder,
+          encrypted: encrypted.toString('base64'), iv: iv.toString('hex'), tag: cipher.getAuthTag().toString('hex'), fingerprint, reason: input.reason, actorId },
+        type: QueryTypes.SELECT, plain: true
+      });
+    },
+
+    async requestMyPayoutAccountChange(userId, input) {
+      const employee = await getEmployeeForUser(userId);
+      return this.requestPayoutAccountChange(employee.id, input, userId);
+    },
+
+    async listPayoutAccountChanges(status = 'all') {
+      return db.query(`SELECT r.id,r.employee_id,r.bank_name,r.account_holder,r.account_fingerprint,r.reason,r.status,r.requested_by,r.decided_by,r.decision_note,r.created_at,e.employee_code,e.full_name
+        FROM hr_payout_account_change_requests r JOIN hr_employees e ON e.id=r.employee_id
+        ${status === 'all' ? '' : 'WHERE r.status=:status'} ORDER BY r.created_at DESC`, { replacements: { status }, type: QueryTypes.SELECT });
+    },
+
+    async decidePayoutAccountChange(id, actorId, decision, decisionNote = null) {
+      return db.transaction(async (transaction) => {
+        const request = await db.query("SELECT * FROM hr_payout_account_change_requests WHERE id=:id FOR UPDATE", {
+          replacements: { id }, type: QueryTypes.SELECT, plain: true, transaction
+        });
+        if (!request) throw new AppError(404, 'HR_PAYOUT_CHANGE_NOT_FOUND', 'Permintaan rekening tidak ditemukan');
+        if (request.status !== 'pending') throw new AppError(409, 'HR_PAYOUT_CHANGE_PROCESSED', 'Permintaan rekening sudah diproses');
+        if (request.requested_by === actorId) throw new AppError(403, 'HR_SELF_APPROVAL', 'Pemohon tidak dapat menyetujui perubahan rekening sendiri');
+        if (decision === 'rejected') {
+          await db.query("UPDATE hr_payout_account_change_requests SET status='rejected',decided_by=:actorId,decision_note=:note,decided_at=now(),updated_at=now() WHERE id=:id", {
+            replacements: { id, actorId, note: decisionNote ?? null }, transaction
+          });
+          return { id, status: 'rejected' };
+        }
+        const duplicate = await db.query(`SELECT e.employee_code,e.full_name FROM hr_employee_payout_accounts a JOIN hr_employees e ON e.id=a.employee_id
+          WHERE a.account_fingerprint=:fingerprint AND a.employee_id<>:employeeId`, {
+          replacements: { fingerprint: request.account_fingerprint, employeeId: request.employee_id }, type: QueryTypes.SELECT, transaction
+        });
+        const payout = await HREmployeePayoutAccount.findByPk(request.employee_id, { transaction, lock: transaction.LOCK.UPDATE });
+        const values = { bankName: request.bank_name, accountHolder: request.account_holder, encryptedAccountNumber: request.encrypted_account_number,
+          encryptionIv: request.encryption_iv, encryptionTag: request.encryption_tag, accountFingerprint: request.account_fingerprint, updatedBy: actorId };
+        if (payout) await payout.update(values, { transaction });
+        else await HREmployeePayoutAccount.create({ employeeId: request.employee_id, ...values }, { transaction });
+        await db.query(`INSERT INTO hr_payout_account_history(id,employee_id,bank_name,account_holder,masked_number,fingerprint,changed_by,change_reason)
+          VALUES(:historyId,:employeeId,:bankName,:accountHolder,:masked,:fingerprint,:actorId,:reason)`, {
+          replacements: { historyId: idGenerator(), employeeId: request.employee_id, bankName: request.bank_name, accountHolder: request.account_holder,
+            masked: '****', fingerprint: request.account_fingerprint, actorId, reason: request.reason }, transaction
+        });
+        await db.query("UPDATE hr_payout_account_change_requests SET status='approved',decided_by=:actorId,decision_note=:note,decided_at=now(),updated_at=now() WHERE id=:id", {
+          replacements: { id, actorId, note: decisionNote ?? null }, transaction
+        });
+        const employee = await HREmployee.findByPk(request.employee_id, { transaction });
+        if (employee?.userId) await UserNotification.create({ id: idGenerator(), userId: employee.userId, category: 'approval',
+          title: 'Rekening pembayaran diperbarui', body: 'Perubahan rekening gaji Anda telah disetujui.',
+          data: { type: 'payout_account_approved', requestId: id } }, { transaction });
+        return { id, status: 'approved', duplicateAccountWarning: duplicate.length > 0, duplicateEmployees: duplicate.map((row) => row.employee_code) };
+      });
     },
 
     async exportPayrollBankCsv(id) {
@@ -1296,7 +1482,7 @@ export function createHrisService({
           include: [{
             model: HREmployee,
             as: 'employee',
-            attributes: ['id', 'employeeCode', 'fullName'],
+            attributes: ['id', 'employeeCode', 'fullName', 'branchCode'],
             include: [{ model: HREmployeePayoutAccount, as: 'payoutAccount', required: false }]
           }]
         }]
@@ -1304,7 +1490,8 @@ export function createHrisService({
       if (!run) throw new AppError(404, 'HR_PAYROLL_RUN_NOT_FOUND', 'Payroll run tidak ditemukan');
       if (run.status !== 'approved') throw new AppError(409, 'HR_PAYROLL_INVALID_STATE', 'Ekspor bank hanya tersedia untuk payroll yang disetujui');
       const key = payoutEncryptionKey();
-      const lines = ['employee_code,employee_name,bank_name,account_holder,account_number,amount,reference'];
+      const columns = config.hrBankExportColumns;
+      const lines = [columns.join(',')];
       for (const line of run.lines ?? []) {
         const payout = line.employee?.payoutAccount;
         if (!payout) throw new AppError(409, 'HR_PAYOUT_ACCOUNT_MISSING', `Rekening pembayaran belum terdaftar untuk ${line.employee?.employeeCode ?? line.employeeId}`);
@@ -1319,15 +1506,18 @@ export function createHrisService({
         } catch {
           throw new AppError(500, 'HR_PAYOUT_DECRYPTION_FAILED', 'Data rekening tidak dapat dibuka; periksa kunci enkripsi');
         }
-        lines.push([
-          line.employee.employeeCode,
-          line.employee.fullName,
-          payout.bankName,
-          payout.accountHolder,
-          accountNumber,
-          line.netPay,
-          `PAYROLL-${run.payrollMonth}`
-        ].map(csvCell).join(','));
+        const values = {
+          employee_id: line.employee.id,
+          employee_code: line.employee.employeeCode,
+          employee_name: line.employee.fullName,
+          bank_name: payout.bankName,
+          account_holder: payout.accountHolder,
+          account_number: accountNumber,
+          amount: line.netPay,
+          reference: `PAYROLL-${run.payrollMonth}`,
+          branch_code: line.employee.branchCode ?? ''
+        };
+        lines.push(columns.map((column) => csvCell(values[column])).join(','));
       }
       return lines.join('\r\n');
     },

@@ -1,0 +1,24 @@
+import { Router } from 'express';
+import { authenticate, authorize } from '../middleware/auth.js';
+import { validate } from '../middleware/validate.js';
+import { customerEngagementSchemas as schemas } from '../dto/customer-engagement-schemas.js';
+import {
+  addCompatibility, addWishlist, cancelStockSubscription, listMySurveys,
+  listStockSubscriptions, listWishlist, recommendations, removeWishlist,
+  subscribeToStock, submitSurvey
+} from '../controllers/customer-engagement-controller.js';
+
+const router = Router();
+router.use(authenticate);
+router.get('/wishlist', authorize('customer'), listWishlist);
+router.post('/wishlist', authorize('customer'), validate(schemas.wishlistCreate), addWishlist);
+router.delete('/wishlist/:productId', authorize('customer'), validate(schemas.productParams, 'params'), removeWishlist);
+router.get('/stock-subscriptions', authorize('customer'), listStockSubscriptions);
+router.post('/stock-subscriptions', authorize('customer'), validate(schemas.wishlistCreate), subscribeToStock);
+router.delete('/stock-subscriptions/:productId', authorize('customer'), validate(schemas.productParams, 'params'), cancelStockSubscription);
+router.get('/products/:productId/recommendations', authorize('customer'), validate(schemas.productParams, 'params'), recommendations);
+router.post('/surveys', authorize('customer'), validate(schemas.surveyCreate), submitSurvey);
+router.get('/surveys', authorize('customer'), listMySurveys);
+router.post('/compatibilities', authorize('admin'), validate(schemas.compatibilityCreate), addCompatibility);
+
+export default router;

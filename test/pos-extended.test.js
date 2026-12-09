@@ -32,6 +32,47 @@ test('current cashier shift is queried for the signed-in user without loading wa
   });
 });
 
+test('profitability analytics exposes net category margin, promotion, return and journal reconciliation reports', async () => {
+  const queryCalls = [];
+  const resultSets = [
+    [{ branch_name: 'Main', category: 'Hardware', net_revenue: '90.00', cost_of_goods: '60.00', gross_profit: '30.00', units_sold: 2 }],
+    [{ branch_name: 'Main', product_name: 'Hammer', sku: 'HAM-1', units_sold: 2, net_revenue: '90.00', cost_of_goods: '60.00', gross_profit: '30.00' }],
+    [{ branch_name: 'Main', promotion_name: 'Weekend', transactions: 1, gross_revenue: '100.00', cost_of_goods: '60.00', gross_profit: '40.00' }],
+    [{ branch_name: 'Main', reason: 'Damaged', category: 'Hardware', returns: 1, revenue_reversed: '20.00', cost_returned: '12.00', restocked_cost: '0.00' }],
+    [{ category: 'Hardware', exchanges: 1, returned_revenue: '20.00', returned_cost: '12.00', replacement_revenue: '25.00', replacement_cost: '15.00' }],
+    [{ shift_id: 'shift-1', user_id: userId, warehouse_id: null, opened_at: '2025-01-01T08:00:00Z', closed_at: '2025-01-01T17:00:00Z', completed_sales: 2, sales_total: '150.00', missing_journals: 1, unbalanced_journals: 0 }]
+  ];
+  const service = createPosExtendedService({
+    db: {
+      async query(_sql, options) {
+        queryCalls.push(options.replacements);
+        return resultSets[queryCalls.length - 1];
+      }
+    }
+  });
+
+  const result = await service.getProfitabilityAnalytics({
+    from: '2025-01-01',
+    to: '2025-01-02',
+    warehouseId: '00000000-0000-4000-8000-000000000003'
+  });
+
+  assert.equal(queryCalls.length, 6);
+  assert.deepEqual(queryCalls[0], {
+    start: '2025-01-01T00:00:00.000Z',
+    end: '2025-01-03T00:00:00.000Z',
+    warehouseId: '00000000-0000-4000-8000-000000000003'
+  });
+  assert.deepEqual(result.grossMarginByCategory[0], {
+    branchName: 'Main', category: 'Hardware', netRevenue: 90, costOfGoods: 60, grossProfit: 30, unitsSold: 2
+  });
+  assert.equal(result.grossMarginByProduct[0].productName, 'Hammer');
+  assert.equal(result.promotionPerformance[0].grossProfit, 40);
+  assert.equal(result.returnsByReason[0].restockedCost, 0);
+  assert.equal(result.exchangePerformance[0].replacementRevenue, 25);
+  assert.equal(result.shiftJournalReconciliation[0].missingJournals, 1);
+});
+
 function fakeTransaction(work) {
   return work({ LOCK: { UPDATE: 'UPDATE', SHARE: 'SHARE' } });
 }
@@ -392,6 +433,68 @@ test('cash shift close stores expected drawer cash and signed variance', async (
   assert.ok(closed.closedAt instanceof Date);
 });
 
+test('cash shift close stores denomination breakdown and rejects a mismatched total', async () => {
+  const shift = {
+    id: 'shift-2',
+    userId,
+    status: 'open',
+    openingFloat: '50.00',
+    async update(values) { Object.assign(this, values); }
+  };
+  const models = {
+    CashierShift: { async findByPk() { return shift; } },
+    Sale: { async sum() { return '0.00'; } }
+  };
+  const service = createPosExtendedService({
+    db: {
+      transaction: fakeTransaction,
+      async query() { return [{ total: '0.00' }]; }
+    },
+    models
+  });
+  const cashDenominations = [
+    { denomination: 10000, count: 2 },
+    { denomination: 5000, count: 1 }
+  ];
+
+  await assert.rejects(
+    service.closeShift({
+      id: shift.id,
+      userId,
+      requester: { id: userId, role: 'cashier' },
+      countedCash: '250.00',
+      cashDenominations
+    }),
+    { code: 'CASH_COUNT_MISMATCH' }
+  );
+  const closed = await service.closeShift({
+    id: shift.id,
+    userId,
+    requester: { id: userId, role: 'cashier' },
+    countedCash: '25000.00',
+    cashDenominations
+  });
+  assert.deepEqual(closed.cashDenominations, cashDenominations);
+});
+
+test('shift close schema accepts unique supported denominations only', () => {
+  const valid = requestSchemas.posShiftClose.validate({
+    countedCash: '150.00',
+    cashDenominations: [
+      { denomination: 100000, count: 0 },
+      { denomination: 50000, count: 3 }
+    ]
+  });
+  assert.equal(valid.error, undefined);
+  assert.ok(requestSchemas.posShiftClose.validate({
+    countedCash: '150.00',
+    cashDenominations: [
+      { denomination: 10000, count: 1 },
+      { denomination: 10000, count: 2 }
+    ]
+  }).error);
+});
+
 test('checkout stacks a fixed-price offer, coupon and points only when both promotions allow it', async () => {
   const product = {
     id: productId,
@@ -452,6 +555,7 @@ test('checkout stacks a fixed-price offer, coupon and points only when both prom
       }
     },
     taxRateProvider: async () => ({ taxRate: '0' }),
+    merchandising: { async assertCheckoutProducts() { return new Map(); } },
     loyaltyPolicyProvider: async () => ({ ...defaultPosBusinessPolicy, currencyPerPoint: '2.00' }),
     loyaltyPoints: {
       async redeem({ customer: currentCustomer, points }) {
@@ -571,6 +675,7 @@ test('checkout applies a fixed discount for each complete bundle set', async () 
       }
     },
     taxRateProvider: async () => ({ taxRate: '0' }),
+    merchandising: { async assertCheckoutProducts() { return new Map(); } },
     inventory: {
       async reservePosSale() { return { warehouseId: 'warehouse-1', costByItemId: new Map() }; }
     },
@@ -633,6 +738,7 @@ test('checkout redeems a gift card atomically with the remaining cash tender', a
       }
     },
     taxRateProvider: async () => ({ taxRate: '0' }),
+    merchandising: { async assertCheckoutProducts() { return new Map(); } },
     inventory: {
       async reservePosSale() { return { warehouseId: 'warehouse-1', costByItemId: new Map() }; }
     },
@@ -688,6 +794,7 @@ test('checkout uses a scheduled channel price and a warehouse-specific rule take
       async createWithOutbox(values) { created = values; return { ...values.sale, items: values.items }; }
     },
     taxRateProvider: async () => ({ taxRate: '0' }),
+    merchandising: { async assertCheckoutProducts() { return new Map(); } },
     inventory: { async reservePosSale() { return { warehouseId: '00000000-0000-4000-8000-000000000099', costByItemId: new Map() }; } },
     models: {
       CashierShift: { async findOne() { return null; } },

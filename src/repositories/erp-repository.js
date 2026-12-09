@@ -1,6 +1,7 @@
 import { Op, literal } from 'sequelize';
 import {
-  Customer, Equipment, InventoryLoss, Product, Purchase, PurchaseItem, RawMaterial, Sale, SaleItem, Vendor
+  Customer, Equipment, InventoryLoss, InventoryWarehouse, Product, Purchase, PurchaseItem, RawMaterial,
+  Sale, SaleItem, Vendor
 } from '../config/models.js';
 import { pagedResult, searchWhere } from '../utils/resource-list-query.js';
 
@@ -78,10 +79,21 @@ export class ErpRepository {
     return InventoryLoss.create({ ...lossValues, itemName: item.name, unitCost, totalCost }, { transaction });
   }
 
-  async listSales(start, end) {
+  async listSales(start, end, branchIds = null) {
+    if (Array.isArray(branchIds) && branchIds.length === 0) return [];
     return Sale.findAll({
       where: { status: 'done', createdAt: { [Op.gte]: start, [Op.lt]: end } },
-      include: [{ model: SaleItem, as: 'items' }, { model: Customer, as: 'customer', attributes: ['name'] }],
+      include: [
+        { model: SaleItem, as: 'items' },
+        { model: Customer, as: 'customer', attributes: ['name'] },
+        ...(Array.isArray(branchIds) ? [{
+          model: InventoryWarehouse,
+          as: 'warehouse',
+          attributes: [],
+          required: true,
+          where: { branchId: { [Op.in]: branchIds } }
+        }] : [])
+      ],
       order: [['createdAt', 'ASC']]
     });
   }

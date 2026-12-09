@@ -10,13 +10,12 @@ export function createBranchAccessService({
 } = {}) {
   return {
     async listUserBranchIds(user) {
-      if (user.role === 'admin') return null;
       const assignments = await assignmentModel.findAll({
         where: { userId: user.id },
         attributes: ['branchId']
       });
       const branchIds = assignments.map((assignment) => assignment.branchId);
-      if (!branchIds.length) return [];
+      if (!branchIds.length) return user.role === 'admin' ? null : [];
       const activeBranches = await branchModel.findAll({
         where: { id: { [Op.in]: branchIds }, active: true },
         attributes: ['id']
@@ -25,7 +24,13 @@ export function createBranchAccessService({
     },
 
     async assertUserCanAccessWarehouse(user, warehouseId, options = {}) {
-      if (user.role === 'admin') return;
+      if (user.role === 'admin') {
+        const assignment = await assignmentModel.findOne({
+          where: { userId: user.id },
+          ...options
+        });
+        if (!assignment) return;
+      }
       if (!warehouseId) {
         throw new AppError(400, 'WAREHOUSE_REQUIRED', 'Pilih gudang untuk operasi cabang');
       }
@@ -48,7 +53,13 @@ export function createBranchAccessService({
     },
 
     async assertUserCanAccessSale(user, saleId, options = {}) {
-      if (user.role === 'admin') return;
+      if (user.role === 'admin') {
+        const assignment = await assignmentModel.findOne({
+          where: { userId: user.id },
+          ...options
+        });
+        if (!assignment) return;
+      }
       const sale = await saleModel.findByPk(saleId, {
         attributes: ['id', 'warehouseId'],
         ...options

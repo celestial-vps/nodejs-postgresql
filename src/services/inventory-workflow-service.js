@@ -1088,6 +1088,33 @@ export function createInventoryWorkflowService({
         if (!sale || sale.status !== 'done') {
           throw new AppError(404, 'FULFILLMENT_SALE_NOT_FOUND', 'Transaksi selesai tidak ditemukan');
         }
+        let pickupSlot = null;
+        if (input.fulfillmentType === 'pickup') {
+          const [slot] = await db.query(
+            `SELECT id, warehouse_id AS "warehouseId", capacity
+             FROM fulfillment_pickup_slots
+             WHERE id = :slotId AND active = true
+             FOR UPDATE`,
+            { replacements: { slotId: input.pickupSlotId }, type: QueryTypes.SELECT, transaction }
+          );
+          if (!slot) throw new AppError(404, 'PICKUP_SLOT_NOT_FOUND', 'Slot pickup aktif tidak ditemukan');
+          const [saleWarehouse] = await db.query(
+            'SELECT warehouse_id AS "warehouseId" FROM sales WHERE id = :saleId',
+            { replacements: { saleId: sale.id }, type: QueryTypes.SELECT, transaction }
+          );
+          if (saleWarehouse?.warehouseId !== slot.warehouseId) {
+            throw new AppError(409, 'PICKUP_SLOT_WAREHOUSE_MISMATCH', 'Slot pickup harus berasal dari gudang transaksi');
+          }
+          const [booking] = await db.query(
+            `SELECT COUNT(*)::integer AS total FROM fulfillment_orders
+             WHERE pickup_slot_id = :slotId AND status <> 'cancelled'`,
+            { replacements: { slotId: slot.id }, type: QueryTypes.SELECT, transaction }
+          );
+          if (Number(booking.total) >= Number(slot.capacity)) {
+            throw new AppError(409, 'PICKUP_SLOT_FULL', 'Kapasitas slot pickup sudah penuh');
+          }
+          pickupSlot = slot;
+        }
         const existing = await models.FulfillmentOrder.findOne({
           where: { saleId: sale.id },
           transaction,
@@ -1104,6 +1131,7 @@ export function createInventoryWorkflowService({
           pickupLocation: input.pickupLocation ?? null,
           pickupWindowStart: input.pickupWindowStart ?? null,
           pickupWindowEnd: input.pickupWindowEnd ?? null,
+          pickupSlotId: pickupSlot?.id ?? null,
           notes: input.notes ?? null,
           createdBy: actorId
         }, { transaction });

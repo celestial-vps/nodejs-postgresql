@@ -140,3 +140,7 @@ export const listSettlementImports = asyncHandler(async (_request, response) => 
 export const getAnalytics = asyncHandler(async (request, response) => {
   response.json(successResponse(await pos.getAnalytics(request.validatedQuery)));
 });
+
+export const getProfitabilityAnalytics = asyncHandler(async (request, response) => {
+  response.json(successResponse(await pos.getProfitabilityAnalytics(request.validatedQuery)));
+});

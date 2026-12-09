@@ -93,14 +93,20 @@ export class SaleRepository {
     }, { where: { id, publishedAt: null } });
   }
 
-  getReport({ start, end, topLimit }) {
+  getReport({ start, end, topLimit, branchIds = null }) {
+    const branchFilter = Array.isArray(branchIds)
+      ? { '$warehouse.branchId$': { [Op.in]: branchIds } }
+      : {};
     return Promise.all([
       Sale.findOne({
         attributes: [
           [sequelize.fn('COALESCE', sequelize.fn('SUM', sequelize.col('total')), '0.00'), 'revenue'],
           [sequelize.fn('COUNT', sequelize.col('id')), 'transactionCount']
         ],
-        where: { status: 'done', createdAt: { [Op.gte]: start, [Op.lt]: end } },
+        where: { status: 'done', createdAt: { [Op.gte]: start, [Op.lt]: end }, ...branchFilter },
+        include: Array.isArray(branchIds)
+          ? [{ association: 'warehouse', attributes: [], required: true }]
+          : [],
         raw: true
       }),
       sequelize.query(
@@ -109,10 +115,23 @@ export class SaleRepository {
          FROM sale_items si
          INNER JOIN sales s ON s.id = si.sale_id
          WHERE s.status = 'done' AND s.created_at >= :start AND s.created_at < :end
+           AND (:branchScopeDisabled OR EXISTS (
+             SELECT 1 FROM inventory_warehouses w
+             WHERE w.id = s.warehouse_id AND w.branch_id = ANY(CAST(:branchIds AS uuid[]))
+           ))
          GROUP BY si.product_name, si.sku
          ORDER BY SUM(si.quantity) DESC, SUM(si.line_total) DESC
          LIMIT :topLimit`,
-        { replacements: { start, end, topLimit }, type: QueryTypes.SELECT }
+        {
+          replacements: {
+            start,
+            end,
+            topLimit,
+            branchScopeDisabled: !Array.isArray(branchIds),
+            branchIds: Array.isArray(branchIds) ? branchIds : []
+          },
+          type: QueryTypes.SELECT
+        }
       )
     ]);
   }
