@@ -30,6 +30,7 @@ test('purchase order receipt preserves partial status when line quantities are u
     vendorId: 'vendor-1',
     warehouseId: 'warehouse-1',
     status: 'partially_received',
+    supplierPaymentTermDays: 30,
     items: [line],
     update: async function update(values) {
       Object.assign(this, values);
@@ -37,10 +38,28 @@ test('purchase order receipt preserves partial status when line quantities are u
     }
   };
   const inventoryReceipts = [];
+  const operationRequests = new Map();
+  let receiptRecord;
   let persistedReceiptLines = [];
   let accountingReceipt;
   const service = createInventoryWorkflowService({
-    db: { transaction: (callback) => callback(transaction) },
+    db: {
+      transaction: (callback) => callback(transaction),
+      async query(sql, { replacements }) {
+        const key = `${replacements.operation}:${replacements.idempotencyKey}`;
+        if (sql.includes('INSERT INTO inventory_operation_requests')) {
+          if (operationRequests.has(key)) return [];
+          operationRequests.set(key, { requestHash: replacements.requestHash, entityId: null });
+          return [{ idempotencyKey: replacements.idempotencyKey }];
+        }
+        if (sql.includes('SELECT request_hash')) return [operationRequests.get(key)].filter(Boolean);
+        if (sql.includes('UPDATE inventory_operation_requests')) {
+          operationRequests.get(key).entityId = replacements.entityId;
+          return [];
+        }
+        throw new Error('Unexpected inventory idempotency query');
+      }
+    },
     idGenerator: (() => {
       let id = 0;
       return () => `generated-${++id}`;
@@ -51,9 +70,18 @@ test('purchase order receipt preserves partial status when line quantities are u
     accountingPoster: async (receipt) => { accountingReceipt = receipt; },
     models: {
       PurchaseOrder: { findByPk: async () => order },
-      PurchaseOrderReceipt: { create: async (values) => values },
+      PurchaseOrderReceipt: {
+        create: async (values) => {
+          receiptRecord = values;
+          return values;
+        },
+        findByPk: async () => receiptRecord
+      },
       PurchaseOrderReceiptLine: { bulkCreate: async (values) => { persistedReceiptLines = values; } },
-      InventoryQualityInspection: { create: async (values) => values },
+      InventoryQualityInspection: {
+        create: async (values) => values,
+        findOne: async () => ({ status: 'pending' })
+      },
       InventoryQualityInspectionLine: { bulkCreate: async () => [] },
       InventoryWarehouse: { findByPk: async () => ({ id: 'warehouse-1', code: 'WH1', name: 'Warehouse', active: true }) },
       InventoryLocation: {
@@ -62,12 +90,15 @@ test('purchase order receipt preserves partial status when line quantities are u
     }
   });
 
-  const result = await service.receivePurchaseOrder('order-1', {
+  const input = {
+    idempotencyKey: '00000000-0000-4000-8000-000000000099',
     locationId: 'location-1',
     receivedDate: '2026-01-02',
     landedCostAmount: '5.00',
     lines: [{ purchaseOrderLineId: 'line-1', quantity: '2' }]
-  }, 'actor-1');
+  };
+  const result = await service.receivePurchaseOrder('order-1', input, 'actor-1');
+  const replay = await service.receivePurchaseOrder('order-1', input, 'actor-1');
 
   assert.equal(result.order.status, 'partially_received');
   assert.equal(line.receivedQuantity, '3.000');
@@ -79,6 +110,9 @@ test('purchase order receipt preserves partial status when line quantities are u
   assert.equal(persistedReceiptLines[0].unitCost, '6.5000');
   assert.equal(inventoryReceipts[0][0].lines[0].unitCost, '6.5000');
   assert.equal(accountingReceipt.total, '13.00');
+  assert.equal(accountingReceipt.dueDate, '2026-02-01');
+  assert.equal(replay.receipt.id, result.receipt.id);
+  assert.equal(inventoryReceipts.length, 1);
 });
 
 test('purchase order schema accepts product or raw-material items and rejects duplicates', () => {
@@ -97,6 +131,20 @@ test('purchase order schema accepts product or raw-material items and rejects du
     ...base,
     items: [...base.items, ...base.items]
   }).error);
+});
+
+test('purchase order receipt accepts an optional due date for its supplier bill', () => {
+  const receipt = {
+    lines: [{
+      purchaseOrderLineId: '00000000-0000-4000-8000-000000000003',
+      quantity: '1'
+    }]
+  };
+  assert.equal(requestSchemas.inventoryPurchaseOrderReceive.validate(receipt).error, undefined);
+  assert.equal(requestSchemas.inventoryPurchaseOrderReceive.validate({
+    ...receipt,
+    dueDate: 'not-a-date'
+  }).error?.details[0].path[0], 'dueDate');
 });
 
 test('cycle count stocktake link must be a UUID when supplied', () => {

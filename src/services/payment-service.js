@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { sequelize } from '../config/database.js';
 import { SaleRepository } from '../repositories/sale-repository.js';
 import { NotificationOutboxRepository } from '../repositories/notification-outbox-repository.js';
@@ -9,7 +10,14 @@ import { AppError } from '../utils/errors.js';
 import { postSaleJournal } from './accounting-service.js';
 import { getPosBusinessPolicy } from './pos-business-policy.js';
 import { inventoryService as defaultInventoryService } from './inventory-service.js';
-import { Customer, FulfillmentOrder, LoyaltyTransaction, PosPromotion } from '../config/models.js';
+import { loyaltyPointsService as defaultLoyaltyPointsService } from './loyalty-points-service.js';
+import {
+  Customer,
+  CustomerStoreCreditTransaction,
+  FulfillmentOrder,
+  PosPromotion,
+  UserNotification
+} from '../config/models.js';
 
 const sales = new SaleRepository();
 
@@ -21,6 +29,9 @@ export function createPaymentService(gateway, {
   notificationRepository = new NotificationOutboxRepository(),
   accountingPoster = postSaleJournal,
   loyaltyPolicyProvider = getPosBusinessPolicy,
+  loyaltyPoints = defaultLoyaltyPointsService,
+  storeCreditTransactionModel = CustomerStoreCreditTransaction,
+  userNotificationModel = UserNotification,
   pushEnabled = Boolean(config.firebaseServiceAccount)
 } = {}) {
   async function settle(saleId, result) {
@@ -38,6 +49,7 @@ export function createPaymentService(gateway, {
         await sale.update({
           status: 'done',
           paymentReference: result.reference ?? sale.paymentReference,
+          ...(sale.channel === 'online' ? { amountPaid: sale.total, changeDue: '0.00' } : {}),
           loyaltyPointsEarned
         }, { transaction });
         if (sale.fulfillmentType !== 'counter' && sale.fulfillmentDetails) {
@@ -51,21 +63,19 @@ export function createPaymentService(gateway, {
         await accountingPoster(sale, transaction);
         if (sale.customerId) {
           const customer = await Customer.findByPk(sale.customerId, { transaction, lock: transaction.LOCK.UPDATE });
-          const updatedPoints = Number(customer.loyaltyPoints) + loyaltyPointsEarned;
+          const updatedPoints = loyaltyPointsEarned
+            ? await loyaltyPoints.earn({
+                customer,
+                saleId: sale.id,
+                points: loyaltyPointsEarned,
+                transaction
+              })
+            : Number(customer.loyaltyPoints);
           const membershipTier = updatedPoints >= loyaltyPolicy.platinumTierPoints ? 'platinum'
             : updatedPoints >= loyaltyPolicy.goldTierPoints ? 'gold'
               : updatedPoints >= loyaltyPolicy.silverTierPoints ? 'silver'
                 : 'standard';
-          await customer.update({ loyaltyPoints: updatedPoints, membershipTier }, { transaction });
-          if (loyaltyPointsEarned) {
-            await LoyaltyTransaction.create({
-              customerId: customer.id,
-              saleId: sale.id,
-              points: loyaltyPointsEarned,
-              transactionType: 'earn',
-              description: `Earned from POS sale ${sale.id}`
-            }, { transaction });
-          }
+          await customer.update({ membershipTier }, { transaction });
         }
         status = 'done';
       } else {
@@ -76,14 +86,27 @@ export function createPaymentService(gateway, {
         }, { transaction });
         if (sale.customerId && sale.loyaltyPointsRedeemed) {
           const customer = await Customer.findByPk(sale.customerId, { transaction, lock: transaction.LOCK.UPDATE });
-          const updatedPoints = Number(customer.loyaltyPoints) + Number(sale.loyaltyPointsRedeemed);
-          await customer.update({ loyaltyPoints: updatedPoints }, { transaction });
-          await LoyaltyTransaction.create({
-            customerId: customer.id,
+          await loyaltyPoints.restoreFailedRedemption({
+            customer,
             saleId: sale.id,
             points: Number(sale.loyaltyPointsRedeemed),
+            transaction
+          });
+        }
+        if (sale.customerId && toCents(String(sale.storeCreditAmount ?? '0')) > 0) {
+          const customer = await Customer.findByPk(sale.customerId, { transaction, lock: transaction.LOCK.UPDATE });
+          const amount = toCents(String(sale.storeCreditAmount));
+          const balanceAfter = toCents(String(customer.storeCreditBalance ?? '0')) + amount;
+          await customer.update({ storeCreditBalance: (balanceAfter / 100).toFixed(2) }, { transaction });
+          await storeCreditTransactionModel.create({
+            id: randomUUID(),
+            customerId: customer.id,
             transactionType: 'reverse',
-            description: `Reversed redemption after failed POS sale ${sale.id}`
+            amount: (amount / 100).toFixed(2),
+            balanceAfter: (balanceAfter / 100).toFixed(2),
+            saleId: sale.id,
+            createdBy: sale.userId,
+            createdAt: new Date()
           }, { transaction });
         }
         if (sale.promotionId) {
@@ -93,7 +116,7 @@ export function createPaymentService(gateway, {
         status = 'failed';
       }
 
-      if (sale.customerEmail) {
+      if (sale.customerEmail && (config.smtp || sale.channel !== 'online')) {
         await saleRepository.createReceiptOutbox({
           saleId: sale.id,
           ...saleReceiptMapper(sale)
@@ -104,6 +127,17 @@ export function createPaymentService(gateway, {
         status,
         total: String(sale.total)
       };
+      if (sale.userId) {
+        await userNotificationModel.create({
+          userId: sale.userId,
+          category: 'payment',
+          title: status === 'done' ? 'Pembayaran berhasil' : 'Pembayaran gagal',
+          body: status === 'done'
+            ? `Pembayaran transaksi ${sale.id} sebesar Rp${sale.total} berhasil.`
+            : `Pembayaran transaksi ${sale.id} gagal. Silakan periksa status pesanan Anda.`,
+          data: { saleId: sale.id, status }
+        }, { transaction });
+      }
       if (sale.customerWhatsappOptIn && sale.customerPhone) {
         await notificationRepository.create({
           saleId: sale.id,
@@ -141,16 +175,20 @@ export function createPaymentService(gateway, {
       const current = await saleRepository.findById(saleId);
       if (!current) throw new Error(`Payment references unknown sale ${saleId}`);
       if (current.status !== 'waiting') return { status: current.status, saleId };
-      if (!gateway || typeof gateway.charge !== 'function') {
+      const manualPosPayment = current.channel !== 'online' &&
+        ['cash', 'qris', 'edc', 'gift_card', 'store_credit', 'on_account'].includes(current.paymentMethod);
+      if (!manualPosPayment && (!gateway || typeof gateway.charge !== 'function')) {
         throw new Error('Payment gateway does not support synchronous charge processing');
       }
 
-      const result = await gateway.charge({
-        saleId,
-        amount: current.total,
-        idempotencyKey: saleId,
-        payerEmail: current.customerEmail
-      });
+      const result = manualPosPayment
+        ? { success: true }
+        : await gateway.charge({
+            saleId,
+            amount: current.total,
+            idempotencyKey: saleId,
+            payerEmail: current.customerEmail
+          });
       if (result?.pending === true) {
         let paymentUrl;
         if (result.paymentUrl) {

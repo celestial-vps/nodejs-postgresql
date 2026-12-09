@@ -21,6 +21,18 @@ export class ProductRepository {
     });
   }
 
+  findBySkus(skus) {
+    return Product.findAll({
+      where: { sku: { [Op.in]: skus } },
+      attributes: ['id', 'sku'],
+      order: [['sku', 'ASC']]
+    });
+  }
+
+  hasVariants(parentProductId) {
+    return Product.count({ where: { parentProductId } }).then((count) => count > 0);
+  }
+
   findActiveCategory(id) {
     return ProductCategory.findOne({ where: { id, active: true }, attributes: ['id', 'name'] });
   }

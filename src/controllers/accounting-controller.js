@@ -6,6 +6,14 @@ export const dashboard = asyncHandler(async (request, response) => {
   response.json(successResponse(await accountingService.dashboard(request.validatedQuery)));
 });
 
+export const forecastCashFlow = asyncHandler(async (request, response) => {
+  response.json(successResponse(await accountingService.forecastCashFlow(request.validatedQuery)));
+});
+
+export const simulateFinancialScenario = asyncHandler(async (request, response) => {
+  response.json(successResponse(await accountingService.simulateFinancialScenario(request.validatedQuery)));
+});
+
 export const listAccounts = asyncHandler(async (request, response) => {
   response.json(successResponse(await accountingService.listAccounts()));
 });
@@ -46,6 +54,16 @@ export const createExpense = asyncHandler(async (request, response) => {
 
 export const listOpenItems = asyncHandler(async (request, response) => {
   response.json(successResponse(await accountingService.listOpenItems(request.params.kind)));
+});
+
+export const getReceivablesAging = asyncHandler(async (request, response) => {
+  response.json(successResponse(await accountingService.receivablesAging(request.validatedQuery.asOf)));
+});
+
+export const recordReceivableFollowUp = asyncHandler(async (request, response) => {
+  response.status(201).json(successResponse(
+    await accountingService.recordReceivableFollowUp(request.params.id, request.body, request.user.id)
+  ));
 });
 
 export const createReceivable = asyncHandler(async (request, response) => {
@@ -102,6 +120,12 @@ export const listPeriods = asyncHandler(async (request, response) => {
 
 export const closePeriod = asyncHandler(async (request, response) => {
   response.status(201).json(successResponse(await accountingService.closePeriod(request.body, request.user.id)));
+});
+
+export const reopenPeriod = asyncHandler(async (request, response) => {
+  response.json(successResponse(
+    await accountingService.reopenPeriod(request.params.id, request.body.reason, request.user.id)
+  ));
 });
 
 export const report = asyncHandler(async (request, response) => {

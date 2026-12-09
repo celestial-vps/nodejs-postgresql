@@ -7,6 +7,7 @@ export function salesmanCreateMapper(input) {
     employeeCode: input.employeeCode,
     territory: input.territory,
     commissionRate: input.commissionRate,
+    branchIds: input.branchIds,
     role: 'salesman',
     ...(input.active === undefined ? {} : { active: input.active })
   }).filter(([, value]) => value !== undefined));
@@ -21,6 +22,7 @@ export function salesmanUpdateMapper(input) {
       employeeCode: input.employeeCode,
       territory: input.territory,
       commissionRate: input.commissionRate,
+      branchIds: input.branchIds,
       active: input.active
     }).filter(([, value]) => value !== undefined)
   );

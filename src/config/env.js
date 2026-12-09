@@ -66,6 +66,62 @@ const schema = Joi.object({
     }
   }).messages({ 'string.timezone': '"DAILY_REPORT_TIMEZONE" must be a valid IANA timezone' }),
   DAILY_REPORT_RECIPIENT: Joi.string().email().optional(),
+  ACCOUNTING_DEPRECIATION_ENABLED: Joi.boolean().default(false),
+  ACCOUNTING_DEPRECIATION_CRON: Joi.string().default('0 5 1 * *').custom((value, helpers) => (
+    validateCronExpression(value) ? value : helpers.error('string.cron')
+  )).messages({ 'string.cron': '"ACCOUNTING_DEPRECIATION_CRON" must be a valid cron expression' }),
+  ACCOUNTING_DEPRECIATION_TIMEZONE: Joi.string().default('Asia/Jakarta').custom((value, helpers) => {
+    try {
+      new Intl.DateTimeFormat('en-US', { timeZone: value });
+      return value;
+    } catch {
+      return helpers.error('string.timezone');
+    }
+  }).messages({ 'string.timezone': '"ACCOUNTING_DEPRECIATION_TIMEZONE" must be a valid IANA timezone' }),
+  INVENTORY_RESERVATION_MAINTENANCE_ENABLED: Joi.boolean().default(true),
+  INVENTORY_RESERVATION_TTL_HOURS: Joi.number().integer().min(1).max(720).default(24),
+  INVENTORY_RESERVATION_MAINTENANCE_CRON: Joi.string().default('*/15 * * * *').custom((value, helpers) => (
+    validateCronExpression(value) ? value : helpers.error('string.cron')
+  )).messages({ 'string.cron': '"INVENTORY_RESERVATION_MAINTENANCE_CRON" must be a valid cron expression' }),
+  INVENTORY_RESERVATION_MAINTENANCE_TIMEZONE: Joi.string().default('Asia/Jakarta').custom((value, helpers) => {
+    try {
+      new Intl.DateTimeFormat('en-US', { timeZone: value });
+      return value;
+    } catch {
+      return helpers.error('string.timezone');
+    }
+  }).messages({ 'string.timezone': '"INVENTORY_RESERVATION_MAINTENANCE_TIMEZONE" must be a valid IANA timezone' }),
+  DATABASE_BACKUP_DIR: Joi.string().trim().min(1).default('D:\\RetailBackups'),
+  DATABASE_BACKUP_RETENTION_DAYS: Joi.number().integer().min(1).max(3650).default(30),
+  DATABASE_BACKUP_CRON: Joi.string().default('0 2 * * *').custom((value, helpers) => (
+    validateCronExpression(value) ? value : helpers.error('string.cron')
+  )).messages({ 'string.cron': '"DATABASE_BACKUP_CRON" must be a valid cron expression' }),
+  DATABASE_RESTORE_TEST_CRON: Joi.string().default('0 3 * * 0').custom((value, helpers) => (
+    validateCronExpression(value) ? value : helpers.error('string.cron')
+  )).messages({ 'string.cron': '"DATABASE_RESTORE_TEST_CRON" must be a valid cron expression' }),
+  DATABASE_PG_DUMP_PATH: Joi.string().trim().min(1).default('pg_dump'),
+  DATABASE_PG_RESTORE_PATH: Joi.string().trim().min(1).default('pg_restore'),
+  OPERATIONS_ALERT_PROVIDER: Joi.string().valid('disabled', 'webhook', 'email', '').default('disabled'),
+  OPERATIONS_ALERT_WEBHOOK_URL: Joi.string().allow('').default('').custom((value, helpers) => {
+    if (!value) return value;
+    try {
+      const parsed = new URL(value);
+      return ['http:', 'https:'].includes(parsed.protocol) ? value : helpers.error('string.uri');
+    } catch {
+      return helpers.error('string.uri');
+    }
+  }),
+  OPERATIONS_ALERT_EMAIL_TO: Joi.string().email().allow('').default(''),
+  OPERATIONS_ALERT_BACKLOG_THRESHOLD: Joi.number().integer().min(1).default(100),
+  OPERATIONS_ALERT_POLL_INTERVAL_MS: Joi.number().integer().min(1000).default(60000),
+  DATABASE_BACKUP_TIMEZONE: Joi.string().default('Asia/Jakarta').custom((value, helpers) => {
+    try {
+      new Intl.DateTimeFormat('en-US', { timeZone: value });
+      return value;
+    } catch {
+      return helpers.error('string.timezone');
+    }
+  }).messages({ 'string.timezone': '"DATABASE_BACKUP_TIMEZONE" must be a valid IANA timezone' }),
   MOCK_PAYMENT_FAILURE_RATE: Joi.number().min(0).max(1).default(0),
   UPLOADS_DIR: Joi.string().trim().min(1).default('uploads'),
   HR_DOCUMENTS_DIR: Joi.string().trim().min(1).default('private/hr-documents'),
@@ -152,6 +208,16 @@ if (whatsAppFields.some(Boolean) && !whatsAppFields.every(Boolean)) {
 if (environment.DAILY_REPORT_RECIPIENT && !hasSmtpConfiguration) {
   configurationErrors.push('SMTP_HOST and SMTP_FROM: required when DAILY_REPORT_RECIPIENT is configured');
 }
+const alertProvider = environment.OPERATIONS_ALERT_PROVIDER || 'disabled';
+if (alertProvider === 'webhook' && !environment.OPERATIONS_ALERT_WEBHOOK_URL) {
+  configurationErrors.push('OPERATIONS_ALERT_WEBHOOK_URL: required when OPERATIONS_ALERT_PROVIDER=webhook');
+}
+if (alertProvider === 'email' && !environment.OPERATIONS_ALERT_EMAIL_TO) {
+  configurationErrors.push('OPERATIONS_ALERT_EMAIL_TO: required when OPERATIONS_ALERT_PROVIDER=email');
+}
+if (alertProvider === 'email' && !hasSmtpConfiguration) {
+  configurationErrors.push('SMTP_HOST and SMTP_FROM: required when OPERATIONS_ALERT_PROVIDER=email');
+}
 if (configurationErrors.length > 0) {
   throw new Error(`Invalid environment configuration: ${configurationErrors.join('; ')}`);
 }
@@ -180,6 +246,9 @@ export const config = {
       },
   corsOrigins: environment.CORS_ORIGINS.split(',').map((origin) => origin.trim()).filter(Boolean),
   kafkaBrokers: environment.KAFKA_BROKERS.split(',').map((broker) => broker.trim()).filter(Boolean),
+  paymentProvider: environment.PAYMENT_PROVIDER,
+  paymentAdapterModule: environment.PAYMENT_ADAPTER_MODULE,
+  mockPaymentFailureRate: environment.MOCK_PAYMENT_FAILURE_RATE,
   uploadsDir: resolve(environment.UPLOADS_DIR),
   hrDocumentsDir: resolve(environment.HR_DOCUMENTS_DIR),
   smtp: hasSmtpConfiguration
@@ -213,5 +282,32 @@ export const config = {
           cron: environment.DAILY_REPORT_CRON,
           timezone: environment.DAILY_REPORT_TIMEZONE
         }
-      : null
+        : null,
+  accountingDepreciation: {
+    enabled: environment.ACCOUNTING_DEPRECIATION_ENABLED,
+    cron: environment.ACCOUNTING_DEPRECIATION_CRON,
+    timezone: environment.ACCOUNTING_DEPRECIATION_TIMEZONE
+  },
+  inventoryReservationMaintenance: {
+    enabled: environment.INVENTORY_RESERVATION_MAINTENANCE_ENABLED,
+    ttlHours: environment.INVENTORY_RESERVATION_TTL_HOURS,
+    cron: environment.INVENTORY_RESERVATION_MAINTENANCE_CRON,
+    timezone: environment.INVENTORY_RESERVATION_MAINTENANCE_TIMEZONE
+  },
+  databaseBackup: {
+    directory: resolve(environment.DATABASE_BACKUP_DIR),
+    retentionDays: environment.DATABASE_BACKUP_RETENTION_DAYS,
+    cron: environment.DATABASE_BACKUP_CRON,
+    restoreTestCron: environment.DATABASE_RESTORE_TEST_CRON,
+    pgDumpPath: environment.DATABASE_PG_DUMP_PATH,
+    pgRestorePath: environment.DATABASE_PG_RESTORE_PATH,
+    timezone: environment.DATABASE_BACKUP_TIMEZONE
+  },
+  operationsAlerting: {
+    provider: alertProvider,
+    webhookUrl: environment.OPERATIONS_ALERT_WEBHOOK_URL,
+    emailTo: environment.OPERATIONS_ALERT_EMAIL_TO,
+    backlogThreshold: environment.OPERATIONS_ALERT_BACKLOG_THRESHOLD,
+    pollIntervalMs: environment.OPERATIONS_ALERT_POLL_INTERVAL_MS
+  }
 };

@@ -1,4 +1,4 @@
-import { User } from '../config/models.js';
+import { StoreBranch, User } from '../config/models.js';
 import { pageOptions, pagedResult, searchWhere } from '../utils/resource-list-query.js';
 
 export class SalesmanRepository {
@@ -8,6 +8,8 @@ export class SalesmanRepository {
       : {};
     return User.findAndCountAll({
       where: { role: 'salesman', ...search },
+      include: [{ model: StoreBranch, as: 'branches', attributes: ['id'] }],
+      distinct: true,
       order: [[query.sortBy === 'email' ? 'email' : 'name', query.sortOrder.toUpperCase()]],
       ...pageOptions(query)
     }).then(({ rows, count }) => pagedResult({
@@ -21,14 +23,18 @@ export class SalesmanRepository {
         territory: user.territory,
         commissionRate: user.commissionRate,
         imageUrl: user.imageUrl,
-        active: user.active
+        active: user.active,
+        branches: user.branches
       })),
       count
     }, query));
   }
 
   findById(id) {
-    return User.findOne({ where: { id, role: 'salesman' } });
+    return User.findOne({
+      where: { id, role: 'salesman' },
+      include: [{ model: StoreBranch, as: 'branches', attributes: ['id'] }]
+    });
   }
 
   async update(id, values) {

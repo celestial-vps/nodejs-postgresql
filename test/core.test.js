@@ -19,6 +19,7 @@ process.env.XENDIT_CALLBACK_TOKEN = 'test-xendit-callback-token-with-enough-leng
 
 const { calculateSale } = await import('../src/utils/money.js');
 const { AppError } = await import('../src/utils/errors.js');
+const { Op } = await import('sequelize');
 const { createSaleService } = await import('../src/services/sale-service.js');
 const { createPaymentService } = await import('../src/services/payment-service.js');
 const { productDto } = await import('../src/dto/product-dto.js');
@@ -29,7 +30,9 @@ const { redis } = await import('../src/config/redis.js');
 const { UserRepository } = await import('../src/repositories/user-repository.js');
 const { MfaRecoveryCodeRepository } = await import('../src/repositories/mfa-recovery-code-repository.js');
 const { UserRoleRepository } = await import('../src/repositories/user-role-repository.js');
-const { User } = await import('../src/config/models.js');
+const { StoreBranch, User } = await import('../src/config/models.js');
+const { sequelize } = await import('../src/config/database.js');
+const { BranchRepository } = await import('../src/repositories/branch-repository.js');
 const { config } = await import('../src/config/env.js');
 const {
   createSalesman,
@@ -55,10 +58,13 @@ const { getDateInTimeZone, localMidnightToUtc } = await import('../src/utils/tim
 const { verifyXenditCallback } = await import('../src/middleware/xendit-webhook-auth.js');
 const { createAuditTrailMiddleware } = await import('../src/middleware/audit-trail.js');
 const { createErpService } = await import('../src/services/erp-service.js');
+const { erpService } = await import('../src/services/erp-service.js');
+const { listPurchases } = await import('../src/controllers/erp-controller.js');
 const { createAccountingService } = await import('../src/services/accounting-service.js');
 const {
   AccountingAccount, AccountingJournal, AccountingJournalLine, AccountingPeriod, AccountingSetting,
-  Customer, LoyaltyTransaction, Sale, SaleReturnLine
+  Customer, CustomerStoreCreditTransaction, InventoryBalance, InventoryEvent, InventoryLocation, LoyaltyTransaction, PosGiftCard, PosGiftCardTransaction,
+  Sale, SaleReturn, SaleReturnLine
 } = await import('../src/config/models.js');
 
 const saleInput = (quantity = 1) => ({
@@ -68,14 +74,30 @@ const saleInput = (quantity = 1) => ({
   amountPaid: '12000'
 });
 
+function stubBranchAssignment(context) {
+  context.mock.method(sequelize, 'transaction', async (callback) => callback({}));
+  context.mock.method(StoreBranch, 'findOne', async () => ({ id: '550e8400-e29b-41d4-a716-446655440031' }));
+  context.mock.method(BranchRepository.prototype, 'findActiveByIds', async (ids) =>
+    ids.map((id) => ({ id }))
+  );
+}
+
 test('user creation uses the configured default role when role is omitted', async (t) => {
   const defaultRole = { id: config.DEFAULT_ROLE_ID, code: 'cashier', active: true };
   let createdUser;
+  stubBranchAssignment(t);
   t.mock.method(UserRepository.prototype, 'findByEmail', async () => null);
   t.mock.method(UserRepository.prototype, 'create', async (values) => {
-    createdUser = values;
-    return values;
+    createdUser = {
+      ...values,
+      id: '550e8400-e29b-41d4-a716-446655440032',
+      async setBranches(branches) {
+        this.branches = branches;
+      }
+    };
+    return createdUser;
   });
+  t.mock.method(UserRepository.prototype, 'findById', async () => createdUser);
   t.mock.method(UserRoleRepository.prototype, 'findById', async (id) => {
     assert.equal(id, config.DEFAULT_ROLE_ID);
     return defaultRole;
@@ -123,14 +145,38 @@ test('custom role codes can be created, assigned to users, updated, and queried'
   }).error);
 });
 
+test('admin access reset requires a strong password and explicit restore flag', () => {
+  const valid = requestSchemas.userResetAccess.validate({
+    password: 'a-secure-password',
+    restoreAccount: true
+  });
+  assert.equal(valid.error, undefined);
+  assert.equal(valid.value.restoreAccount, true);
+  assert.ok(requestSchemas.userResetAccess.validate({ password: 'short' }).error);
+  assert.ok(requestSchemas.userResetAccess.validate({
+    password: 'a-secure-password',
+    restoreAccount: 'yes'
+  }).error);
+});
+
 test('salesman creation fixes its role and salesman listing is role-scoped', async (context) => {
   let createdValues;
+  let createdUser;
   let listedFilters;
+  stubBranchAssignment(context);
   context.mock.method(UserRepository.prototype, 'findByEmail', async () => null);
   context.mock.method(UserRepository.prototype, 'create', async (values) => {
     createdValues = values;
-    return values;
+    createdUser = {
+      ...values,
+      id: '550e8400-e29b-41d4-a716-446655440033',
+      async setBranches(branches) {
+        this.branches = branches;
+      }
+    };
+    return createdUser;
   });
+  context.mock.method(UserRepository.prototype, 'findById', async () => createdUser);
   context.mock.method(UserRepository.prototype, 'list', async (filters) => {
     listedFilters = filters;
     return [];
@@ -186,6 +232,18 @@ test('calculates subtotal, percentage discount, tax, and change with cents preci
     amountPaid: '12000.00',
     changeDue: '1550.00'
   });
+});
+
+test('calculates an online sale as unpaid until its payment is confirmed', () => {
+  const result = calculateSale({
+    items: [{ salePrice: '10000.00', quantity: 1 }],
+    discount: { type: 'amount', value: '0' },
+    taxRate: '0',
+    amountPaid: '0',
+    allowUnpaid: true
+  });
+  assert.equal(result.amountPaid, '0.00');
+  assert.equal(result.changeDue, '0.00');
 });
 
 test('rejects invalid quantities, excessive discounts, and insufficient payment', () => {
@@ -323,6 +381,28 @@ test('Joi sale DTO rejects duplicate products and invalid money values', () => {
   assert.equal(valid.value.warehouseId, '00000000-0000-4000-8000-000000000002');
   assert.deepEqual(valid.value.discount, { type: 'amount', value: '0' });
   assert.equal(valid.value.whatsappOptIn, false);
+  for (const paymentMethod of ['cash', 'qris', 'edc']) {
+    assert.equal(requestSchemas.saleCreate.validate({
+      items: [{ productId, quantity: 1 }],
+      amountPaid: '1.00',
+      paymentMethod
+    }).error, undefined);
+  }
+  const storeCreditSale = requestSchemas.saleCreate.validate({
+    items: [{ productId, quantity: 1 }],
+    customerId: '00000000-0000-4000-8000-000000000002',
+    paymentMethod: 'store_credit',
+    amountPaid: '0'
+  });
+  assert.equal(storeCreditSale.error, undefined);
+  assert.equal(storeCreditSale.value.storeCreditAmount, '0');
+  assert.ok(requestSchemas.saleCreate.validate({
+    items: [{ productId, quantity: 1 }],
+    channel: 'online',
+    customerId: '00000000-0000-4000-8000-000000000002',
+    paymentMethod: 'store_credit',
+    amountPaid: '0'
+  }).error);
   assert.ok(requestSchemas.saleCreate.validate({
     items: [{ productId, quantity: 1 }],
     warehouseId: 'not-a-uuid',
@@ -378,6 +458,75 @@ test('Joi sale DTO rejects duplicate products and invalid money values', () => {
     amountPaid: 100,
     whatsappOptIn: true
   }).error);
+});
+
+test('online checkout requires an unpaid invoice, online method and pickup or delivery', () => {
+  const productId = '00000000-0000-4000-8000-000000000001';
+  const base = {
+    items: [{ productId, quantity: 1 }],
+    channel: 'online',
+    paymentMethod: 'bank_transfer',
+    fulfillment: { type: 'pickup', pickupLocation: 'Cabang Utama' }
+  };
+  const valid = requestSchemas.saleCreate.validate(base, { abortEarly: false });
+  assert.equal(valid.error, undefined);
+  assert.equal(Object.hasOwn(valid.value, 'amountPaid'), false);
+  assert.ok(requestSchemas.saleCreate.validate({ ...base, amountPaid: '10000' }).error);
+  assert.ok(requestSchemas.saleCreate.validate({ ...base, paymentMethod: 'cash' }).error);
+  assert.ok(requestSchemas.saleCreate.validate({ ...base, paymentMethod: 'qris' }).error);
+  assert.ok(requestSchemas.saleCreate.validate({ ...base, paymentMethod: 'edc' }).error);
+  assert.ok(requestSchemas.saleCreate.validate({
+    ...base,
+    fulfillment: { type: 'counter' }
+  }).error);
+});
+
+test('QRIS and EDC checkout require exact payment amounts', async () => {
+  const fixture = saleServiceFixture({
+    models: { PosPriceRule: { async findAll() { return []; } } }
+  });
+  await assert.rejects(() => fixture.service.createSale({
+    input: { ...saleInput(), paymentMethod: 'qris', amountPaid: '10451' },
+    userId: randomUUID()
+  }), { code: 'EXACT_PAYMENT_AMOUNT_REQUIRED' });
+  assert.equal(fixture.getSaved(), undefined);
+
+  const sale = await fixture.service.createSale({
+    input: { ...saleInput(), paymentMethod: 'edc', amountPaid: '10450' },
+    userId: randomUUID()
+  });
+  assert.equal(sale.total, '10450.00');
+  assert.equal(sale.changeDue, '0.00');
+});
+
+test('checkout rejects a B2B order below its active customer minimum quantity', async () => {
+  const customerId = randomUUID();
+  const fixture = saleServiceFixture({
+    models: {
+      CashierShift: { async findOne() { return null; } },
+      Customer: { async findByPk() { return { id: customerId, active: true, loyaltyPoints: 0 }; } },
+      LoyaltyTransaction: { async create() {} },
+      PosPromotion: { async findAll() { return []; }, async findOne() { return null; } },
+      PosPriceRule: {
+        async findAll({ where }) {
+          assert.equal(where[Op.or].some((condition) => condition.customerId === customerId), true);
+          return [{
+            id: 'customer-price',
+            productId: '00000000-0000-4000-8000-000000000001',
+            customerId,
+            warehouseId: null,
+            unitPrice: '10000.00',
+            minimumQuantity: 5
+          }];
+        }
+      }
+    }
+  });
+  await assert.rejects(() => fixture.service.createSale({
+    input: { ...saleInput(), customerId },
+    userId: randomUUID()
+  }), { code: 'MINIMUM_ORDER_QUANTITY_NOT_MET' });
+  assert.equal(fixture.getSaved(), undefined);
 });
 
 test('product listing accepts an optional POS warehouse filter', () => {
@@ -586,6 +735,173 @@ test('sales returns reject quantities already returned or above the sold quantit
   }), { code: 'RETURN_QUANTITY_EXCEEDED' });
 });
 
+test('split-tender returns restore the proportional amount to the original gift card', async (context) => {
+  const saleItem = {
+    id: 'sale-item-gift',
+    productId: '00000000-0000-4000-8000-000000000001',
+    productName: 'Coffee',
+    quantity: 2,
+    lineTotal: '200.00',
+    unitPrice: '100.00',
+    costPrice: '5.00'
+  };
+  const sale = {
+    id: 'sale-gift',
+    status: 'done',
+    items: [saleItem],
+    subtotal: '200.00',
+    total: '200.00',
+    discountAmount: '0.00',
+    taxAmount: '0.00',
+    paymentMethod: 'cash',
+    giftCardAmount: '100.00',
+    giftCardId: 'gift-card-1'
+  };
+  let createdReturn;
+  let createdGiftCardTransaction;
+  let updatedBalance;
+  let postedReturn;
+  const giftCard = {
+    id: 'gift-card-1',
+    balance: '0.00',
+    initialBalance: '100.00',
+    status: 'depleted',
+    expiresAt: null,
+    async update(values) { updatedBalance = values.balance; }
+  };
+  context.mock.method(Sale, 'findByPk', async () => sale);
+  context.mock.method(SaleReturn, 'findOne', async () => null);
+  context.mock.method(SaleReturn, 'findAll', async () => []);
+  context.mock.method(SaleReturn, 'create', async (values) => {
+    createdReturn = { ...values, id: 'return-gift', createdAt: new Date().toISOString() };
+    return createdReturn;
+  });
+  context.mock.method(SaleReturn, 'findByPk', async () => ({
+    get: () => ({
+      ...createdReturn,
+      sale: { id: sale.id, total: sale.total, paymentMethod: sale.paymentMethod },
+      lines: []
+    })
+  }));
+  context.mock.method(SaleReturnLine, 'findAll', async () => []);
+  context.mock.method(SaleReturnLine, 'bulkCreate', async () => []);
+  context.mock.method(InventoryEvent, 'findOne', async () => null);
+  context.mock.method(PosGiftCard, 'findByPk', async () => giftCard);
+  context.mock.method(PosGiftCardTransaction, 'create', async (values) => {
+    createdGiftCardTransaction = values;
+  });
+
+  const service = createSalesReturnService({
+    db: { transaction: (callback) => callback({ LOCK: { UPDATE: 'UPDATE' } }) },
+    inventory: { restorePosSaleReturn: async () => {} },
+    accountingPoster: async (saleReturn) => { postedReturn = saleReturn; }
+  });
+  const result = await service.create({
+    saleId: sale.id,
+    actorId: 'admin-1',
+    input: {
+      reason: 'One item returned',
+      items: [{ saleItemId: saleItem.id, quantity: 1, restock: false }]
+    }
+  });
+
+  assert.equal(result.refundAmount, '100.00');
+  assert.equal(result.giftCardRefundAmount, '50.00');
+  assert.equal(result.refundPaymentMethod, 'cash');
+  assert.equal(updatedBalance, '50.00');
+  assert.equal(createdGiftCardTransaction.transactionType, 'refund');
+  assert.equal(createdGiftCardTransaction.saleReturnId, 'return-gift');
+  assert.equal(postedReturn.giftCardRefundAmount, '50.00');
+});
+
+test('store-credit refunds are credited to the registered customer account', async (context) => {
+  const saleItem = {
+    id: 'sale-item-credit',
+    productId: '00000000-0000-4000-8000-000000000001',
+    productName: 'Coffee',
+    quantity: 2,
+    lineTotal: '200.00',
+    unitPrice: '100.00',
+    costPrice: '5.00'
+  };
+  const sale = {
+    id: 'sale-credit',
+    status: 'done',
+    customerId: 'customer-credit',
+    items: [saleItem],
+    subtotal: '200.00',
+    total: '200.00',
+    discountAmount: '0.00',
+    taxAmount: '0.00',
+    paymentMethod: 'store_credit',
+    giftCardAmount: '0.00',
+    storeCreditAmount: '200.00'
+  };
+  let createdReturn;
+  let storeCreditTransaction;
+  const customer = {
+    id: sale.customerId,
+    active: true,
+    storeCreditBalance: '10.00',
+    async update(values) { Object.assign(this, values); }
+  };
+  context.mock.method(Sale, 'findByPk', async () => sale);
+  context.mock.method(SaleReturn, 'findOne', async () => null);
+  context.mock.method(SaleReturn, 'findAll', async () => []);
+  context.mock.method(SaleReturn, 'create', async (values) => {
+    createdReturn = { ...values, id: 'return-credit', createdAt: new Date().toISOString() };
+    return createdReturn;
+  });
+  context.mock.method(SaleReturn, 'findByPk', async () => ({
+    get: () => ({ ...createdReturn, sale: { id: sale.id, total: sale.total, paymentMethod: sale.paymentMethod }, lines: [] })
+  }));
+  context.mock.method(SaleReturnLine, 'findAll', async () => []);
+  context.mock.method(SaleReturnLine, 'bulkCreate', async () => []);
+  context.mock.method(InventoryEvent, 'findOne', async () => null);
+  context.mock.method(Customer, 'findByPk', async () => customer);
+  context.mock.method(CustomerStoreCreditTransaction, 'create', async (values) => {
+    storeCreditTransaction = values;
+  });
+  const service = createSalesReturnService({
+    db: { transaction: (callback) => callback({ LOCK: { UPDATE: 'UPDATE' } }) },
+    inventory: { restorePosSaleReturn: async () => {} },
+    accountingPoster: async () => {}
+  });
+
+  const result = await service.create({
+    saleId: sale.id,
+    actorId: 'admin-1',
+    input: {
+      reason: 'One item returned',
+      refundPaymentMethod: 'store_credit',
+      items: [{ saleItemId: saleItem.id, quantity: 1, restock: false }]
+    }
+  });
+
+  assert.equal(result.refundAmount, '100.00');
+  assert.equal(result.storeCreditRefundAmount, '100.00');
+  assert.equal(result.refundPaymentMethod, 'store_credit');
+  assert.equal(customer.storeCreditBalance, '110.00');
+  assert.equal(storeCreditTransaction.transactionType, 'credit');
+  assert.equal(storeCreditTransaction.saleReturnId, 'return-credit');
+});
+
+test('customer return history is constrained to sales owned by that account', async (context) => {
+  let query;
+  context.mock.method(SaleReturn, 'findAndCountAll', async (options) => {
+    query = options;
+    return { rows: [], count: 0 };
+  });
+  const service = createSalesReturnService();
+
+  const result = await service.listMine('customer-account-1', { page: 1, limit: 10 });
+
+  const saleScope = query.include.find((include) => include.as === 'sale');
+  assert.deepEqual(saleScope.where, { userId: 'customer-account-1' });
+  assert.equal(saleScope.required, true);
+  assert.deepEqual(result, { data: [], pagination: { page: 1, limit: 10, total: 0 } });
+});
+
 test('inventory request schemas validate receipt batches, serials, transfers, and stocktake counts', () => {
   const validReceipt = requestSchemas.inventoryReceipt.validate({
     lines: [{
@@ -650,6 +966,7 @@ test('inventory approval and historical report queries validate decision notes a
 
 function inventoryApprovalFixture({ inventory = {}, erp = {} } = {}) {
   const rows = new Map();
+  let listOptions;
   const approvalModel = {
     async create(values) {
       const row = {
@@ -660,21 +977,30 @@ function inventoryApprovalFixture({ inventory = {}, erp = {} } = {}) {
       rows.set(row.id, row);
       return row;
     },
-    async findByPk(id) { return rows.get(id) ?? null; }
+    async findByPk(id) { return rows.get(id) ?? null; },
+    async findAndCountAll(options) {
+      listOptions = options;
+      return { rows: [], count: 0 };
+    }
   };
+  const userNotifications = [];
   const service = createInventoryApprovalService({
     db: { async transaction(callback) { return callback({ LOCK: { UPDATE: 'UPDATE' } }); } },
     inventory,
     erp,
     approvalModel,
-    userModel: {}
+    userNotificationModel: { async create(values) { userNotifications.push(values); } },
+    userModel: {},
+    locationModel: { async findByPk() { return { warehouseId: 'warehouse-1' }; } },
+    stocktakeModel: { async findByPk() { return { locationId: 'location-1' }; } },
+    warehouseModel: { async findByPk() { return { branchId: 'branch-1' }; } }
   });
-  return { service, rows };
+  return { service, rows, userNotifications, getListOptions: () => listOptions };
 }
 
 test('inventory approval cannot be decided by its requester', async () => {
   const { service } = inventoryApprovalFixture();
-  const request = await service.createRequest('adjustment', { quantity: '1' }, 'requester');
+  const request = await service.createRequest('adjustment', { locationId: 'location-1', quantity: '1' }, 'requester');
 
   await assert.rejects(service.approve(request.id, 'requester'), { code: 'SELF_APPROVAL_FORBIDDEN' });
   await assert.rejects(service.reject(request.id, 'requester', 'Not allowed'), {
@@ -684,7 +1010,7 @@ test('inventory approval cannot be decided by its requester', async () => {
 
 test('inventory approval runs adjustment and records the result atomically', async () => {
   let actionArguments;
-  const { service } = inventoryApprovalFixture({
+  const { service, userNotifications } = inventoryApprovalFixture({
     inventory: {
       async adjust(payload, actorId, transaction) {
         actionArguments = { payload, actorId, transaction };
@@ -692,7 +1018,7 @@ test('inventory approval runs adjustment and records the result atomically', asy
       }
     }
   });
-  const payload = { direction: 'in', quantity: '2' };
+  const payload = { locationId: 'location-1', direction: 'in', quantity: '2' };
   const request = await service.createRequest('adjustment', payload, 'requester');
 
   const decision = await service.approve(request.id, 'approver', 'Verified');
@@ -703,6 +1029,8 @@ test('inventory approval runs adjustment and records the result atomically', asy
   assert.equal(decision.status, 'approved');
   assert.equal(decision.decisionBy, 'approver');
   assert.deepEqual(decision.result, { eventId: 'event-1' });
+  assert.equal(userNotifications[0].userId, 'requester');
+  assert.equal(userNotifications[0].data.status, 'approved');
   await assert.rejects(service.approve(request.id, 'another-admin'), {
     code: 'APPROVAL_ALREADY_DECIDED'
   });
@@ -710,16 +1038,18 @@ test('inventory approval runs adjustment and records the result atomically', asy
 
 test('inventory approval rejection records the decision without posting stock', async () => {
   let actionCalled = false;
-  const { service } = inventoryApprovalFixture({
+  const { service, userNotifications } = inventoryApprovalFixture({
     inventory: { async adjust() { actionCalled = true; } }
   });
-  const request = await service.createRequest('adjustment', { quantity: '1' }, 'requester');
+  const request = await service.createRequest('adjustment', { locationId: 'location-1', quantity: '1' }, 'requester');
 
   const decision = await service.reject(request.id, 'approver', 'Count mismatch');
 
   assert.equal(decision.status, 'rejected');
   assert.equal(decision.decisionBy, 'approver');
   assert.equal(decision.decisionNote, 'Count mismatch');
+  assert.equal(userNotifications[0].userId, 'requester');
+  assert.equal(userNotifications[0].data.status, 'rejected');
   assert.equal(actionCalled, false);
   await assert.rejects(service.reject(request.id, 'another-admin', 'Duplicate'), {
     code: 'APPROVAL_ALREADY_DECIDED'
@@ -742,7 +1072,7 @@ test('inventory approval dispatches write-off and stocktake requests', async () 
       }
     }
   });
-  const writeoff = await service.createRequest('writeoff', { quantity: '1' }, 'requester');
+  const writeoff = await service.createRequest('writeoff', { locationId: 'location-1', quantity: '1' }, 'requester');
   const stocktake = await service.createRequest('stocktake', { stocktakeId: 'stocktake-1' }, 'requester');
 
   await service.approve(writeoff.id, 'approver');
@@ -760,10 +1090,40 @@ test('failed inventory posting leaves an approval pending', async () => {
       async adjust() { throw new AppError(409, 'INSUFFICIENT_STOCK', 'Not enough stock'); }
     }
   });
-  const request = await service.createRequest('adjustment', { quantity: '2' }, 'requester');
+  const request = await service.createRequest('adjustment', { locationId: 'location-1', quantity: '2' }, 'requester');
 
   await assert.rejects(service.approve(request.id, 'approver'), { code: 'INSUFFICIENT_STOCK' });
   assert.equal(rows.get(request.id).status, 'pending');
+});
+
+test('inventory approval listing and decisions are restricted to assigned branches', async () => {
+  const { service, getListOptions } = inventoryApprovalFixture();
+  const request = await service.createRequest(
+    'adjustment',
+    { locationId: 'location-1', quantity: '1' },
+    'requester'
+  );
+  const listed = await service.list({ branchIds: ['branch-1'] });
+
+  assert.deepEqual(listed.pagination, { page: 1, limit: 20, total: 0 });
+  assert.deepEqual(getListOptions().where.branchId, { [Op.in]: ['branch-1'] });
+  await assert.rejects(
+    service.approve(request.id, 'approver', null, ['branch-2']),
+    { code: 'BRANCH_ACCESS_DENIED' }
+  );
+});
+
+test('write-off approval without a location is scoped to the configured default location', async () => {
+  const { service } = inventoryApprovalFixture({
+    inventory: {
+      async resolveDefaultLocation() {
+        return { id: 'location-1' };
+      }
+    }
+  });
+  const request = await service.createRequest('writeoff', { quantity: '1' }, 'requester');
+
+  assert.equal(request.branchId, 'branch-1');
 });
 
 test('accounting settings accept bounded POS tax rate and depreciation/write-off mappings', () => {
@@ -774,6 +1134,37 @@ test('accounting settings accept bounded POS tax rate and depreciation/write-off
   });
   assert.equal(valid.error, undefined);
   assert.ok(requestSchemas.accountingSettingsUpdate.validate({ taxRate: '100.01' }).error);
+});
+
+test('accounting path schemas validate the kind parameter object', () => {
+  assert.equal(requestSchemas.accountingPartyKind.validate({ kind: 'customer' }).error, undefined);
+  assert.equal(requestSchemas.accountingPartyKind.validate({ kind: 'vendor' }).error, undefined);
+  assert.ok(requestSchemas.accountingPartyKind.validate({ kind: 'receivable' }).error);
+  assert.equal(requestSchemas.accountingOpenItemKind.validate({ kind: 'receivable' }).error, undefined);
+  assert.equal(requestSchemas.accountingOpenItemKind.validate({ kind: 'payable' }).error, undefined);
+});
+
+test('inventory balances expose their location association for list queries', () => {
+  assert.equal(InventoryBalance.associations.location.target, InventoryLocation);
+});
+
+test('purchase list controller forwards the validated POST body filters', async (t) => {
+  const query = { page: 2, limit: 10, search: 'beans' };
+  let received;
+  t.mock.method(erpService, 'listPurchases', async (filters) => {
+    received = filters;
+    return { data: [], pagination: { page: 2, limit: 10, total: 0 } };
+  });
+  let responseBody;
+  await new Promise((resolve, reject) => {
+    listPurchases(
+      { body: query, validatedQuery: undefined },
+      { json(value) { responseBody = value; resolve(); } },
+      reject
+    );
+  });
+  assert.equal(received, query);
+  assert.deepEqual(responseBody.pagination, { page: 2, limit: 10, total: 0 });
 });
 
 test('image validator verifies file signatures against declared MIME types', () => {
@@ -830,12 +1221,14 @@ test('product image replacement rejects forged image types and removes temporary
 
 test('sale item mapper creates immutable product snapshots', () => {
   const productId = 'product-1';
-  const product = { id: productId, name: 'Coffee', sku: 'COF-1', salePrice: '1250.00', costPrice: '800.00' };
+  const product = { id: productId, name: 'Coffee', sku: 'COF-1', salePrice: '1250.00', costPrice: '800.00', warrantyDays: 180 };
   assert.deepEqual(saleItemCreateMapper([{ productId, quantity: 2 }], new Map([[productId, product]])), [{
     productId,
     promotionId: null,
+    priceRuleId: null,
     productName: 'Coffee',
     sku: 'COF-1',
+    warrantyDays: 180,
     unitPrice: '1250.00',
     costPrice: '800.00',
     quantity: 2,
@@ -847,6 +1240,10 @@ test('cashier product DTO does not expose product cost', () => {
   const product = { id: 'p1', name: 'Coffee', salePrice: '10.00', costPrice: '5.00' };
   assert.equal(Object.hasOwn(productDto(product), 'costPrice'), false);
   assert.equal(productDto(product, { includeCostPrice: true }).costPrice, '5.00');
+  const publicProduct = productDto(product, { includeInventoryDetails: false });
+  assert.equal(Object.hasOwn(publicProduct, 'stock'), false);
+  assert.equal(Object.hasOwn(publicProduct, 'barcode'), false);
+  assert.equal(Object.hasOwn(publicProduct, 'vendorId'), false);
 });
 
 test('receipt email renders escaped product data and worker marks delivered outbox items sent', async () => {
@@ -1176,10 +1573,29 @@ test('health liveness and centralized not-found handler respond over HTTP', asyn
   const address = server.address();
   const live = await fetch(`http://127.0.0.1:${address.port}/health/live`);
   assert.equal(live.status, 200);
+  assert.equal(live.headers.get('etag'), null);
   assert.deepEqual(await live.json(), { message: 'Success', data: { status: 'ok' } });
   const missing = await fetch(`http://127.0.0.1:${address.port}/missing`);
   assert.equal(missing.status, 404);
   assert.deepEqual(await missing.json(), { message: 'Route not found', code: 'NOT_FOUND' });
+});
+
+test('API responses are not cached or returned as conditional 304 responses', async (context) => {
+  context.mock.method(redis, 'eval', async () => 1);
+  const server = createServer(createApp());
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  context.after(() => new Promise((resolve, reject) => {
+    server.close((error) => error ? reject(error) : resolve());
+  }));
+
+  const address = server.address();
+  const response = await fetch(
+    `http://127.0.0.1:${address.port}/api/v1/hris/recruitment/openings?page=1&limit=100`,
+    { headers: { 'If-None-Match': 'W/"cached-hris-response"' } },
+  );
+  assert.equal(response.status, 401);
+  assert.equal(response.headers.get('cache-control'), 'no-store');
+  assert.equal(response.headers.get('etag'), null);
 });
 
 test('mounts salesman and ERP resource routes behind authentication', async (context) => {
@@ -1217,7 +1633,7 @@ test('mounts salesman and ERP resource routes behind authentication', async (con
   }
 });
 
-function saleServiceFixture({ stock = 5, reserveResult = true, emailEnabled = false } = {}) {
+function saleServiceFixture({ stock = 5, reserveResult = true, emailEnabled = false, models, userNotificationModel } = {}) {
   let saved;
   let reserveCalls = 0;
   let reservedItems = [];
@@ -1278,6 +1694,19 @@ function saleServiceFixture({ stock = 5, reserveResult = true, emailEnabled = fa
       inventory,
       saleRepository,
       emailEnabled,
+      inventoryAlerts: { async notifyPosSaleLowStock() {} },
+      userNotificationModel: userNotificationModel ?? { async create() {} },
+      models: {
+        CashierShift: { async findOne() { return null; } },
+        Customer: {
+          async findByPk(...args) { return Customer.findByPk(...args); },
+          async findOne(...args) { return Customer.findOne(...args); }
+        },
+        LoyaltyTransaction: { async create(...args) { return LoyaltyTransaction.create(...args); } },
+        PosPriceRule: { async findAll() { return []; } },
+        PosPromotion: { async findAll() { return []; } },
+        ...models
+      },
       taxRateProvider: async () => ({ taxRate: '10' })
     }),
     product,
@@ -1300,6 +1729,89 @@ test('reserves stock and creates a waiting sale with product snapshots and outbo
   assert.equal(sale.items[0].productName, 'Coffee');
   assert.equal(sale.items[0].sku, 'COF-1');
   assert.equal(fixture.product.stock, 4);
+});
+
+test('POS store-credit tender debits the locked customer balance and records its ledger entry', async () => {
+  const customer = {
+    id: 'customer-store-credit',
+    active: true,
+    storeCreditBalance: '20000.00',
+    async update(values) { Object.assign(this, values); }
+  };
+  let ledgerEntry;
+  const fixture = saleServiceFixture({
+    models: {
+      Customer: { async findByPk() { return customer; } },
+      CustomerStoreCreditTransaction: {
+        async create(values) { ledgerEntry = values; }
+      }
+    }
+  });
+  const sale = await fixture.service.createSale({
+    input: {
+      ...saleInput(),
+      customerId: customer.id,
+      paymentMethod: 'store_credit',
+      amountPaid: '0',
+      storeCreditAmount: '10450'
+    },
+    userId: 'cashier-1'
+  });
+
+  assert.equal(sale.total, '10450.00');
+  assert.equal(sale.storeCreditAmount, '10450.00');
+  assert.equal(customer.storeCreditBalance, '9550.00');
+  assert.equal(ledgerEntry.transactionType, 'redeem');
+  assert.equal(ledgerEntry.saleId, sale.id);
+  assert.equal(ledgerEntry.balanceAfter, '9550.00');
+});
+
+test('customer online checkout links the account profile and records no received payment', async () => {
+  const userId = randomUUID();
+  const customer = {
+    id: 'customer-account-1',
+    userId,
+    active: true,
+    email: 'buyer@example.com',
+    phone: '+6281234567890',
+    loyaltyPoints: 0
+  };
+  const notifications = [];
+  const fixture = saleServiceFixture({
+    userNotificationModel: {
+      async create(values, options) { notifications.push({ values, options }); }
+    },
+    models: {
+      Customer: {
+        async findOne({ where }) {
+          assert.equal(where.userId, userId);
+          return customer;
+        }
+      },
+      CashierShift: { async findOne() { return null; } },
+      PosPromotion: { async findAll() { return []; } }
+    }
+  });
+  const sale = await fixture.service.createSale({
+    input: {
+      items: [{ productId: '00000000-0000-4000-8000-000000000001', quantity: 1 }],
+      channel: 'online',
+      paymentMethod: 'bank_transfer',
+      fulfillment: { type: 'pickup', pickupLocation: 'Cabang Utama' },
+      discount: { type: 'amount', value: '0' }
+    },
+    userId,
+    requester: { id: userId, role: 'customer' }
+  });
+
+  assert.equal(sale.customerId, customer.id);
+  assert.equal(sale.customerEmail, customer.email);
+  assert.equal(sale.amountPaid, '0.00');
+  assert.equal(sale.changeDue, '0.00');
+  assert.equal(sale.status, 'waiting');
+  assert.equal(notifications[0].values.userId, userId);
+  assert.equal(notifications[0].values.category, 'order');
+  assert.equal(notifications[0].values.data.saleId, sale.id);
 });
 
 test('checkout passes a selected inventory reservation to the POS stock issue', async () => {
@@ -1465,13 +1977,28 @@ function paymentFixture(status = 'waiting', {
   whatsappOptIn = false,
   pushEnabled = false,
   customerId = null,
+  channel = 'in_store',
+  paymentMethod,
+  gateway,
   loyaltyPolicy,
+  loyaltyPoints = {
+    async earn({ customer, points }) {
+      const balance = Number(customer.loyaltyPoints) + points;
+      await customer.update({ loyaltyPoints: balance });
+      return balance;
+    },
+    async restoreFailedRedemption({ customer, points }) {
+      await customer.update({ loyaltyPoints: Number(customer.loyaltyPoints) + points });
+    }
+  },
   paymentTransaction = {}
 } = {}) {
   const sale = {
     id: 'sale-1',
     userId: 'cashier-1',
     customerId,
+    channel,
+    ...(paymentMethod ? { paymentMethod } : {}),
     status,
     total: '10.00',
     subtotal: '10.00',
@@ -1498,13 +2025,16 @@ function paymentFixture(status = 'waiting', {
   let receiptCount = 0;
   let completedReservationCount = 0;
   const notifications = [];
+  const inboxNotifications = [];
   let accountingPostCount = 0;
-  const service = createPaymentService({
+  const defaultGateway = {
     async charge() {
       gatewayCalls += 1;
       return paymentFixture.result;
     }
-  }, {
+  };
+  const service = createPaymentService(gateway === undefined ? defaultGateway : gateway, {
+    onStatus: async () => {},
     sequelizeClient: { async transaction(callback) { return callback(paymentTransaction); } },
     saleRepository: {
       async findById() { return sale; },
@@ -1517,12 +2047,16 @@ function paymentFixture(status = 'waiting', {
     notificationRepository: {
       async create(notification) { notifications.push(notification); }
     },
+    userNotificationModel: {
+      async create(notification) { inboxNotifications.push(notification); }
+    },
     accountingPoster: async (postedSale, transaction) => {
       assert.equal(postedSale, sale);
       assert.deepEqual(transaction, paymentTransaction);
       accountingPostCount += 1;
     },
     loyaltyPolicyProvider: async () => loyaltyPolicy,
+    loyaltyPoints,
     pushEnabled,
     inventory: {
       async releasePosSale() { refundCount += 1; },
@@ -1537,9 +2071,36 @@ function paymentFixture(status = 'waiting', {
     getGatewayCalls: () => gatewayCalls,
     getReceiptCount: () => receiptCount,
     getAccountingPostCount: () => accountingPostCount,
-    notifications
+    notifications,
+    inboxNotifications
   };
 }
+
+test('manual POS cash, QRIS and EDC settle without calling an external gateway', async () => {
+  paymentFixture.result = { success: false, reason: 'Gateway should not be called' };
+  for (const paymentMethod of ['cash', 'qris', 'edc']) {
+    const fixture = paymentFixture('waiting', { paymentMethod, gateway: null });
+    const result = await fixture.service.process({ saleId: 'sale-1' });
+    assert.equal(result.status, 'done');
+    assert.equal(fixture.sale.status, 'done');
+    assert.equal(fixture.getAccountingPostCount(), 1);
+  }
+});
+
+test('online payment settlement records the confirmed amount only after success', async () => {
+  paymentFixture.result = { success: true, reference: 'online-payment-1' };
+  const fixture = paymentFixture('waiting', { channel: 'online' });
+
+  await fixture.service.process({ saleId: 'sale-1' });
+
+  assert.equal(fixture.sale.status, 'done');
+  assert.equal(fixture.sale.amountPaid, fixture.sale.total);
+  assert.equal(fixture.sale.changeDue, '0.00');
+  assert.equal(fixture.sale.paymentReference, 'online-payment-1');
+  assert.equal(fixture.inboxNotifications.length, 1);
+  assert.equal(fixture.inboxNotifications[0].category, 'payment');
+  assert.equal(fixture.inboxNotifications[0].data.status, 'done');
+});
 
 test('successful POS payments apply configured loyalty earning and tier thresholds', async (t) => {
   paymentFixture.result = { success: true, reference: 'payment-loyalty' };
@@ -1557,6 +2118,14 @@ test('successful POS payments apply configured loyalty earning and tier threshol
       silverTierPoints: 2,
       goldTierPoints: 5,
       platinumTierPoints: 10
+    },
+    loyaltyPoints: {
+      async earn({ customer, points }) {
+        const balance = Number(customer.loyaltyPoints) + points;
+        await customer.update({ loyaltyPoints: balance });
+        return balance;
+      },
+      async restoreFailedRedemption() {}
     }
   });
 
@@ -1624,6 +2193,49 @@ test('POS accounting journal balances sale, tax, and cost entries in the payment
   ]);
 });
 
+test('store-credit sale posts separately to the customer-credit liability account', async (context) => {
+  const accounts = [
+    { id: 'inventory-account', code: '1200', type: 'asset', active: true },
+    { id: 'tax-account', code: '2100', type: 'liability', active: true },
+    { id: 'credit-liability', code: '2210', type: 'liability', active: true },
+    { id: 'revenue-account', code: '4000', type: 'revenue', active: true },
+    { id: 'cogs-account', code: '5000', type: 'expense', active: true }
+  ];
+  let postedLines;
+  context.mock.method(AccountingJournal, 'findOne', async () => null);
+  context.mock.method(AccountingSetting, 'findByPk', async () => ({ mappings: {} }));
+  context.mock.method(AccountingAccount, 'findAll', async ({ where }) => {
+    const filter = where.code ?? where.id;
+    const values = filter[Object.getOwnPropertySymbols(filter)[0]];
+    return accounts.filter((account) => values.includes(where.code ? account.code : account.id));
+  });
+  context.mock.method(AccountingPeriod, 'findOne', async () => null);
+  context.mock.method(AccountingJournal, 'create', async () => ({ id: 'store-credit-journal' }));
+  context.mock.method(AccountingJournalLine, 'bulkCreate', async (lines) => {
+    postedLines = lines;
+    return lines;
+  });
+
+  const accounting = createAccountingService();
+  await accounting.postSaleJournal({
+    id: 'store-credit-sale',
+    userId: 'cashier-1',
+    paymentMethod: 'store_credit',
+    createdAt: new Date('2026-01-02T10:00:00.000Z'),
+    subtotal: '100.00',
+    discountAmount: '0.00',
+    taxAmount: '0.00',
+    total: '100.00',
+    storeCreditAmount: '100.00',
+    items: []
+  }, { LOCK: { UPDATE: 'UPDATE' } });
+
+  assert.deepEqual(postedLines.map(({ accountId, debit, credit }) => ({ accountId, debit, credit })), [
+    { accountId: 'credit-liability', debit: '100.00', credit: '0.00' },
+    { accountId: 'revenue-account', debit: '0.00', credit: '100.00' }
+  ]);
+});
+
 test('POS sales return journal reverses revenue, tax, and restocked cost in balance', async (context) => {
   const accounts = [
     { id: 'cash-account', code: '1000', type: 'asset', active: true },
@@ -1677,6 +2289,60 @@ test('POS sales return journal reverses revenue, tax, and restocked cost in bala
     { accountId: 'cash-account', debit: '0.00', credit: '110.00' },
     { accountId: 'inventory-account', debit: '60.00', credit: '0.00' },
     { accountId: 'cogs-account', debit: '0.00', credit: '60.00' }
+  ]);
+});
+
+test('gift-card return journal credits liability and only pays the external tender remainder', async (context) => {
+  const accounts = [
+    { id: 'cash-account', code: '1000', type: 'asset', active: true },
+    { id: 'gift-liability', code: '2200', type: 'liability', active: true },
+    { id: 'tax-account', code: '2100', type: 'liability', active: true },
+    { id: 'revenue-account', code: '4000', type: 'revenue', active: true },
+    { id: 'inventory-account', code: '1200', type: 'asset', active: true },
+    { id: 'cogs-account', code: '5000', type: 'expense', active: true }
+  ];
+  let postedLines;
+  context.mock.method(AccountingJournal, 'findOne', async () => null);
+  context.mock.method(AccountingSetting, 'findByPk', async () => ({
+    mappings: {
+      salesRevenue: '4000',
+      inventory: '1200',
+      cogs: '5000',
+      taxPayable: '2100',
+      giftCardsLiability: '2200',
+      paymentMethods: { cash: '1000' }
+    }
+  }));
+  context.mock.method(AccountingAccount, 'findAll', async ({ where }) => {
+    const filter = where.code ?? where.id;
+    const values = filter[Object.getOwnPropertySymbols(filter)[0]];
+    return accounts.filter((account) => values.includes(where.code ? account.code : account.id));
+  });
+  context.mock.method(AccountingPeriod, 'findOne', async () => null);
+  context.mock.method(AccountingJournal, 'create', async () => ({ id: 'gift-return-journal' }));
+  context.mock.method(AccountingJournalLine, 'bulkCreate', async (lines) => {
+    postedLines = lines;
+    return lines;
+  });
+
+  const accounting = createAccountingService();
+  await accounting.postSaleReturnJournal({
+    id: 'gift-return',
+    saleId: 'sale-1',
+    actorId: 'admin-1',
+    refundPaymentMethod: 'cash',
+    refundAmount: '100.00',
+    giftCardRefundAmount: '40.00',
+    revenueAmount: '100.00',
+    taxAmount: '0.00',
+    restockedCost: '0.00',
+    createdAt: new Date('2026-01-03T10:00:00.000Z')
+  }, { LOCK: { UPDATE: 'UPDATE' } });
+
+  assert.deepEqual(postedLines.map(({ accountId, debit, credit }) => ({ accountId, debit, credit })), [
+    { accountId: 'revenue-account', debit: '100.00', credit: '0.00' },
+    { accountId: 'cash-account', debit: '0.00', credit: '60.00' },
+    { accountId: 'gift-liability', debit: '0.00', credit: '40.00' }
   ]);
 });
 

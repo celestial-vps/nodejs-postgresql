@@ -17,6 +17,7 @@ export function salesmanDto(salesman) {
       : Number(row.commissionRate),
     imageId: null,
     imageUrl: row.imageUrl ?? null,
-    active: row.active
+    active: row.active,
+    branchIds: (row.branches ?? []).map((branch) => branch.id)
   };
 }

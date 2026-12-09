@@ -50,6 +50,9 @@ test('customer mapper allows only customer fields and DTO exposes the assigned s
     longitude: null,
     loyaltyPoints: 0,
     membershipTier: 'standard',
+    storeCreditBalance: '0.00',
+    creditLimit: null,
+    creditTermDays: 30,
     imageId: null,
     imageUrl: null,
     salesmanId: 'salesman-id',
@@ -205,6 +208,7 @@ test('salesman mapper fixes the role and DTO omits password fields', () => {
     commissionRate: null,
     imageId: null,
     imageUrl: null,
-    active: true
+    active: true,
+    branchIds: []
   });
 });

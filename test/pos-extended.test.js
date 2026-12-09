@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { Op } from 'sequelize';
 import { createPosExtendedService } from '../src/services/pos-extended-service.js';
 import { createSaleService } from '../src/services/sale-service.js';
@@ -9,6 +10,27 @@ import { AppError } from '../src/utils/errors.js';
 
 const userId = '00000000-0000-4000-8000-000000000001';
 const productId = '00000000-0000-4000-8000-000000000002';
+
+test('current cashier shift is queried for the signed-in user without loading warehouse data', async () => {
+  const shift = { id: 'shift-1', userId, status: 'open' };
+  let query;
+  const service = createPosExtendedService({
+    models: {
+      CashierShift: {
+        async findOne(options) {
+          query = options;
+          return shift;
+        }
+      }
+    }
+  });
+
+  assert.equal(await service.getCurrentShift(userId), shift);
+  assert.deepEqual(query, {
+    where: { userId, status: 'open' },
+    order: [['openedAt', 'DESC']]
+  });
+});
 
 function fakeTransaction(work) {
   return work({ LOCK: { UPDATE: 'UPDATE', SHARE: 'SHARE' } });
@@ -57,6 +79,15 @@ test('offline queue replays only the same keyed payload and sync leaves payment 
   assert.equal(first.id, replay.id);
   assert.equal(createCount, 1);
   await assert.rejects(
+    () => service.enqueueOfflineSale({
+      ...request,
+      idempotencyKey: 'offline-checkout-card',
+      sale: { ...offlineSale(), paymentMethod: 'card' }
+    }),
+    { code: 'OFFLINE_CASH_ONLY' }
+  );
+  assert.equal(createCount, 1);
+  await assert.rejects(
     () => service.enqueueOfflineSale({ ...request, sale: offlineSale('110.00') }),
     { code: 'IDEMPOTENCY_CONFLICT' }
   );
@@ -70,6 +101,42 @@ test('offline queue replays only the same keyed payload and sync leaves payment 
   assert.equal(synced.saleId, '00000000-0000-4000-8000-000000000099');
   assert.equal(saleCreateCount, 1);
   assert.equal(requestSchemas.saleCreate.validate(offlineSale()).error, undefined);
+});
+
+test('legacy non-cash offline submissions are held for review instead of replayed', async () => {
+  const submission = {
+    id: 'offline-card',
+    userId,
+    idempotencyKey: 'offline-checkout-card',
+    payload: { ...offlineSale(), paymentMethod: 'bank_transfer' },
+    status: 'queued',
+    attempts: 0,
+    async update(values) { Object.assign(this, values); }
+  };
+  let saleCreated = false;
+  const service = createPosExtendedService({
+    db: { transaction: fakeTransaction },
+    models: {
+      PosOfflineSubmission: {
+        async findByPk() { return submission; },
+        async update(values) { Object.assign(submission, values); }
+      }
+    },
+    saleCreator: async () => {
+      saleCreated = true;
+      return { id: 'sale-1', status: 'done' };
+    }
+  });
+
+  const result = await service.syncOfflineSubmission({
+    id: submission.id,
+    userId,
+    requester: { id: userId, role: 'cashier' }
+  });
+
+  assert.equal(saleCreated, false);
+  assert.equal(result.status, 'needs_review');
+  assert.equal(result.errorCode, 'OFFLINE_CASH_ONLY');
 });
 
 test('offline replay marks stock and validation conflicts for review instead of auto-retrying', async () => {
@@ -133,6 +200,12 @@ test('manual settlement CSV matches reference and amount without changing paymen
         if (reference === 'pending-ref') {
           return { id: 'sale-2', status: 'waiting', paymentMethod: 'bank_transfer', total: '50.00' };
         }
+        if (reference === 'qris-ref') {
+          return { id: 'sale-3', status: 'done', paymentMethod: 'qris', total: '30.00' };
+        }
+        if (reference === 'edc-ref') {
+          return { id: 'sale-4', status: 'done', paymentMethod: 'edc', total: '40.00' };
+        }
         return null;
       }
     }
@@ -148,12 +221,14 @@ test('manual settlement CSV matches reference and amount without changing paymen
       'reference,payment_method,amount,paid_at',
       'payment-123,card,100.00,2026-12-01T10:00:00Z',
       'pending-ref,bank_transfer,50.00,2026-12-01T10:01:00Z',
-      'missing-ref,cash,20.00,2026-12-01T10:02:00Z'
+      'missing-ref,cash,20.00,2026-12-01T10:02:00Z',
+      'qris-ref,qris,30.00,2026-12-01T10:03:00Z',
+      'edc-ref,edc,40.00,2026-12-01T10:04:00Z'
     ].join('\n')
   });
-  assert.equal(batch.matchedCount, 1);
+  assert.equal(batch.matchedCount, 3);
   assert.equal(batch.unmatchedCount, 2);
-  assert.deepEqual(batch.rows.map((row) => row.status), ['matched', 'unmatched', 'unmatched']);
+  assert.deepEqual(batch.rows.map((row) => row.status), ['matched', 'unmatched', 'unmatched', 'matched', 'matched']);
   assert.match(batch.rows[1].note, /does not confirm payment/);
 });
 
@@ -291,7 +366,12 @@ test('cash shift close stores expected drawer cash and signed variance', async (
   };
   const models = {
     CashierShift: { async findByPk() { return shift; } },
-    Sale: { async sum() { return '120.00'; } }
+    Sale: {
+      async sum(field) {
+        if (field === 'giftCardAmount' || field === 'storeCreditAmount') return '0.00';
+        return '120.00';
+      }
+    }
   };
   const service = createPosExtendedService({
     db: {
@@ -312,7 +392,7 @@ test('cash shift close stores expected drawer cash and signed variance', async (
   assert.ok(closed.closedAt instanceof Date);
 });
 
-test('checkout prices a product offer, coupon and points atomically into the sale', async () => {
+test('checkout stacks a fixed-price offer, coupon and points only when both promotions allow it', async () => {
   const product = {
     id: productId,
     name: 'Coffee',
@@ -326,6 +406,7 @@ test('checkout prices a product offer, coupon and points atomically into the sal
     productId,
     promotionType: 'fixed_price',
     value: '80.00',
+    stackable: true,
     maxRedemptions: null,
     redemptionCount: 0,
     async increment(field, { by }) { this[field] += by; }
@@ -335,6 +416,7 @@ test('checkout prices a product offer, coupon and points atomically into the sal
     promotionType: 'percent',
     productId: null,
     value: '10.00',
+    stackable: true,
     minimumSubtotal: '0.00',
     maxRedemptions: null,
     redemptionCount: 0,
@@ -371,6 +453,11 @@ test('checkout prices a product offer, coupon and points atomically into the sal
     },
     taxRateProvider: async () => ({ taxRate: '0' }),
     loyaltyPolicyProvider: async () => ({ ...defaultPosBusinessPolicy, currencyPerPoint: '2.00' }),
+    loyaltyPoints: {
+      async redeem({ customer: currentCustomer, points }) {
+        await currentCustomer.update({ loyaltyPoints: Number(currentCustomer.loyaltyPoints) - points });
+      }
+    },
     inventory: {
       async reservePosSale() { return { warehouseId: 'warehouse-1', costByItemId: new Map() }; }
     },
@@ -408,6 +495,186 @@ test('checkout prices a product offer, coupon and points atomically into the sal
   assert.equal(customer.loyaltyPoints, 95);
   assert.equal(coupon.redemptionCount, 1);
   assert.equal(offer.redemptionCount, 1);
+
+  offer.stackable = false;
+  coupon.stackable = false;
+  const exclusiveSale = await service.createSale({
+    input: {
+      items: [{ productId, quantity: 2 }],
+      discount: { type: 'amount', value: '0' },
+      amountPaid: '152.00',
+      paymentMethod: 'cash',
+      customerId: userId,
+      couponCode: 'SAVE10',
+      loyaltyPoints: 5,
+      applyOffers: true
+    },
+    userId,
+    requester: { id: userId, role: 'cashier' }
+  });
+  assert.equal(exclusiveSale.subtotal, '180.00');
+  assert.equal(exclusiveSale.discountAmount, '30.00');
+  assert.equal(exclusiveSale.total, '150.00');
+  assert.equal(created.items[0].unitPrice, '80.00');
+  assert.equal(created.items[0].promotionId, offer.id);
+  assert.equal(coupon.redemptionCount, 1);
+  assert.equal(offer.redemptionCount, 2);
+
+  offer.value = '85.00';
+  const bestCouponSale = await service.createSale({
+    input: {
+      items: [{ productId, quantity: 2 }],
+      discount: { type: 'amount', value: '0' },
+      amountPaid: '152.00',
+      paymentMethod: 'cash',
+      customerId: userId,
+      couponCode: 'SAVE10',
+      loyaltyPoints: 5,
+      applyOffers: true
+    },
+    userId,
+    requester: { id: userId, role: 'cashier' }
+  });
+  assert.equal(bestCouponSale.discountAmount, '28.00');
+  assert.equal(bestCouponSale.total, '152.00');
+  assert.equal(created.items[0].unitPrice, '90.00');
+  assert.equal(created.items[0].promotionId, null);
+  assert.equal(coupon.redemptionCount, 2);
+  assert.equal(offer.redemptionCount, 2);
+});
+
+test('checkout applies a fixed discount for each complete bundle set', async () => {
+  const secondProductId = '00000000-0000-4000-8000-000000000003';
+  const products = [
+    { id: productId, name: 'Coffee', sku: 'COF-1', salePrice: '100.00', costPrice: '50.00', active: true },
+    { id: secondProductId, name: 'Tea', sku: 'TEA-1', salePrice: '50.00', costPrice: '25.00', active: true }
+  ];
+  const bundle = {
+    id: '00000000-0000-4000-8000-000000000040',
+    promotionType: 'bundle_amount',
+    value: '15.00',
+    productId: null,
+    bundleItems: [{ productId, quantity: 1 }, { productId: secondProductId, quantity: 1 }],
+    maxRedemptions: null,
+    redemptionCount: 0,
+    async increment(field, { by }) { this[field] += by; }
+  };
+  let created;
+  const service = createSaleService({
+    sequelizeClient: { async transaction(callback) { return callback({ LOCK: { UPDATE: 'UPDATE' } }); } },
+    productRepository: { async findByIds() { return products; } },
+    saleRepository: {
+      async findByIdempotencyKey() { return null; },
+      async createWithOutbox(values) {
+        created = values;
+        return { ...values.sale, items: values.items };
+      }
+    },
+    taxRateProvider: async () => ({ taxRate: '0' }),
+    inventory: {
+      async reservePosSale() { return { warehouseId: 'warehouse-1', costByItemId: new Map() }; }
+    },
+    models: {
+      CashierShift: { async findOne() { return null; } },
+      Customer: { async findByPk() { return null; } },
+      LoyaltyTransaction: { async create(values) { return values; } },
+      PosPromotion: { async findAll() { return [bundle]; }, async findOne() { return null; } },
+      PosPriceRule: { async findAll() { return []; } }
+    }
+  });
+
+  const sale = await service.createSale({
+    input: {
+      items: [{ productId, quantity: 2 }, { productId: secondProductId, quantity: 2 }],
+      discount: { type: 'amount', value: '0' },
+      amountPaid: '270.00',
+      paymentMethod: 'cash',
+      applyOffers: true
+    },
+    userId,
+    requester: { id: userId, role: 'cashier' }
+  });
+
+  assert.equal(sale.subtotal, '300.00');
+  assert.equal(sale.discountAmount, '30.00');
+  assert.equal(sale.total, '270.00');
+  assert.equal(created.sale.promotionId, bundle.id);
+  assert.equal(bundle.redemptionCount, 1);
+});
+
+test('checkout redeems a gift card atomically with the remaining cash tender', async () => {
+  const code = 'A'.repeat(40);
+  const card = {
+    id: '00000000-0000-4000-8000-000000000050',
+    codeHash: createHash('sha256').update(code).digest('hex'),
+    status: 'active',
+    balance: '30.00',
+    expiresAt: null,
+    async update(values) { Object.assign(this, values); }
+  };
+  const product = {
+    id: productId,
+    name: 'Coffee',
+    sku: 'COF-1',
+    salePrice: '100.00',
+    costPrice: '50.00',
+    active: true
+  };
+  const transactions = [];
+  let created;
+  const service = createSaleService({
+    sequelizeClient: { async transaction(callback) { return callback({ LOCK: { UPDATE: 'UPDATE' } }); } },
+    productRepository: { async findByIds() { return [product]; } },
+    saleRepository: {
+      async findByIdempotencyKey() { return null; },
+      async createWithOutbox(values) {
+        created = values;
+        return { ...values.sale, items: values.items };
+      }
+    },
+    taxRateProvider: async () => ({ taxRate: '0' }),
+    inventory: {
+      async reservePosSale() { return { warehouseId: 'warehouse-1', costByItemId: new Map() }; }
+    },
+    models: {
+      CashierShift: { async findOne() { return null; } },
+      Customer: { async findByPk() { return null; } },
+      LoyaltyTransaction: { async create(values) { return values; } },
+      PosPromotion: { async findAll() { return []; }, async findOne() { return null; } },
+      PosPriceRule: { async findAll() { return []; } },
+      PosGiftCard: {
+        async findOne({ where }) {
+          assert.equal(where.codeHash, card.codeHash);
+          return card;
+        }
+      },
+      PosGiftCardTransaction: {
+        async create(values) { transactions.push(values); return values; }
+      }
+    }
+  });
+
+  const sale = await service.createSale({
+    input: {
+      items: [{ productId, quantity: 1 }],
+      discount: { type: 'amount', value: '0' },
+      amountPaid: '70.00',
+      paymentMethod: 'cash',
+      giftCardCode: code
+    },
+    userId,
+    requester: { id: userId, role: 'cashier' }
+  });
+
+  assert.equal(sale.total, '100.00');
+  assert.equal(sale.amountPaid, '100.00');
+  assert.equal(created.sale.giftCardAmount, '30.00');
+  assert.equal(created.sale.giftCardId, card.id);
+  assert.equal(card.balance, '0.00');
+  assert.equal(card.status, 'depleted');
+  assert.equal(transactions[0].transactionType, 'redeem');
+  assert.equal(transactions[0].amount, '30.00');
+  assert.equal(transactions[0].balanceAfter, '0.00');
 });
 
 test('checkout uses a scheduled channel price and a warehouse-specific rule takes precedence', async () => {
@@ -441,7 +708,7 @@ test('checkout uses a scheduled channel price and a warehouse-specific rule take
     input: {
       items: [{ productId, quantity: 1 }],
       warehouseId: '00000000-0000-4000-8000-000000000099',
-      channel: 'online',
+      channel: 'in_store',
       discount: { type: 'amount', value: '0' },
       amountPaid: '80.00',
       paymentMethod: 'cash'
@@ -495,7 +762,37 @@ test('cashier price quote selects the warehouse-specific rule over the global ru
     productIds: [productId],
     channel: 'online',
     warehouseId
-  }), [{ productId, priceRuleId: 'warehouse-price', unitPrice: '80.00' }]);
+  }), [{ productId, priceRuleId: 'warehouse-price', unitPrice: '80.00', minimumQuantity: 1 }]);
+});
+
+test('customer contract price takes precedence and returns its minimum quantity', async () => {
+  const warehouseId = '00000000-0000-4000-8000-000000000099';
+  const customerId = '00000000-0000-4000-8000-000000000098';
+  const service = createPosExtendedService({
+    models: {
+      PosPriceRule: {
+        async findAll({ where }) {
+          assert.ok(where[Op.or].some((condition) => condition.customerId === customerId));
+          return [
+            { id: 'warehouse-price', productId, warehouseId, customerId: null, unitPrice: '95.00', effectiveFrom: '2026-01-01' },
+            { id: 'customer-price', productId, warehouseId: null, customerId, unitPrice: '80.00', minimumQuantity: 12, effectiveFrom: '2026-01-01' },
+            { id: 'customer-warehouse-price', productId, warehouseId, customerId, unitPrice: '75.00', minimumQuantity: 20, effectiveFrom: '2026-01-01' }
+          ];
+        }
+      }
+    }
+  });
+  assert.deepEqual(await service.quoteCurrentPrices({
+    productIds: [productId],
+    customerId,
+    channel: 'in_store',
+    warehouseId
+  }), [{
+    productId,
+    priceRuleId: 'customer-warehouse-price',
+    unitPrice: '75.00',
+    minimumQuantity: 20
+  }]);
 });
 
 test('POS loyalty business policy can be read and updated as a whole configuration', async () => {
@@ -538,6 +835,62 @@ test('POS loyalty policy validation requires positive rates and increasing tier 
   }).error);
 });
 
+test('price simulation warns below the configured margin without persisting a price', async () => {
+  let costPrice = '80.00';
+  const service = createPosExtendedService({
+    models: {
+      Product: {
+        async findByPk(id) {
+          assert.equal(id, productId);
+          return { id, active: true, salePrice: '100.00', costPrice };
+        }
+      },
+      PosBusinessPolicy: {
+        async findByPk() { return { minimumMarginPercent: '15.00' }; }
+      }
+    }
+  });
+  const simulation = await service.simulatePriceChange({ productId, unitPrice: '90.00' });
+  assert.deepEqual(simulation, {
+    productId,
+    currentPrice: '100.00',
+    proposedPrice: '90.00',
+    costPrice: '80.00',
+    grossProfit: '10.00',
+    currentMarginPercent: 20,
+    proposedMarginPercent: 11.11,
+    minimumMarginPercent: 15,
+    belowMinimumMargin: true
+  });
+
+  costPrice = '170002.00';
+  const roundingEdge = await service.simulatePriceChange({ productId, unitPrice: '200000.00' });
+  assert.equal(roundingEdge.proposedMarginPercent, 15);
+  assert.equal(roundingEdge.belowMinimumMargin, true);
+});
+
+test('price simulation estimates volume, revenue, and gross profit from explicit elasticity assumptions', async () => {
+  const service = createPosExtendedService({
+    models: {
+      Product: { async findByPk(id) { return { id, active: true, salePrice: '100.00', costPrice: '80.00' }; } },
+      PosBusinessPolicy: { async findByPk() { return { minimumMarginPercent: '0' }; } }
+    }
+  });
+  const result = await service.simulatePriceChange({
+    productId,
+    unitPrice: '90.00',
+    expectedMonthlyUnits: 100,
+    priceElasticity: -1
+  });
+
+  assert.equal(result.currentScenario.expectedMonthlyUnits, 100);
+  assert.equal(result.proposedScenario.expectedMonthlyUnits, 111.11);
+  assert.equal(result.currentScenario.revenue, '10000.00');
+  assert.equal(result.proposedScenario.revenue, '10000.00');
+  assert.equal(result.currentScenario.grossProfit, '2000.00');
+  assert.equal(result.proposedScenario.grossProfit, '1111.11');
+});
+
 test('price rule validation rejects invalid date windows', () => {
   const valid = {
     productId,
@@ -551,4 +904,95 @@ test('price rule validation rejects invalid date windows', () => {
     ...valid,
     effectiveFrom: '2026-06-01'
   }).error);
+});
+
+test('price rule validation accepts customer contracts and positive minimum quantities', () => {
+  const valid = {
+    productId,
+    customerId: userId,
+    channel: 'in_store',
+    unitPrice: '90.00',
+    minimumQuantity: 12,
+    effectiveFrom: '2026-05-01'
+  };
+  assert.equal(requestSchemas.posPriceRuleCreate.validate(valid).error, undefined);
+  assert.equal(requestSchemas.posPriceRuleCreate.validate({
+    ...valid,
+    minimumQuantity: 0
+  }).error?.details[0].path[0], 'minimumQuantity');
+});
+
+test('new promotions default to exclusive stacking', () => {
+  const result = requestSchemas.posPromotionCreate.validate({
+    name: 'Weekend coupon',
+    promotionType: 'amount',
+    value: '1000',
+    startsAt: '2026-12-01T00:00:00.000Z',
+    endsAt: '2026-12-31T23:59:59.000Z'
+  });
+
+  assert.equal(result.error, undefined);
+  assert.equal(result.value.stackable, false);
+});
+
+test('bundle promotions require a product composition and cannot stack or use a coupon code', () => {
+  const base = {
+    name: 'Coffee and tea bundle',
+    promotionType: 'bundle_amount',
+    value: '1500',
+    bundleItems: [{ productId, quantity: 2 }, {
+      productId: '00000000-0000-4000-8000-000000000003',
+      quantity: 1
+    }],
+    startsAt: '2026-12-01T00:00:00.000Z',
+    endsAt: '2026-12-31T23:59:59.000Z'
+  };
+
+  assert.equal(requestSchemas.posPromotionCreate.validate(base).error, undefined);
+  assert.ok(requestSchemas.posPromotionCreate.validate({ ...base, stackable: true }).error);
+  assert.ok(requestSchemas.posPromotionCreate.validate({ ...base, code: 'BUNDLE' }).error);
+  assert.ok(requestSchemas.posPromotionCreate.validate({ ...base, bundleItems: [] }).error);
+});
+
+test('gift-card checkout supports split tender but rejects asynchronous or offline tenders', () => {
+  const base = {
+    items: [{ productId, quantity: 1 }],
+    discount: { type: 'amount', value: '0' },
+    amountPaid: '50.00',
+    paymentMethod: 'cash',
+    giftCardCode: 'A'.repeat(40)
+  };
+  assert.equal(requestSchemas.saleCreate.validate(base).error, undefined);
+  assert.ok(requestSchemas.saleCreate.validate({
+    ...base,
+    paymentMethod: 'bank_transfer'
+  }).error);
+  assert.ok(requestSchemas.saleCreate.validate({
+    ...base,
+    channel: 'online'
+  }).error);
+  assert.ok(requestSchemas.saleCreate.validate({
+    ...base,
+    giftCardCode: undefined,
+    paymentMethod: 'gift_card',
+    amountPaid: '0'
+  }).error);
+  assert.equal(requestSchemas.saleCreate.validate({
+    ...base,
+    paymentMethod: 'gift_card',
+    amountPaid: '0'
+  }).error, undefined);
+});
+
+test('QRIS and EDC gift-card issuance requires explicit payment confirmation', () => {
+  const base = { amount: '10000', paymentMethod: 'qris' };
+  assert.ok(requestSchemas.posGiftCardCreate.validate(base).error);
+  assert.equal(requestSchemas.posGiftCardCreate.validate({
+    ...base,
+    paymentConfirmed: true
+  }).error, undefined);
+  assert.equal(requestSchemas.posGiftCardCreate.validate({
+    amount: '10000',
+    paymentMethod: 'cash'
+  }).error, undefined);
 });

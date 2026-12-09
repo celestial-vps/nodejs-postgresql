@@ -2,6 +2,8 @@ import Joi from 'joi';
 
 const text = (max) => Joi.string().trim().min(1).max(max)
   .pattern(/^[^\u0000-\u001f\u007f]+$/);
+const multilineText = (max) => Joi.string().trim().min(1).max(max)
+  .pattern(/^[^\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]+$/);
 
 const decimalString = ({ maximum = 99999999.99 } = {}) => Joi.any().custom((value, helpers) => {
   if (typeof value !== 'string' && typeof value !== 'number') return helpers.error('any.invalid');
@@ -68,6 +70,13 @@ export const requestSchemas = {
     email: Joi.string().trim().lowercase().email().max(254).required(),
     password: Joi.string().min(12).max(200).required()
   }),
+  customerRegister: Joi.object({
+    name: text(160).required(),
+    email: Joi.string().trim().lowercase().email().max(254).required(),
+    password: Joi.string().min(12).max(200).required(),
+    phone: phoneNumber.allow(null),
+    address: optionalText(500).allow(null)
+  }),
 
   userCreate: Joi.object({
     name: text(120).required(),
@@ -77,6 +86,7 @@ export const requestSchemas = {
     employeeCode: optionalText(40).allow(null),
     territory: optionalText(160).allow(null),
     commissionRate: decimalString({ maximum: 100 }).allow(null),
+    branchIds: Joi.array().items(uuid).unique().min(1),
     role: roleCode.required(),
     active: Joi.boolean().default(true)
   }),
@@ -88,9 +98,54 @@ export const requestSchemas = {
     employeeCode: optionalText(40).allow(null),
     territory: optionalText(160).allow(null),
     commissionRate: decimalString({ maximum: 100 }).allow(null),
+    branchIds: Joi.array().items(uuid).unique().min(1),
     role: roleCode,
     active: Joi.boolean()
   }).min(1),
+  userResetAccess: Joi.object({
+    password: Joi.string().min(12).max(200).required(),
+    restoreAccount: Joi.boolean().default(false)
+  }),
+  branchCreate: Joi.object({
+    code: text(40).pattern(/^[A-Za-z0-9][A-Za-z0-9_-]{1,39}$/).required(),
+    name: text(160).required(),
+    address: optionalText(500).allow(null),
+    phone: phoneNumber.allow(null),
+    timezone: Joi.string().trim().min(1).max(80).default('Asia/Jakarta').custom((value, helpers) => {
+      try {
+        new Intl.DateTimeFormat('en-US', { timeZone: value });
+        return value;
+      } catch {
+        return helpers.error('string.timezone');
+      }
+    }).messages({ 'string.timezone': '"timezone" must be a valid IANA timezone' })
+  }),
+  branchUpdate: Joi.object({
+    code: text(40).pattern(/^[A-Za-z0-9][A-Za-z0-9_-]{1,39}$/),
+    name: text(160),
+    address: optionalText(500).allow(null),
+    phone: phoneNumber.allow(null),
+    timezone: Joi.string().trim().min(1).max(80).custom((value, helpers) => {
+      try {
+        new Intl.DateTimeFormat('en-US', { timeZone: value });
+        return value;
+      } catch {
+        return helpers.error('string.timezone');
+      }
+    }).messages({ 'string.timezone': '"timezone" must be a valid IANA timezone' }),
+    active: Joi.boolean()
+  }).min(1),
+  branchBudgetCreate: Joi.object({
+    branchId: uuid.required(),
+    month: Joi.string().pattern(/^\d{4}-(0[1-9]|1[0-2])$/).required(),
+    category: Joi.string().valid('rent', 'utilities', 'maintenance', 'supplies', 'logistics', 'marketing', 'other').required(),
+    budgetAmount: decimalString().required(),
+    notes: Joi.string().trim().max(1000).allow(null, '')
+  }),
+  branchBudgetQuery: Joi.object({
+    month: Joi.string().pattern(/^\d{4}-(0[1-9]|1[0-2])$/).required(),
+    branchId: uuid.optional()
+  }),
   userList: Joi.object({
     page: Joi.number().integer().min(1).max(1000000).default(1),
     limit: Joi.number().integer().min(1).max(100).default(20),
@@ -174,7 +229,7 @@ export const requestSchemas = {
   inventoryReservationList: Joi.object({
     page: Joi.number().integer().min(1).max(1000000).default(1),
     limit: Joi.number().integer().min(1).max(100).default(20),
-    status: Joi.string().valid('all', 'reserved', 'backordered', 'released', 'checkout', 'fulfilled').default('all')
+    status: Joi.string().valid('all', 'reserved', 'backordered', 'released', 'expired', 'checkout', 'fulfilled').default('all')
   }),
   inventoryReservationCreate: Joi.object({
     itemType: Joi.string().valid('product', 'raw-material').required(),
@@ -207,7 +262,23 @@ export const requestSchemas = {
     warehouseId: uuid.required(),
     parentLocationId: uuid.optional(),
     code: Joi.string().trim().uppercase().pattern(/^[A-Z0-9_-]{2,40}$/).required(),
-    name: text(160).required()
+    name: text(160).required(),
+    capacityQuantity: decimalString().optional(),
+    capacityAlertThreshold: Joi.number().min(1).max(100).default(90)
+  }),
+  inventoryCapacityUpdate: Joi.object({
+    capacityQuantity: decimalString().allow(null).optional(),
+    capacityAlertThreshold: Joi.number().min(1).max(100).optional()
+  }).min(1),
+  inventoryCapacityQuery: Joi.object({
+    warehouseId: uuid.optional(),
+    page: Joi.number().integer().min(1).max(1000000).default(1),
+    limit: Joi.number().integer().min(1).max(100).default(50)
+  }),
+  inventoryReplenishmentQuery: Joi.object({
+    page: Joi.number().integer().min(1).max(1000000).default(1),
+    limit: Joi.number().integer().min(1).max(100).default(50),
+    minimumQuantity: Joi.number().min(0).max(999999999).default(0)
   }),
   inventoryPutawayList: Joi.object({
     page: Joi.number().integer().min(1).max(1000000).default(1),
@@ -242,13 +313,15 @@ export const requestSchemas = {
   inventoryWarehouseCreate: Joi.object({
     code: Joi.string().trim().uppercase().pattern(/^[A-Z0-9_-]{2,40}$/).required(),
     name: text(160).required(),
-    locationName: text(160).optional()
+    locationName: text(160).optional(),
+    branchId: uuid.optional()
   }),
   inventoryLocationCreate: Joi.object({
     code: Joi.string().trim().uppercase().pattern(/^[A-Z0-9_-]{2,40}$/).required(),
     name: text(160).required()
   }),
   inventoryReceipt: Joi.object({
+    idempotencyKey: uuid.optional(),
     locationId: uuid.optional(),
     reference: optionalText(120),
     notes: Joi.string().trim().max(500).allow(null),
@@ -297,6 +370,7 @@ export const requestSchemas = {
     id: uuid.required()
   }),
   inventoryStocktakeCreate: Joi.object({
+    idempotencyKey: uuid.optional(),
     locationId: uuid.required(),
     cycleCountTaskId: uuid.optional(),
     countDate: isoDate.required(),
@@ -321,6 +395,73 @@ export const requestSchemas = {
     search: Joi.string().trim().max(120).allow('').default(''),
     type: Joi.string().valid('all', 'lot', 'serial').default('all')
   }),
+  inventoryPurchasePriceVarianceQuery: Joi.object({
+    from: isoDate.required(),
+    to: isoDate.required(),
+    vendorId: uuid.allow(null),
+    page: Joi.number().integer().min(1).max(1000000).default(1),
+    limit: Joi.number().integer().min(1).max(100).default(50)
+  }).custom((value, helpers) => value.from > value.to
+    ? helpers.error('date.range')
+    : value
+  ).messages({ 'date.range': '"from" must be on or before "to"' }),
+  supplierContractList: Joi.object({
+    page: Joi.number().integer().min(1).max(1000000).default(1),
+    limit: Joi.number().integer().min(1).max(100).default(20),
+    status: Joi.string().valid('all', 'draft', 'active', 'cancelled').default('all'),
+    vendorId: uuid.optional()
+  }),
+  supplierContractCreate: Joi.object({
+    vendorId: uuid.required(),
+    contractNumber: text(80).required(),
+    title: text(160).required(),
+    startDate: isoDate.required(),
+    endDate: isoDate.required(),
+    paymentTermDays: Joi.number().integer().min(0).max(365).default(0),
+    notes: Joi.string().trim().max(1000).allow(null, ''),
+    items: Joi.array().items(Joi.object({
+      itemType: Joi.string().valid('product', 'raw-material').required(),
+      itemId: uuid.required(),
+      unitCost: decimalString().required()
+    })).min(1).max(500).required().custom((items, helpers) => {
+      const keys = items.map((item) => `${item.itemType}:${item.itemId}`);
+      return new Set(keys).size === keys.length ? items : helpers.error('array.unique');
+    })
+  }).custom((value, helpers) => value.startDate > value.endDate
+    ? helpers.error('date.range')
+    : value
+  ).messages({ 'date.range': '"startDate" must be on or before "endDate"' }),
+  supplierContractStatus: Joi.object({
+    status: Joi.string().valid('active', 'cancelled').required()
+  }),
+  supplierPortalList: Joi.object({
+    page: Joi.number().integer().min(1).max(1000000).default(1),
+    limit: Joi.number().integer().min(1).max(100).default(20)
+  }),
+  supplierPortalPurchaseOrderParams: Joi.object({
+    purchaseOrderId: uuid.required()
+  }),
+  supplierPortalResponseCreate: Joi.object({
+    status: Joi.string().valid('accepted', 'rejected').required(),
+    expectedArrivalDate: isoDate.optional(),
+    asnNumber: text(120).optional(),
+    asnItems: Joi.array().items(Joi.object({
+      purchaseOrderLineId: uuid.required(),
+      quantity: quantityString.required()
+    })).min(1).max(500).unique('purchaseOrderLineId').optional(),
+    note: Joi.string().trim().max(1000).allow(null, '')
+  }).custom((value, helpers) => {
+    if ((value.asnNumber && !value.asnItems) || (!value.asnNumber && value.asnItems) ||
+        (value.status === 'rejected' &&
+          (value.asnNumber || value.asnItems || value.expectedArrivalDate ||
+            (value.note ?? '').trim().length < 3))) {
+      return helpers.error('any.invalid');
+    }
+    return value;
+  }).messages({ 'any.invalid': 'ASN harus menyertakan nomor dan baris barang, dan penolakan tidak boleh menyertakan jadwal atau ASN' }),
+  supplierPortalAccess: Joi.object({
+    userId: uuid.allow(null).required()
+  }),
   inventoryPurchaseOrderCreate: Joi.object({
     vendorId: uuid.required(),
     warehouseId: uuid.required(),
@@ -342,9 +483,11 @@ export const requestSchemas = {
     : value
   ).messages({ 'date.range': '"expectedDate" must be on or after "orderDate"' }),
   inventoryPurchaseOrderReceive: Joi.object({
+    idempotencyKey: uuid.optional(),
     locationId: uuid.optional(),
     invoiceNumber: optionalText(120),
     receivedDate: isoDate.optional(),
+    dueDate: isoDate.optional(),
     landedCostAmount: decimalString().default('0'),
     notes: Joi.string().trim().max(500).allow(null),
     lines: Joi.array().items(Joi.object({
@@ -449,15 +592,23 @@ export const requestSchemas = {
       return helpers.error('any.invalid');
     }
     return value;
-  }).messages({ 'any.invalid': 'Fulfillment destination and pickup window are invalid' }),
+  }).messages({ 'any.invalid': 'Sale payment and fulfillment details are invalid' }),
   inventoryFulfillmentStatus: Joi.object({
     status: Joi.string().valid('picking', 'packed', 'ready', 'shipped', 'delivered', 'collected', 'cancelled').required(),
     carrier: optionalText(120),
     trackingNumber: optionalText(160)
   }),
+  inventoryFulfillmentShipmentCreate: Joi.object({
+    carrier: text(120).required(),
+    trackingNumber: text(160).required(),
+    items: Joi.array().items(Joi.object({
+      saleItemId: uuid.required(),
+      quantity: quantityString.required()
+    })).min(1).max(100).unique('saleItemId').required()
+  }),
   salesReturnCreate: Joi.object({
     reason: text(500).required(),
-    refundPaymentMethod: Joi.string().valid('cash', 'bank_transfer', 'card').optional(),
+    refundPaymentMethod: Joi.string().valid('cash', 'bank_transfer', 'card', 'qris', 'edc', 'store_credit').optional(),
     items: Joi.array().items(Joi.object({
       saleItemId: uuid.required(),
       quantity: Joi.number().integer().min(1).max(100000).required(),
@@ -465,12 +616,103 @@ export const requestSchemas = {
       serialNumbers: Joi.array().items(text(160)).unique().max(1000).optional()
     })).min(1).max(100).unique('saleItemId').required()
   }),
+  salesExchangeCreate: Joi.object({
+    return: Joi.object({
+      reason: text(500).required(),
+      items: Joi.array().items(Joi.object({
+        saleItemId: uuid.required(),
+        quantity: Joi.number().integer().min(1).max(100000).required(),
+        restock: Joi.boolean().required(),
+        serialNumbers: Joi.array().items(text(160)).unique().max(1000).optional()
+      })).min(1).max(100).unique('saleItemId').required()
+    }).required(),
+    replacement: Joi.object({
+      items: Joi.array().items(Joi.object({
+        productId: uuid.required(),
+        quantity: Joi.number().integer().min(1).max(100000).required(),
+        serialNumbers: Joi.array().items(text(160)).unique().max(100000),
+        reservationId: uuid.optional()
+      })).min(1).max(100).unique('productId').required(),
+      warehouseId: uuid.optional(),
+      discount: Joi.object({
+        type: Joi.string().valid('percent', 'amount').required(),
+        value: decimalString().required()
+      }).default({ type: 'amount', value: '0' }),
+      amountPaid: decimalString().default('0'),
+      paymentMethod: Joi.string().valid('cash', 'bank_transfer', 'card', 'qris', 'edc').default('cash'),
+      storeCreditAmount: decimalString().default('0'),
+      cashierShiftId: uuid.optional(),
+      couponCode: Joi.string().trim().uppercase().max(40).pattern(/^[A-Z0-9_-]+$/).optional(),
+      loyaltyPoints: Joi.number().integer().min(0).max(10000000).default(0),
+      applyOffers: Joi.boolean().default(true)
+    }).required()
+  }),
+  saleVoidRequestCreate: Joi.object({
+    reason: text(500).required()
+  }),
+  saleVoidRequestList: Joi.object({
+    page: Joi.number().integer().min(1).max(1000000).default(1),
+    limit: Joi.number().integer().min(1).max(100).default(20),
+    status: Joi.string().valid('all', 'pending', 'approved', 'rejected').default('pending')
+  }),
+  saleVoidRequestParams: Joi.object({ id: uuid.required() }),
+  saleVoidDecision: Joi.object({
+    status: Joi.string().valid('approved', 'rejected').required(),
+    decisionNote: text(500).required()
+  }),
+  posTransactionAnomalyList: Joi.object({
+    page: Joi.number().integer().min(1).max(1000000).default(1),
+    limit: Joi.number().integer().min(1).max(100).default(20),
+    status: Joi.string().valid('all', 'open', 'reviewed').default('open')
+  }),
+  posTransactionAnomalyReview: Joi.object({
+    eventType: Joi.string().valid('refund', 'void', 'discount').required(),
+    eventId: uuid.required(),
+    status: Joi.string().valid('open', 'reviewed').required(),
+    note: text(1000).required()
+  }),
   salesReturnList: Joi.object({
     page: Joi.number().integer().min(1).max(1000000).default(1),
     limit: Joi.number().integer().min(1).max(100).default(20),
     search: Joi.string().trim().max(120).allow('').default('')
   }),
   salesReturnParams: Joi.object({ saleId: uuid.required() }),
+  customerReturnRequestCreate: Joi.object({
+    reason: text(500).required(),
+    refundPaymentMethod: Joi.string().valid('cash', 'bank_transfer', 'card', 'qris', 'edc', 'store_credit').optional(),
+    items: Joi.array().items(Joi.object({
+      saleItemId: uuid.required(),
+      quantity: Joi.number().integer().min(1).max(100000).required(),
+      restock: Joi.boolean().required(),
+      serialNumbers: Joi.array().items(text(160)).unique().max(1000).optional()
+    })).min(1).max(100).unique('saleItemId').required()
+  }),
+  customerReturnRequestList: Joi.object({
+    page: Joi.number().integer().min(1).max(1000000).default(1),
+    limit: Joi.number().integer().min(1).max(100).default(20),
+    status: Joi.string().valid('all', 'pending', 'approved', 'rejected').default('all')
+  }),
+  customerReturnRequestParams: Joi.object({ requestId: uuid.required() }),
+  customerReturnRequestReview: Joi.object({
+    status: Joi.string().valid('approved', 'rejected').required(),
+    decisionNote: optionalText(500).allow(null)
+  }),
+  warrantyClaimCreate: Joi.object({
+    saleId: uuid.required(),
+    saleItemId: uuid.required(),
+    quantity: Joi.number().integer().min(1).max(100000).required(),
+    issueDescription: text(2000).required()
+  }),
+  warrantyClaimList: Joi.object({
+    page: Joi.number().integer().min(1).max(1000000).default(1),
+    limit: Joi.number().integer().min(1).max(100).default(20),
+    status: Joi.string().valid('all', 'submitted', 'inspection', 'repairing', 'ready', 'completed', 'rejected').default('all')
+  }),
+  warrantyClaimParams: Joi.object({ claimId: uuid.required() }),
+  warrantyClaimUpdate: Joi.object({
+    status: Joi.string().valid('inspection', 'repairing', 'ready', 'completed', 'rejected').required(),
+    resolutionNotes: optionalText(1000).allow(null)
+  }),
   salesmanCreate: Joi.object({
     name: text(120).required(),
     email: Joi.string().trim().lowercase().email().max(254).required(),
@@ -479,6 +721,7 @@ export const requestSchemas = {
     employeeCode: optionalText(40).allow(null),
     territory: optionalText(160),
     commissionRate: decimalString({ maximum: 100 }).allow(null),
+    branchIds: Joi.array().items(uuid).unique().min(1),
     role: Joi.string().valid('salesman').optional(),
     active: Joi.boolean().default(true)
   }),
@@ -489,6 +732,7 @@ export const requestSchemas = {
     employeeCode: optionalText(40).allow(null),
     territory: optionalText(160).allow(null),
     commissionRate: decimalString({ maximum: 100 }).allow(null),
+    branchIds: Joi.array().items(uuid).unique().min(1),
     active: Joi.boolean()
   }).min(1),
 
@@ -498,6 +742,8 @@ export const requestSchemas = {
     customerCode: Joi.string().trim().uppercase().max(40).allow('', null),
     customerType: Joi.string().valid('individual', 'business').allow(null),
     companyName: optionalText(160),
+    creditLimit: decimalString().allow(null),
+    creditTermDays: Joi.number().integer().min(0).max(365),
     latitude: Joi.number().min(-90).max(90).allow(null),
     longitude: Joi.number().min(-180).max(180).allow(null),
     salesmanId: uuid.required(), active: Joi.boolean().default(true)
@@ -508,10 +754,21 @@ export const requestSchemas = {
     customerCode: Joi.string().trim().uppercase().max(40).allow('', null),
     customerType: Joi.string().valid('individual', 'business').allow(null),
     companyName: optionalText(160).allow(null),
+    creditLimit: decimalString().allow(null),
+    creditTermDays: Joi.number().integer().min(0).max(365),
     latitude: Joi.number().min(-90).max(90).allow(null),
     longitude: Joi.number().min(-180).max(180).allow(null),
     salesmanId: uuid, active: Joi.boolean()
   }).min(1),
+  customerOrderScheduleCreate: Joi.object({
+    saleId: uuid.required(),
+    name: text(120).required(),
+    frequency: Joi.string().valid('weekly', 'monthly').required(),
+    intervalCount: Joi.number().integer().min(1).max(12).required()
+  }),
+  customerOrderScheduleUpdate: Joi.object({
+    active: Joi.boolean().required()
+  }),
   vendorCreate: Joi.object({
     name: text(160).required(), phone: phoneNumber.allow(null), email: Joi.string().trim().lowercase().email().max(254).allow(null),
     address: optionalText(500), notes: Joi.string().trim().max(4000).allow(null), active: Joi.boolean().default(true)
@@ -532,6 +789,14 @@ export const requestSchemas = {
     reorderLevel: Joi.number().min(0).max(999999999.999).precision(3), unitCost: decimalString(),
     storageLocation: optionalText(160).allow(null), preferredVendorId: uuid.allow(null), active: Joi.boolean()
   }).min(1),
+  supplierCostChangeRequest: Joi.object({
+    proposedUnitCost: decimalString().required(),
+    reason: text(1000).required()
+  }),
+  supplierCostChangeReview: Joi.object({
+    decision: Joi.string().valid('approved', 'rejected').required(),
+    reviewNote: Joi.string().trim().max(1000).allow(null, '')
+  }),
   purchaseCreate: Joi.object({
     vendorId: uuid.required(), purchaseDate: isoDate.required(), invoiceNumber: optionalText(120),
     notes: Joi.string().trim().max(4000).allow(null),
@@ -578,14 +843,14 @@ export const requestSchemas = {
     direction: Joi.string().valid('receipt', 'payment').required(),
     counterpartAccountId: uuid.required(),
     amount: positiveAmount.required(),
-    paymentMethod: Joi.string().valid('cash', 'bank_transfer', 'card').required()
+    paymentMethod: Joi.string().valid('cash', 'bank_transfer', 'card', 'qris', 'edc').required()
   }),
   accountingExpense: Joi.object({
     entryDate: isoDate.required(),
     description: text(500).required(),
     accountId: uuid.optional(),
     amount: positiveAmount.required(),
-    paymentMethod: Joi.string().valid('cash', 'bank_transfer', 'card').required()
+    paymentMethod: Joi.string().valid('cash', 'bank_transfer', 'card', 'qris', 'edc').required()
   }),
   accountingOpenItemCreate: Joi.object({
     customerId: uuid.required(),
@@ -602,10 +867,23 @@ export const requestSchemas = {
   accountingOpenItemPayment: Joi.object({
     paidAt: isoDate.required(),
     amount: positiveAmount.required(),
-    paymentMethod: Joi.string().valid('cash', 'bank_transfer', 'card').required()
+    paymentMethod: Joi.string().valid('cash', 'bank_transfer', 'card', 'qris', 'edc').required()
   }),
-  accountingPartyKind: Joi.string().valid('customer', 'vendor'),
-  accountingOpenItemKind: Joi.string().valid('receivable', 'payable'),
+  accountingReceivableFollowUp: Joi.object({
+    contactMethod: Joi.string().valid('phone', 'email', 'whatsapp', 'in_person', 'other').required(),
+    note: text(1000).required(),
+    contactedAt: Joi.date().iso().optional(),
+    nextFollowUpAt: Joi.date().iso().allow(null).optional()
+  }),
+  accountingReceivableAging: Joi.object({
+    asOf: isoDate.optional()
+  }),
+  accountingPartyKind: Joi.object({
+    kind: Joi.string().valid('customer', 'vendor').required()
+  }),
+  accountingOpenItemKind: Joi.object({
+    kind: Joi.string().valid('receivable', 'payable').required()
+  }),
   accountingAssetSchedule: Joi.object({
     residualValue: decimalString().required(),
     usefulLifeMonths: Joi.number().integer().min(1).max(1200).required(),
@@ -613,7 +891,7 @@ export const requestSchemas = {
   }),
   accountingAssetAcquisition: Joi.object({
     entryDate: isoDate.required(),
-    paymentMethod: Joi.string().valid('cash', 'bank_transfer', 'card').required()
+    paymentMethod: Joi.string().valid('cash', 'bank_transfer', 'card', 'qris', 'edc').required()
   }),
   accountingAssetDepreciation: Joi.object({
     periodDate: isoDate.required()
@@ -631,11 +909,15 @@ export const requestSchemas = {
     depreciationExpense: Joi.string().trim().uppercase().pattern(/^[A-Z0-9._-]{2,20}$/),
     accumulatedDepreciation: Joi.string().trim().uppercase().pattern(/^[A-Z0-9._-]{2,20}$/),
     retainedEarnings: Joi.string().trim().uppercase().pattern(/^[A-Z0-9._-]{2,20}$/),
+    giftCardsLiability: Joi.string().trim().uppercase().pattern(/^[A-Z0-9._-]{2,20}$/),
+    customerStoreCreditLiability: Joi.string().trim().uppercase().pattern(/^[A-Z0-9._-]{2,20}$/),
     taxRate: decimalString({ maximum: 100 }),
     paymentMethods: Joi.object({
       cash: Joi.string().trim().uppercase().pattern(/^[A-Z0-9._-]{2,20}$/).required(),
       bank_transfer: Joi.string().trim().uppercase().pattern(/^[A-Z0-9._-]{2,20}$/).required(),
-      card: Joi.string().trim().uppercase().pattern(/^[A-Z0-9._-]{2,20}$/).required()
+      card: Joi.string().trim().uppercase().pattern(/^[A-Z0-9._-]{2,20}$/).required(),
+      qris: Joi.string().trim().uppercase().pattern(/^[A-Z0-9._-]{2,20}$/),
+      edc: Joi.string().trim().uppercase().pattern(/^[A-Z0-9._-]{2,20}$/)
     })
   }).min(1),
   accountingPeriodClose: Joi.object({
@@ -645,6 +927,25 @@ export const requestSchemas = {
     ? helpers.error('date.range')
     : value
   ).messages({ 'date.range': '"startDate" must be on or before "endDate"' }),
+  accountingPeriodReopen: Joi.object({
+    reason: text(500).required()
+  }),
+  accountingCashForecastQuery: Joi.object({
+    asOf: isoDate.optional(),
+    horizonDays: Joi.number().integer().min(7).max(365).default(90)
+  }),
+  accountingFinancialScenarioQuery: Joi.object({
+    asOf: isoDate.optional(),
+    horizonDays: Joi.number().integer().min(7).max(365).default(90),
+    salesChangePercent: Joi.number().min(-100).max(500).default(0),
+    priceChangePercent: Joi.number().min(-100).max(500).default(0),
+    expenseChangePercent: Joi.number().min(-100).max(500).default(0)
+  }),
+  customerRfmQuery: Joi.object({
+    asOf: isoDate.optional(),
+    page: Joi.number().integer().min(1).max(1000000).default(1),
+    limit: Joi.number().integer().min(1).max(100).default(100)
+  }),
   accountingRange: Joi.object({
     from: isoDate.required(),
     to: isoDate.required()
@@ -678,18 +979,179 @@ export const requestSchemas = {
     warrantyUntil: isoDate.allow(null), lastMaintenanceDate: isoDate.allow(null), nextMaintenanceDate: isoDate.allow(null),
     notes: Joi.string().trim().max(4000).allow(null), active: Joi.boolean()
   }).min(1),
+  storeOperationsList: Joi.object({
+    warehouseId: uuid.optional(),
+    page: Joi.number().integer().min(1).max(1000000).default(1),
+    limit: Joi.number().integer().min(1).max(100).default(20)
+  }),
+  branchOperatingCostCreate: Joi.object({
+    branchId: uuid.required(),
+    category: Joi.string().valid('rent', 'utilities', 'maintenance', 'supplies', 'logistics', 'marketing', 'other').required(),
+    description: text(300).required(),
+    amount: Joi.number().positive().precision(2).max(999999999999).required(),
+    expenseDate: isoDate.required(),
+    reference: optionalText(120).allow(null),
+    notes: Joi.string().trim().max(1000).allow(null, '')
+  }),
+  branchOperatingCostList: Joi.object({
+    page: Joi.number().integer().min(1).max(1000000).default(1),
+    limit: Joi.number().integer().min(1).max(100).default(20),
+    branchId: uuid.optional(),
+    category: Joi.string().valid('all', 'rent', 'utilities', 'maintenance', 'supplies', 'logistics', 'marketing', 'other').default('all'),
+    from: isoDate.optional(),
+    to: isoDate.optional()
+  }).custom((value, helpers) => value.from && value.to && value.from > value.to
+    ? helpers.error('date.range')
+    : value
+  ).messages({ 'date.range': '"from" must be on or before "to"' }),
+  branchOperatingCostTrends: Joi.object({
+    branchId: uuid.optional(),
+    from: isoDate.required(),
+    to: isoDate.required()
+  }).custom((value, helpers) => value.from > value.to
+    ? helpers.error('date.range')
+    : value
+  ).messages({ 'date.range': '"from" must be on or before "to"' }),
+  storeOperationsChecklistQuery: Joi.object({
+    warehouseId: uuid.required(),
+    periodType: Joi.string().valid('day', 'month').required(),
+    periodStart: isoDate.required()
+  }),
+  storeOperationsChecklistSave: Joi.object({
+    warehouseId: uuid.required(),
+    periodType: Joi.string().valid('day', 'month').required(),
+    periodStart: isoDate.required(),
+    periodEnd: isoDate.required(),
+    checks: Joi.object({
+      cashReviewed: Joi.boolean().required(),
+      stockReviewed: Joi.boolean().required(),
+      purchasesReviewed: Joi.boolean().required(),
+      journalsReviewed: Joi.boolean().required()
+    }).required(),
+    notes: Joi.string().trim().max(4000).allow('', null)
+  }).custom((value, helpers) => {
+    if (value.periodStart > value.periodEnd) return helpers.error('date.range');
+    if (value.periodType === 'day' && value.periodStart !== value.periodEnd) {
+      return helpers.error('any.invalid');
+    }
+    if (value.periodType === 'month') {
+      const start = new Date(`${value.periodStart}T00:00:00.000Z`);
+      const end = new Date(`${value.periodEnd}T00:00:00.000Z`);
+      const lastDay = new Date(Date.UTC(start.getUTCFullYear(), start.getUTCMonth() + 1, 0))
+        .toISOString().slice(0, 10);
+      if (start.getUTCDate() !== 1 || value.periodEnd !== lastDay || start.getUTCMonth() !== end.getUTCMonth()) {
+        return helpers.error('any.invalid');
+      }
+    }
+    return value;
+  }).messages({
+    'date.range': '"periodStart" must be on or before "periodEnd"',
+    'any.invalid': 'Period dates must represent one day or one complete calendar month'
+  }),
+  storeBranchTaskCreate: Joi.object({
+    warehouseId: uuid.required(),
+    title: text(160).required(),
+    description: Joi.string().trim().max(4000).allow('', null),
+    assignedTo: uuid.allow(null),
+    dueAt: Joi.date().iso().allow(null),
+    evidenceUrl: Joi.string().uri({ scheme: ['http', 'https'] }).max(1000).allow('', null)
+  }),
+  storeBranchTaskUpdate: Joi.object({
+    status: Joi.string().valid('open', 'in_progress', 'completed').required(),
+    completionNote: Joi.string().trim().max(4000).allow('', null),
+    evidenceUrl: Joi.string().uri({ scheme: ['http', 'https'] }).max(1000).allow('', null)
+  }).custom((value, helpers) => value.status === 'completed' && !value.completionNote?.trim()
+    ? helpers.error('any.required')
+    : value
+  ).messages({ 'any.required': '"completionNote" is required when completing a task' }),
+  storeIncidentCreate: Joi.object({
+    warehouseId: uuid.required(),
+    category: Joi.string().valid('loss', 'damage', 'customer', 'safety', 'equipment', 'security', 'other').required(),
+    severity: Joi.string().valid('low', 'medium', 'high', 'critical').default('medium'),
+    title: text(160).required(),
+    description: text(4000).required(),
+    occurredAt: Joi.date().iso().required(),
+    assignedTo: uuid.allow(null),
+    evidenceUrl: Joi.string().uri({ scheme: ['http', 'https'] }).max(1000).allow('', null)
+  }),
+  storeIncidentResolve: Joi.object({
+    resolutionNote: text(4000).required()
+  }),
+  equipmentMaintenanceCreate: Joi.object({
+    equipmentId: uuid.required(),
+    warehouseId: uuid.required(),
+    serviceDate: isoDate.required(),
+    nextServiceDate: isoDate.allow(null),
+    maintenanceType: Joi.string().valid('scheduled', 'repair', 'inspection').required(),
+    serviceProvider: optionalText(160).allow(null),
+    cost: decimalString({ maximum: 9999999999.99 }).default('0'),
+    notes: Joi.string().trim().max(4000).allow('', null)
+  }),
+  storeWasteCreate: Joi.object({
+    warehouseId: uuid.required(),
+    category: Joi.string().valid('damaged', 'expired', 'packaging', 'other').required(),
+    itemName: text(160).required(),
+    quantity: quantityString.required(),
+    unit: text(30).required(),
+    estimatedCost: decimalString({ maximum: 9999999999.99 }).default('0'),
+    occurredAt: isoDate.required(),
+    notes: Joi.string().trim().max(4000).allow('', null)
+  }),
   reportRange: Joi.object({ from: isoDate.required(), to: isoDate.required() }).custom((value, helpers) =>
     value.from > value.to ? helpers.error('date.range') : value
   ).messages({ 'date.range': '"from" must be on or before "to"' }),
+  scheduledCustomReportCreate: Joi.object({
+    name: text(120).required(),
+    recipientEmail: Joi.string().trim().lowercase().email().max(254).required(),
+    reportTypes: Joi.array().items(Joi.string().valid(
+      'sales', 'purchases', 'profit_loss', 'raw_materials', 'equipment'
+    )).unique().min(1).max(5).required(),
+    frequency: Joi.string().valid('daily', 'weekly', 'monthly').required(),
+    sendHour: Joi.number().integer().min(0).max(23).required(),
+    sendMinute: Joi.number().integer().min(0).max(59).required(),
+    weekday: Joi.number().integer().min(0).max(6).optional(),
+    dayOfMonth: Joi.number().integer().min(1).max(28).optional(),
+    timezone: Joi.string().trim().min(1).max(80).default('Asia/Jakarta').custom((value, helpers) => {
+      try {
+        new Intl.DateTimeFormat('en-US', { timeZone: value });
+        return value;
+      } catch {
+        return helpers.error('any.invalid');
+      }
+    })
+  }).custom((value, helpers) => {
+    if (value.frequency === 'daily' && (value.weekday !== undefined || value.dayOfMonth !== undefined)) {
+      return helpers.error('any.invalid');
+    }
+    if (value.frequency === 'weekly' && (value.weekday === undefined || value.dayOfMonth !== undefined)) {
+      return helpers.error('any.invalid');
+    }
+    if (value.frequency === 'monthly' && (value.dayOfMonth === undefined || value.weekday !== undefined)) {
+      return helpers.error('any.invalid');
+    }
+    return value;
+  }).messages({ 'any.invalid': 'Schedule report frequency settings are invalid' }),
+  scheduledCustomReportList: Joi.object({
+    page: Joi.number().integer().min(1).max(1000000).default(1),
+    limit: Joi.number().integer().min(1).max(100).default(20)
+  }),
 
   userRoleCreate: Joi.object({
     code: roleCode.required(),
     name: text(100).required(),
+    permissions: Joi.array().items(Joi.string().valid(
+      'inventory.approvals.view',
+      'inventory.approvals.decide'
+    )).unique().max(2).default([]),
     active: Joi.boolean().default(true)
   }),
 
   userRoleUpdate: Joi.object({
     name: text(100),
+    permissions: Joi.array().items(Joi.string().valid(
+      'inventory.approvals.view',
+      'inventory.approvals.decide'
+    )).unique().max(2),
     active: Joi.boolean()
   }).min(1),
 
@@ -699,15 +1161,21 @@ export const requestSchemas = {
     barcode: optionalText(120),
     category: text(100).required(),
     categoryId: uuid.allow(null),
+    parentProductId: uuid.allow(null),
+    variantAttributes: Joi.object().pattern(/^[a-zA-Z0-9_-]{1,30}$/, text(80)).max(20).default({}),
     vendorId: uuid.allow(null),
     brand: optionalText(100),
     description: Joi.string().trim().max(4000).allow('', null),
+    warrantyDays: Joi.number().integer().min(0).max(3650).default(0),
     salePrice: decimalString().required(),
     costPrice: decimalString().required(),
     stock: Joi.number().integer().min(0).max(2147483647).default(0),
     minStock: Joi.number().integer().min(0).max(2147483647).default(0),
     unit: text(30).required(),
     active: Joi.boolean().default(true)
+  }),
+  productImportPreview: Joi.object({
+    skus: Joi.array().items(text(80)).min(1).max(1000).required()
   }),
 
   productUpdate: Joi.object({
@@ -716,9 +1184,12 @@ export const requestSchemas = {
     barcode: optionalText(120).allow(null),
     category: text(100),
     categoryId: uuid.allow(null),
+    parentProductId: uuid.allow(null),
+    variantAttributes: Joi.object().pattern(/^[a-zA-Z0-9_-]{1,30}$/, text(80)).max(20),
     vendorId: uuid.allow(null),
     brand: optionalText(100).allow(null),
     description: Joi.string().trim().max(4000).allow('', null),
+    warrantyDays: Joi.number().integer().min(0).max(3650),
     salePrice: decimalString(),
     costPrice: decimalString(),
     minStock: Joi.number().integer().min(0).max(2147483647),
@@ -773,8 +1244,26 @@ export const requestSchemas = {
       value: decimalString().required()
     }).default({ type: 'amount', value: '0' }),
     taxRate: decimalString({ maximum: 100 }).optional(),
-    amountPaid: decimalString().required(),
-    paymentMethod: Joi.string().valid('cash', 'bank_transfer', 'card').default('cash'),
+    amountPaid: Joi.when('channel', {
+      is: 'online',
+      then: Joi.forbidden(),
+      otherwise: Joi.when('paymentMethod', {
+        is: 'on_account',
+        then: Joi.any().valid(0, '0', '0.00').default('0'),
+        otherwise: Joi.when('paymentMethod', {
+          is: 'store_credit',
+          then: Joi.any().valid(0, '0', '0.00').default('0'),
+          otherwise: decimalString().required()
+        })
+      })
+    }),
+    paymentMethod: Joi.when('channel', {
+      is: 'online',
+      then: Joi.string().valid('bank_transfer', 'card').default('bank_transfer'),
+      otherwise: Joi.string().valid('cash', 'bank_transfer', 'card', 'qris', 'edc', 'gift_card', 'store_credit', 'on_account').default('cash')
+    }),
+    giftCardCode: Joi.string().trim().uppercase().length(40).pattern(/^[A-F0-9]{40}$/).optional(),
+    storeCreditAmount: decimalString().default('0'),
     customerId: uuid.optional(),
     cashierShiftId: uuid.optional(),
     couponCode: Joi.string().trim().uppercase().max(40).pattern(/^[A-Z0-9_-]+$/).optional(),
@@ -796,6 +1285,22 @@ export const requestSchemas = {
       .optional(),
     whatsappOptIn: Joi.boolean().default(false)
   }).custom((value, helpers) => {
+    if ((value.paymentMethod === 'gift_card' && (!value.giftCardCode || Number(value.amountPaid) !== 0 || Number(value.storeCreditAmount) > 0)) ||
+        (value.paymentMethod === 'store_credit' &&
+          (value.channel === 'online' || !value.customerId || value.giftCardCode || Number(value.amountPaid) !== 0)) ||
+        (value.paymentMethod === 'on_account' &&
+          (value.channel === 'online' || !value.customerId || value.giftCardCode || Number(value.storeCreditAmount) > 0 || Number(value.amountPaid) !== 0)) ||
+        (Number(value.storeCreditAmount) > 0 && (!value.customerId || value.channel === 'online')) ||
+        (value.giftCardCode && (
+          value.channel === 'online' ||
+          ['bank_transfer', 'card'].includes(value.paymentMethod)
+        ))) {
+      return helpers.error('any.invalid');
+    }
+    if (value.channel === 'online' &&
+        (!value.fulfillment || !['pickup', 'delivery'].includes(value.fulfillment.type))) {
+      return helpers.error('any.invalid');
+    }
     if (value.fulfillment?.type === 'delivery' && (!value.fulfillment.recipientName || !value.fulfillment.address)) {
       return helpers.error('any.invalid');
     }
@@ -807,7 +1312,7 @@ export const requestSchemas = {
       return helpers.error('any.invalid');
     }
     return value;
-  }).messages({ 'any.invalid': 'Fulfillment destination and pickup window are invalid' }),
+  }).messages({ 'any.invalid': 'Fulfillment destination, pickup window, or gift card tender is invalid' }),
 
   posShiftOpen: Joi.object({
     warehouseId: uuid.optional(),
@@ -822,27 +1327,62 @@ export const requestSchemas = {
     page: Joi.number().integer().min(1).max(1000000).default(1),
     limit: Joi.number().integer().min(1).max(100).default(20)
   }),
+  saleMineList: Joi.object({
+    page: Joi.number().integer().min(1).max(1000000).default(1),
+    limit: Joi.number().integer().min(1).max(100).default(20),
+    status: Joi.string().valid('waiting', 'done', 'failed', 'voided')
+  }),
+  posGiftCardCreate: Joi.object({
+    amount: positiveAmount.required(),
+    expiresAt: Joi.date().iso().greater('now').optional(),
+    customerId: uuid.optional(),
+    paymentMethod: Joi.string().valid('cash', 'qris', 'edc').required(),
+    paymentConfirmed: Joi.boolean().default(false)
+  }).custom((value, helpers) =>
+    ['qris', 'edc'].includes(value.paymentMethod) && !value.paymentConfirmed
+      ? helpers.error('any.invalid')
+      : value
+  ).messages({ 'any.invalid': 'Konfirmasikan pembayaran QRIS atau EDC sebelum menerbitkan gift card' }),
+  posGiftCardLookup: Joi.object({
+    code: Joi.string().trim().uppercase().length(40).pattern(/^[A-F0-9]{40}$/).required()
+  }),
+  posGiftCardList: Joi.object({
+    page: Joi.number().integer().min(1).max(1000000).default(1),
+    limit: Joi.number().integer().min(1).max(100).default(20)
+  }),
   posPromotionCreate: Joi.object({
     name: text(120).required(),
     code: Joi.string().trim().uppercase().max(40).pattern(/^[A-Z0-9_-]+$/).allow(null, ''),
-    promotionType: Joi.string().valid('percent', 'amount', 'fixed_price').required(),
+    promotionType: Joi.string().valid('percent', 'amount', 'fixed_price', 'bundle_amount').required(),
     value: decimalString({ maximum: 99999999.99 }).required(),
     productId: uuid.when('promotionType', { is: 'fixed_price', then: Joi.required(), otherwise: Joi.optional() }),
+    bundleItems: Joi.array().items(Joi.object({
+      productId: uuid.required(),
+      quantity: Joi.number().integer().min(1).max(100000).required()
+    }).required()).min(1).max(20).unique('productId').when('promotionType', {
+      is: 'bundle_amount',
+      then: Joi.required(),
+      otherwise: Joi.forbidden()
+    }),
     minimumSubtotal: decimalString({ maximum: 999999999.99 }).default('0'),
+    stackable: Joi.boolean().default(false),
     startsAt: Joi.date().iso().required(),
     endsAt: Joi.date().iso().greater(Joi.ref('startsAt')).required(),
     maxRedemptions: Joi.number().integer().min(1).max(10000000).allow(null),
     active: Joi.boolean().default(true)
-  }).custom((value, helpers) => value.promotionType === 'percent' && Number(value.value) > 100
-    ? helpers.error('any.invalid')
-    : value
-  ).messages({ 'any.invalid': 'Promotion percent cannot exceed 100' }),
+  }).custom((value, helpers) => (
+    (value.promotionType === 'percent' && Number(value.value) > 100) ||
+    (value.promotionType === 'bundle_amount' && (value.stackable || value.code))
+      ? helpers.error('any.invalid')
+      : value
+  )).messages({ 'any.invalid': 'Promotion percent cannot exceed 100; bundles cannot stack or use coupon codes' }),
   posBusinessPolicyUpdate: Joi.object({
     currencyPerPoint: positiveAmount.required(),
     spendPerEarnedPoint: positiveAmount.required(),
     silverTierPoints: Joi.number().integer().min(1).max(2147483647).required(),
     goldTierPoints: Joi.number().integer().min(1).max(2147483647).required(),
-    platinumTierPoints: Joi.number().integer().min(1).max(2147483647).required()
+    platinumTierPoints: Joi.number().integer().min(1).max(2147483647).required(),
+    minimumMarginPercent: Joi.number().min(0).max(100).precision(2).optional()
   }).custom((value, helpers) => (
     Number(value.goldTierPoints) <= Number(value.silverTierPoints) ||
     Number(value.platinumTierPoints) <= Number(value.goldTierPoints)
@@ -853,20 +1393,30 @@ export const requestSchemas = {
     page: Joi.number().integer().min(1).max(1000000).default(1),
     limit: Joi.number().integer().min(1).max(100).default(20),
     productId: uuid.optional(),
+    customerId: uuid.optional(),
     warehouseId: uuid.optional(),
     channel: Joi.string().valid('in_store', 'online', 'phone', 'marketplace').optional(),
     active: Joi.boolean().optional()
   }),
   posPriceQuote: Joi.object({
     productIds: Joi.array().items(uuid).min(1).max(100).unique().required(),
+    customerId: uuid.optional(),
     warehouseId: uuid.optional(),
     channel: Joi.string().valid('in_store', 'online', 'phone', 'marketplace').default('in_store')
   }),
+  posPriceSimulation: Joi.object({
+    productId: uuid.required(),
+    unitPrice: positiveAmount.required(),
+    expectedMonthlyUnits: Joi.number().positive().max(10000000).optional(),
+    priceElasticity: Joi.number().min(-5).max(0).optional()
+  }).and('expectedMonthlyUnits', 'priceElasticity'),
   posPriceRuleCreate: Joi.object({
     productId: uuid.required(),
+    customerId: uuid.allow(null).optional(),
     warehouseId: uuid.allow(null).optional(),
     channel: Joi.string().valid('in_store', 'online', 'phone', 'marketplace').required(),
     unitPrice: decimalString({ maximum: 99999999.99 }).required(),
+    minimumQuantity: Joi.number().integer().min(1).max(100000).default(1),
     effectiveFrom: isoDate.required(),
     effectiveTo: isoDate.allow(null).optional()
   }).custom((value, helpers) => value.effectiveTo && value.effectiveTo < value.effectiveFrom
@@ -881,6 +1431,29 @@ export const requestSchemas = {
     sourceName: text(120).required(),
     csv: Joi.string().min(1).max(60000).required()
   }),
+  posPaymentDisputeList: Joi.object({
+    page: Joi.number().integer().min(1).max(1000000).default(1),
+    limit: Joi.number().integer().min(1).max(100).default(20),
+    status: Joi.string().valid('open', 'submitted', 'won', 'lost', 'withdrawn').optional()
+  }),
+  posPaymentDisputeCreate: Joi.object({
+    saleId: uuid.optional(),
+    paymentReference: text(160).required(),
+    providerReference: text(160).optional(),
+    paymentMethod: Joi.string().valid('qris', 'edc', 'card', 'bank_transfer', 'other').required(),
+    amount: positiveAmount.required(),
+    reason: multilineText(500).required(),
+    evidenceSummary: multilineText(2000).required(),
+    responseDueAt: Joi.date().iso().required()
+  }),
+  posPaymentDisputeStatus: Joi.object({
+    status: Joi.string().valid('submitted', 'won', 'lost', 'withdrawn').required(),
+    resolutionNote: multilineText(1000).optional()
+  }).custom((value, helpers) =>
+    ['won', 'lost', 'withdrawn'].includes(value.status) && !value.resolutionNote
+      ? helpers.error('any.invalid')
+      : value
+  ).messages({ 'any.invalid': 'Catatan hasil penyelesaian wajib diisi untuk status akhir' }),
   posXenditSettlementSync: Joi.object({
     from: isoDate.required(),
     to: isoDate.required(),
@@ -917,6 +1490,14 @@ export const requestSchemas = {
   pushDeviceDelete: Joi.object({
     token: Joi.string().trim().min(20).max(4096).pattern(/^[^\s]+$/).required()
   }),
+  notificationList: Joi.object({
+    page: Joi.number().integer().min(1).max(1000000).default(1),
+    limit: Joi.number().integer().min(1).max(100).default(20),
+    unreadOnly: Joi.boolean().default(false)
+  }),
+  notificationRead: Joi.object({
+    id: uuid.required()
+  }),
 
   xenditInvoiceWebhook: Joi.object({
     external_id: uuid.required(),
@@ -951,6 +1532,23 @@ export const requestSchemas = {
     if (value.from && value.to && value.from >= value.to) return helpers.error('date.range');
     return value;
   }).messages({ 'date.range': '"from" must be earlier than "to"' }),
+  auditLogExport: Joi.object({
+    userId: uuid.optional(),
+    action: Joi.string().trim().min(1).max(120).optional(),
+    resourceType: Joi.string().trim().min(1).max(80).optional(),
+    outcome: Joi.string().valid('success', 'failure').optional(),
+    from: isoDate.required(),
+    to: isoDate.required()
+  }).custom((value, helpers) => {
+    const from = Date.parse(`${value.from}T00:00:00.000Z`);
+    const to = Date.parse(`${value.to}T00:00:00.000Z`);
+    if (from > to) return helpers.error('date.range');
+    if (to - from > 365 * 24 * 60 * 60 * 1000) return helpers.error('date.tooLarge');
+    return value;
+  }).messages({
+    'date.range': '"from" must be earlier than "to"',
+    'date.tooLarge': 'Audit export range cannot exceed 366 days'
+  }),
 
   chatHistory: Joi.object({
     limit: Joi.number().integer().min(1).max(100).default(50),

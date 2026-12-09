@@ -1,11 +1,16 @@
 import * as authService from '../services/auth-service.js';
-import { createUser } from '../services/user-service.js';
+import { createUser, registerCustomer } from '../services/user-service.js';
 import { userDto } from '../mappers/user-mapper.js';
 import { asyncHandler } from '../utils/async-handler.js';
 import { successResponse } from '../utils/api-response.js';
 
 export const register = asyncHandler(async (request, response) => {
   const user = await createUser({ ...request.body, active: true });
+  response.status(201).json(successResponse(userDto(user)));
+});
+
+export const registerCustomerAccount = asyncHandler(async (request, response) => {
+  const user = await registerCustomer(request.body);
   response.status(201).json(successResponse(userDto(user)));
 });
 

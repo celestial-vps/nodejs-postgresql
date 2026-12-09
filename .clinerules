@@ -1,0 +1,24 @@
+# Project Architecture & Strict Rules
+- **Backend:** Node.js, Express.js, Sequelize ORM, PostgreSQL.
+- **Frontend:** Angular (TypeScript, RxJS).
+- **Domain:** Integrated POS, Omnichannel, Accounting, and HRIS.
+
+# Mandatory Coding Rules
+1. **Database & Sequelize Safety:**
+   - NEVER alter, drop, or rename existing columns in existing Sequelize models/migrations unless explicitly instructed.
+   - Always use Sequelize `transaction` (`sequelize.transaction()`) for any operation involving stock deduction, financial balance, points, or accounting journals.
+   - Use `DECIMAL(15, 2)` for all currency/money columns in PostgreSQL. Never use `FLOAT` or `DOUBLE`.
+
+2. **Backend (Express) Standards:**
+   - Keep business logic inside `services/`, database queries in `models/`, and HTTP request handling in `controllers/`.
+   - Always validate incoming request payloads before passing them to services.
+   - Return consistent JSON responses: `{ success: boolean, data?: any, message?: string }`.
+
+3. **Frontend (Angular) Standards:**
+   - Follow existing project structure (Modules/Standalone Components, Services for API calls, Interfaces/Models for strict typing).
+   - Never put direct HTTP calls inside component `.ts` files; always use an Angular `@Injectable()` service.
+   - Ensure proper subscription cleanup (`takeUntilDestroyed` or `async` pipe) to prevent memory leaks.
+
+4. **Scope Isolation:**
+   - ONLY touch files directly related to the requested feature. Do not refactor unrelated modules (e.g., do not touch HRIS or Accounting files when working on POS features).
+   - Before finishing any task, run `ng build` (or TypeScript check) and check backend syntax to ensure zero compilation errors.

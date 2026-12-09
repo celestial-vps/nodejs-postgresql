@@ -2,6 +2,7 @@ import { Router } from 'express';
 import {
   createVendor,
   deactivateVendor,
+  linkVendorPortalAccount,
   listVendors,
   updateVendor
 } from '../controllers/vendor-controller.js';
@@ -15,6 +16,7 @@ router.use(authenticate, authorize('admin'));
 router.post('/q', validate(requestSchemas.resourceList), listVendors);
 router.post('/', validate(requestSchemas.vendorCreate), createVendor);
 router.patch('/:id', validateUuidParam, validate(requestSchemas.vendorUpdate), updateVendor);
+router.patch('/:id/portal-access', validateUuidParam, validate(requestSchemas.supplierPortalAccess), linkVendorPortalAccount);
 router.delete('/:id', validateUuidParam, deactivateVendor);
 
 export default router;

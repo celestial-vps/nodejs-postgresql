@@ -4,7 +4,7 @@ import { asyncHandler } from '../utils/async-handler.js';
 import { successResponse } from '../utils/api-response.js';
 
 export const listPurchases = asyncHandler(async (request, response) => {
-  response.json(await erpService.listPurchases(request.validatedQuery));
+  response.json(await erpService.listPurchases(request.validatedQuery ?? request.body));
 });
 
 export const createPurchase = asyncHandler(async (request, response) => {
@@ -12,7 +12,7 @@ export const createPurchase = asyncHandler(async (request, response) => {
 });
 
 export const listLosses = asyncHandler(async (request, response) => {
-  response.json(await erpService.listLosses(request.validatedQuery));
+  response.json(await erpService.listLosses(request.validatedQuery ?? request.body));
 });
 
 export const createLoss = asyncHandler(async (request, response) => {

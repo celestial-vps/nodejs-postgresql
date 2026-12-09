@@ -10,7 +10,9 @@ import {
   createOpeningBalance,
   createReceivable,
   dashboard,
+  forecastCashFlow,
   getPosSettings,
+  getReceivablesAging,
   getSettings,
   listAccounts,
   listAssets,
@@ -19,8 +21,11 @@ import {
   listParties,
   listPeriods,
   postAssetDepreciation,
+  reopenPeriod,
+  recordReceivableFollowUp,
   report,
   settleOpenItem,
+  simulateFinancialScenario,
   updateAccount,
   updateSettings
 } from '../controllers/accounting-controller.js';
@@ -33,6 +38,8 @@ const router = Router();
 router.get('/pos-settings', authenticate, getPosSettings);
 router.use(authenticate, authorize('admin'));
 router.get('/dashboard', validateQuery(requestSchemas.accountingRange), dashboard);
+router.get('/cash-flow/forecast', validateQuery(requestSchemas.accountingCashForecastQuery), forecastCashFlow);
+router.get('/financial-scenarios', validateQuery(requestSchemas.accountingFinancialScenarioQuery), simulateFinancialScenario);
 router.get('/accounts', listAccounts);
 router.post('/accounts', validate(requestSchemas.accountingAccountCreate), createAccount);
 router.patch('/accounts/:id', validateUuidParam, validate(requestSchemas.accountingAccountUpdate), updateAccount);
@@ -43,6 +50,8 @@ router.post('/cash-transactions', validate(requestSchemas.accountingCashTransact
 router.post('/expenses', validate(requestSchemas.accountingExpense), createExpense);
 router.get('/parties/:kind', validate(requestSchemas.accountingPartyKind, 'params'), listParties);
 router.get('/open-items/:kind', validate(requestSchemas.accountingOpenItemKind, 'params'), listOpenItems);
+router.get('/receivables/aging', validateQuery(requestSchemas.accountingReceivableAging), getReceivablesAging);
+router.post('/open-items/:id/follow-ups', validateUuidParam, validate(requestSchemas.accountingReceivableFollowUp), recordReceivableFollowUp);
 router.post('/receivables', validate(requestSchemas.accountingOpenItemCreate), createReceivable);
 router.post('/open-items/:id/payments', validateUuidParam, validate(requestSchemas.accountingOpenItemPayment), settleOpenItem);
 router.get('/assets', listAssets);
@@ -53,6 +62,7 @@ router.get('/settings', getSettings);
 router.patch('/settings', validate(requestSchemas.accountingSettingsUpdate), updateSettings);
 router.get('/periods', listPeriods);
 router.post('/periods/close', validate(requestSchemas.accountingPeriodClose), closePeriod);
+router.post('/periods/:id/reopen', validateUuidParam, validate(requestSchemas.accountingPeriodReopen), reopenPeriod);
 router.get('/reports/:type', validateQuery(requestSchemas.accountingRange), report);
 
 export default router;

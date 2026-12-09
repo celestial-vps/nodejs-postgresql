@@ -6,7 +6,8 @@ export const defaultPosBusinessPolicy = Object.freeze({
   spendPerEarnedPoint: '10000.00',
   silverTierPoints: 1000,
   goldTierPoints: 5000,
-  platinumTierPoints: 20000
+  platinumTierPoints: 20000,
+  minimumMarginPercent: '0.00'
 });
 
 export async function getPosBusinessPolicy(transaction) {

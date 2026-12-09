@@ -35,6 +35,18 @@ export function createRawMaterialService({
 
     async update(id, input, actorId = null) {
       const values = rawMaterialUpdateMapper(input);
+      if (Object.hasOwn(values, 'unitCost')) {
+        const current = await rawMaterialRepository.findById(id);
+        if (!current) throw new AppError(404, 'RESOURCE_NOT_FOUND', 'Raw material record not found');
+        const previousCost = Number(current.unitCost);
+        const proposedCost = Number(values.unitCost);
+        const changePercent = previousCost === 0
+          ? (proposedCost === 0 ? 0 : Infinity)
+          : Math.abs((proposedCost - previousCost) / previousCost) * 100;
+        if (changePercent >= 10) {
+          throw new AppError(409, 'COST_APPROVAL_REQUIRED', 'Perubahan harga modal 10% atau lebih harus diajukan untuk persetujuan');
+        }
+      }
       const requestedStock = values.stock;
       delete values.stock;
       let material;

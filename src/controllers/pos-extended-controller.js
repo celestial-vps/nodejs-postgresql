@@ -2,6 +2,7 @@ import { createSale } from '../services/sale-service.js';
 import { createPosExtendedService } from '../services/pos-extended-service.js';
 import { asyncHandler } from '../utils/async-handler.js';
 import { successResponse } from '../utils/api-response.js';
+import { giftCardService } from '../services/gift-card-service.js';
 
 const pos = createPosExtendedService({ saleCreator: createSale });
 
@@ -43,6 +44,25 @@ export const createPromotion = asyncHandler(async (request, response) => {
   response.status(201).json(successResponse(await pos.createPromotion(request.body, request.user.id)));
 });
 
+export const issueGiftCard = asyncHandler(async (request, response) => {
+  response.status(201).json(successResponse(await giftCardService.issue({
+    ...request.body,
+    createdBy: request.user.id
+  })));
+});
+
+export const lookupGiftCard = asyncHandler(async (request, response) => {
+  response.json(successResponse(await giftCardService.lookup(request.body.code)));
+});
+
+export const listGiftCards = asyncHandler(async (request, response) => {
+  response.json(successResponse(await giftCardService.list(request.validatedQuery)));
+});
+
+export const getGiftCardHistory = asyncHandler(async (request, response) => {
+  response.json(successResponse(await giftCardService.getHistory(request.params.id)));
+});
+
 export const getBusinessPolicy = asyncHandler(async (_request, response) => {
   response.json(successResponse(await pos.getBusinessPolicy()));
 });
@@ -56,7 +76,14 @@ export const listPriceRules = asyncHandler(async (request, response) => {
 });
 
 export const quoteCurrentPrices = asyncHandler(async (request, response) => {
-  response.json(successResponse(await pos.quoteCurrentPrices(request.body)));
+  response.json(successResponse(await pos.quoteCurrentPrices({
+    ...request.body,
+    requester: request.user
+  })));
+});
+
+export const simulatePriceChange = asyncHandler(async (request, response) => {
+  response.json(successResponse(await pos.simulatePriceChange(request.body)));
 });
 
 export const createPriceRule = asyncHandler(async (request, response) => {

@@ -1,0 +1,56 @@
+import { Router } from 'express';
+import {
+  completeChecklist,
+  createIncident,
+  createMaintenance,
+  createTask,
+  createWaste,
+  getChecklist,
+  listIncidents,
+  listMaintenance,
+  listTasks,
+  listWarehouses,
+  listWaste,
+  resolveIncident,
+  saveChecklist,
+  updateTask
+} from '../controllers/store-operations-controller.js';
+import {
+  createBranchOperatingCost,
+  getBranchOperatingCostTrends,
+  listBranchOperatingCosts
+} from '../controllers/branch-operating-cost-controller.js';
+import {
+  listBranchBudgets,
+  reportBranchBudgets,
+  saveBranchBudget
+} from '../controllers/branch-budget-controller.js';
+import { requestSchemas as schemas } from '../dto/request-schemas.js';
+import { authenticate, authorize } from '../middleware/auth.js';
+import { validate, validateQuery, validateUuidParam } from '../middleware/validate.js';
+
+const router = Router();
+
+router.use(authenticate, authorize('admin'));
+router.get('/warehouses', listWarehouses);
+router.get('/checklists', validateQuery(schemas.storeOperationsChecklistQuery), getChecklist);
+router.post('/checklists', validate(schemas.storeOperationsChecklistSave), saveChecklist);
+router.post('/checklists/:id/complete', validateUuidParam, completeChecklist);
+router.get('/tasks', validateQuery(schemas.storeOperationsList), listTasks);
+router.post('/tasks', validate(schemas.storeBranchTaskCreate), createTask);
+router.patch('/tasks/:id', validateUuidParam, validate(schemas.storeBranchTaskUpdate), updateTask);
+router.get('/incidents', validateQuery(schemas.storeOperationsList), listIncidents);
+router.post('/incidents', validate(schemas.storeIncidentCreate), createIncident);
+router.post('/incidents/:id/resolve', validateUuidParam, validate(schemas.storeIncidentResolve), resolveIncident);
+router.get('/maintenance', validateQuery(schemas.storeOperationsList), listMaintenance);
+router.post('/maintenance', validate(schemas.equipmentMaintenanceCreate), createMaintenance);
+router.get('/waste', validateQuery(schemas.storeOperationsList), listWaste);
+router.post('/waste', validate(schemas.storeWasteCreate), createWaste);
+router.get('/expenses', validateQuery(schemas.branchOperatingCostList), listBranchOperatingCosts);
+router.post('/expenses', validate(schemas.branchOperatingCostCreate), createBranchOperatingCost);
+router.get('/expenses/trends', validateQuery(schemas.branchOperatingCostTrends), getBranchOperatingCostTrends);
+router.get('/budgets', validateQuery(schemas.branchBudgetQuery), listBranchBudgets);
+router.get('/budgets/report', validateQuery(schemas.branchBudgetQuery), reportBranchBudgets);
+router.put('/budgets', validate(schemas.branchBudgetCreate), saveBranchBudget);
+
+export default router;

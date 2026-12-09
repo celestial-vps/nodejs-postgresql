@@ -14,10 +14,13 @@ import {
   InventoryStocktake,
   InventoryStocktakeLine,
   InventoryWarehouse,
+  StoreBranch,
   Product,
-  RawMaterial
+  RawMaterial,
+  UserBranchAccess
 } from '../config/models.js';
 import { AppError } from '../utils/errors.js';
+import { beginInventoryOperation, completeInventoryOperation } from '../utils/inventory-idempotency.js';
 import { postInventoryAdjustmentJournal } from './accounting-service.js';
 
 const keyFor = (itemType, itemId) => itemType === 'product'
@@ -379,15 +382,29 @@ export function createInventoryService({
 
   async function listWarehouses() {
     return InventoryWarehouse.findAll({
-      include: [{ model: InventoryLocation, as: 'locations', where: { active: true }, required: false }],
+      include: [
+        { model: StoreBranch, as: 'branch', attributes: ['id', 'code', 'name', 'active'] },
+        { model: InventoryLocation, as: 'locations', where: { active: true }, required: false }
+      ],
       order: [['name', 'ASC'], [{ model: InventoryLocation, as: 'locations' }, 'code', 'ASC']]
     });
   }
 
-  async function listPosWarehouses() {
+  async function listPosWarehouses(user) {
+    let where = { active: true };
+    if (user.role !== 'admin') {
+      const assignments = await UserBranchAccess.findAll({
+        where: { userId: user.id },
+        attributes: ['branchId']
+      });
+      where.branchId = { [Op.in]: assignments.map((assignment) => assignment.branchId) };
+    }
     return InventoryWarehouse.findAll({
-      where: { active: true },
-      include: [{ model: InventoryLocation, as: 'locations', where: { active: true }, required: true }],
+      where,
+      include: [
+        { model: StoreBranch, as: 'branch', attributes: ['id', 'code', 'name'], where: { active: true }, required: true },
+        { model: InventoryLocation, as: 'locations', where: { active: true }, required: true }
+      ],
       order: [['name', 'ASC'], [{ model: InventoryLocation, as: 'locations' }, 'code', 'ASC']]
     });
   }
@@ -721,12 +738,16 @@ export function createInventoryService({
   }
 
   return {
+    async resolveDefaultLocation(transaction) {
+      return (await defaultLocation(transaction)).location;
+    },
+
     async listWarehouses() {
       return listWarehouses();
     },
 
-    async listPosWarehouses() {
-      return listPosWarehouses();
+    async listPosWarehouses(user) {
+      return listPosWarehouses(user);
     },
 
     async getPosAvailability(warehouseId, productIds) {
@@ -814,9 +835,22 @@ export function createInventoryService({
 
     async createWarehouse(input) {
       return db.transaction(async (transaction) => {
+        const branch = input.branchId
+          ? await StoreBranch.findOne({
+              where: { id: input.branchId, active: true },
+              transaction,
+              lock: transaction.LOCK.UPDATE
+            })
+          : await StoreBranch.findOne({
+              where: { code: 'MAIN', active: true },
+              transaction,
+              lock: transaction.LOCK.UPDATE
+            });
+        if (!branch) throw new AppError(400, 'INVALID_BRANCH', 'Cabang aktif tidak ditemukan');
         const warehouse = await InventoryWarehouse.create({
           code: input.code,
           name: input.name,
+          branchId: branch.id,
           isPosDefault: false
         }, { transaction });
         await InventoryLocation.create({
@@ -824,7 +858,13 @@ export function createInventoryService({
           code: 'MAIN',
           name: input.locationName || 'Lokasi Utama'
         }, { transaction });
-        return warehouse.reload({ include: [{ model: InventoryLocation, as: 'locations' }], transaction });
+        return warehouse.reload({
+          include: [
+            { model: StoreBranch, as: 'branch', attributes: ['id', 'code', 'name'] },
+            { model: InventoryLocation, as: 'locations' }
+          ],
+          transaction
+        });
       });
     },
 
@@ -1117,6 +1157,21 @@ export function createInventoryService({
 
     async createStocktake(input, actorId) {
       return db.transaction(async (transaction) => {
+        const idempotency = await beginInventoryOperation(
+          db,
+          transaction,
+          'stocktake',
+          input.idempotencyKey,
+          { ...input, actorId }
+        );
+        if (idempotency.replay) {
+          const previous = await InventoryStocktake.findByPk(idempotency.entityId, {
+            include: [{ model: InventoryStocktakeLine, as: 'lines' }],
+            transaction
+          });
+          if (!previous) throw new AppError(409, 'IDEMPOTENT_OPERATION_RESULT_MISSING', 'Hasil stock opname terdahulu tidak ditemukan');
+          return previous;
+        }
         const location = await getLocation(input.locationId, transaction);
         let cycleCountTask = null;
         if (input.cycleCountTaskId) {
@@ -1182,6 +1237,7 @@ export function createInventoryService({
             serialNumbers
           }, { transaction });
         }
+        await completeInventoryOperation(db, transaction, 'stocktake', input.idempotencyKey, stocktake.id);
         return stocktake.reload({ include: [{ model: InventoryStocktakeLine, as: 'lines' }], transaction });
       });
     },
@@ -1292,8 +1348,17 @@ export function createInventoryService({
       return db.transaction(async (transaction) => (await defaultLocation(transaction)).warehouse);
     },
 
-    async reservePosSale({ saleId, items, actorId, warehouseId }, transaction) {
+    async reservePosSale({ saleId, items, actorId, actorRole, warehouseId }, transaction) {
       const { location, warehouse } = await defaultLocation(transaction, warehouseId);
+      if (actorRole && actorRole !== 'admin') {
+        const assignment = await UserBranchAccess.findOne({
+          where: { userId: actorId, branchId: warehouse.branchId },
+          transaction
+        });
+        if (!assignment) {
+          throw new AppError(403, 'BRANCH_ACCESS_DENIED', 'Akun tidak memiliki akses ke cabang gudang ini');
+        }
+      }
       const event = await createEvent({
         eventType: 'sale', reference: saleId, notes: 'POS sale stock issue', actorId
       }, transaction);

@@ -453,6 +453,33 @@ export async function logout(sessionId) {
   if (sessionId) await revokeSession(sessionId);
 }
 
+export async function resetUserAccess({ actorId, userId, password, restoreAccount = false }) {
+  if (actorId === userId) {
+    throw new AppError(409, 'SELF_ACCESS_RESET_FORBIDDEN', 'Gunakan pengaturan keamanan untuk mereset akses akun sendiri');
+  }
+  const passwordHash = await bcrypt.hash(password, 12);
+  const result = await sequelize.transaction(async (transaction) => {
+    const user = await users.findById(userId, {
+      transaction,
+      lock: transaction.LOCK.UPDATE
+    });
+    if (!user) throw new AppError(404, 'USER_NOT_FOUND', 'User was not found');
+    await user.update({
+      passwordHash,
+      authVersion: Number(user.authVersion ?? 0) + 1,
+      mfaEnabled: false,
+      mfaSecretEncrypted: null,
+      mfaLastCounter: null,
+      ...(restoreAccount ? { active: true } : {})
+    }, { transaction });
+    await recoveryCodes.replaceForUser(user.id, [], transaction);
+    return { active: restoreAccount ? true : user.active };
+  });
+  const sessionIds = await redis.smembers(`user-sessions:${userId}`);
+  for (const sessionId of sessionIds) await revokeSession(sessionId);
+  return { userId, ...result, sessionsRevoked: sessionIds.length };
+}
+
 export async function verifyAccessToken(token) {
   const payload = jwt.verify(token, config.JWT_ACCESS_SECRET, { issuer: 'retail-pos' });
   if (await redis.get(`access:${accessTokenDigest(token)}`) !== payload.sid) {

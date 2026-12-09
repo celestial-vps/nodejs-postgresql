@@ -7,7 +7,8 @@ const roles = [
   { id: '6350e9fd-1eaf-4a8f-b9cd-1a0847c14e7d', code: 'admin', name: 'Administrator', active: true },
   { id: '6350e9fd-1eaf-4a8f-b9cd-1a0847c14e7e', code: 'kasir', name: 'Kasir', active: true },
   { id: '6350e9fd-1eaf-4a8f-b9cd-1a0847c14e7f', code: 'salesman', name: 'Salesman', active: true },
-  { id: '6350e9fd-1eaf-4a8f-b9cd-1a0847c14e80', code: 'customer', name: 'Customer', active: true }
+  { id: '6350e9fd-1eaf-4a8f-b9cd-1a0847c14e80', code: 'customer', name: 'Customer', active: true },
+  { id: '6350e9fd-1eaf-4a8f-b9cd-1a0847c14e81', code: 'supplier', name: 'Supplier', active: true }
 ];
 
 try {
@@ -19,7 +20,7 @@ try {
         defaults: role,
         transaction
       });
-      if (['salesman', 'customer'].includes(role.code) && !roleRecord.active) {
+      if (['salesman', 'customer', 'supplier'].includes(role.code) && !roleRecord.active) {
         await roleRecord.update({ active: true }, { transaction });
       }
       await User.update(
@@ -48,7 +49,7 @@ try {
       console.info(`${created ? 'Created' : 'Confirmed'} administrator ${admin.email}`);
     }
   });
-  console.info('User roles seeded: admin, kasir, salesman, customer');
+  console.info('User roles seeded: admin, kasir, salesman, customer, supplier');
 } finally {
   await sequelize.close();
 }

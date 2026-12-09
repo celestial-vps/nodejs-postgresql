@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { mkdir, readFile, rename, unlink } from 'node:fs/promises';
+import { UniqueConstraintError } from 'sequelize';
 import { basename, dirname, join, resolve } from 'node:path';
 import { config } from '../config/env.js';
 import { logger } from '../config/logger.js';
@@ -38,6 +39,31 @@ export function createProductService({
 } = {}) {
   async function validateReferences(input, existingProduct) {
     const values = { ...input };
+    const parentProductId = Object.hasOwn(values, 'parentProductId')
+      ? values.parentProductId
+      : existingProduct?.parentProductId ?? null;
+    const variantAttributes = Object.hasOwn(values, 'variantAttributes')
+      ? values.variantAttributes
+      : existingProduct?.variantAttributes ?? {};
+    if (parentProductId === null && Object.keys(variantAttributes).length) {
+      if (Object.hasOwn(values, 'parentProductId') && values.parentProductId === null) {
+        values.variantAttributes = {};
+      } else {
+        throw new AppError(400, 'PRODUCT_VARIANT_PARENT_REQUIRED', 'Atribut varian memerlukan produk induk');
+      }
+    }
+    if (Object.hasOwn(values, 'parentProductId') && values.parentProductId !== null) {
+      if (existingProduct?.id === values.parentProductId) {
+        throw new AppError(400, 'INVALID_PRODUCT_VARIANT_PARENT', 'Produk tidak dapat menjadi variannya sendiri');
+      }
+      if (existingProduct && await productRepository.hasVariants(existingProduct.id)) {
+        throw new AppError(409, 'PRODUCT_HAS_VARIANTS', 'Produk induk yang memiliki varian tidak dapat menjadi varian lain');
+      }
+      const parent = await productRepository.findById(values.parentProductId);
+      if (!parent?.active || parent.parentProductId) {
+        throw new AppError(400, 'INVALID_PRODUCT_VARIANT_PARENT', 'Induk varian harus produk aktif tingkat atas');
+      }
+    }
     if (Object.hasOwn(values, 'categoryId')) {
       if (values.categoryId === null) {
         values.category = typeof values.category === 'string' && values.category.trim()
@@ -61,6 +87,16 @@ export function createProductService({
   }
 
   return {
+    async previewProductImport(skus) {
+      const existing = await productRepository.findBySkus([...new Set(skus)]);
+      return {
+        existingSkus: existing.map((product) => ({
+          id: product.id,
+          sku: product.sku
+        }))
+      };
+    },
+
     async listProducts(query, canSeeInactive = false) {
       const { count, rows } = await productRepository.findPage({
         ...query,
@@ -91,30 +127,47 @@ export function createProductService({
     async createProduct(input, actorId = null) {
       const values = productCreateMapper(await validateReferences(input));
       const initialStock = Number(values.stock ?? 0);
-      if (initialStock <= 0) return productRepository.create(values);
-      return db.transaction(async (transaction) => {
-        const product = await productRepository.create({ ...values, stock: 0 }, transaction);
-        await inventory.receive({
-          notes: 'Initial product stock',
-          lines: [{
-            itemType: 'product', itemId: product.id, quantity: initialStock,
-            unitCost: values.costPrice
-          }]
-        }, actorId, transaction);
-        return productRepository.findById(product.id, transaction);
-      });
+      try {
+        if (initialStock <= 0) return await productRepository.create(values);
+        return await db.transaction(async (transaction) => {
+          const product = await productRepository.create({ ...values, stock: 0 }, transaction);
+          await inventory.receive({
+            notes: 'Initial product stock',
+            lines: [{
+              itemType: 'product', itemId: product.id, quantity: initialStock,
+              unitCost: values.costPrice
+            }]
+          }, actorId, transaction);
+          return productRepository.findById(product.id, transaction);
+        });
+      } catch (error) {
+        if (error instanceof UniqueConstraintError &&
+            error.original?.constraint === 'products_parent_variant_attributes_unique') {
+          throw new AppError(409, 'DUPLICATE_PRODUCT_VARIANT', 'Varian dengan atribut yang sama sudah tersedia');
+        }
+        throw error;
+      }
     },
 
     async updateProduct(id, input) {
-      const hasReferences = Object.hasOwn(input, 'categoryId') || Object.hasOwn(input, 'vendorId');
+      const hasReferences = Object.hasOwn(input, 'categoryId') || Object.hasOwn(input, 'vendorId') ||
+        Object.hasOwn(input, 'parentProductId') || Object.hasOwn(input, 'variantAttributes');
       const existingProduct = hasReferences ? await productRepository.findById(id) : null;
       if (hasReferences && !existingProduct) throw new AppError(404, 'PRODUCT_NOT_FOUND', 'Product not found');
-      const updated = await productRepository.update(
-        id,
-        productCreateMapper(await validateReferences(input, existingProduct))
-      );
-      if (!updated) throw new AppError(404, 'PRODUCT_NOT_FOUND', 'Product not found');
-      return updated;
+      try {
+        const updated = await productRepository.update(
+          id,
+          productCreateMapper(await validateReferences(input, existingProduct))
+        );
+        if (!updated) throw new AppError(404, 'PRODUCT_NOT_FOUND', 'Product not found');
+        return updated;
+      } catch (error) {
+        if (error instanceof UniqueConstraintError &&
+            error.original?.constraint === 'products_parent_variant_attributes_unique') {
+          throw new AppError(409, 'DUPLICATE_PRODUCT_VARIANT', 'Varian dengan atribut yang sama sudah tersedia');
+        }
+        throw error;
+      }
     },
 
     async changeProductStock(id, adjustment, actorId = null) {
@@ -161,6 +214,7 @@ export function createProductService({
 
 const productService = createProductService();
 export const listProducts = (...args) => productService.listProducts(...args);
+export const previewProductImport = (...args) => productService.previewProductImport(...args);
 export const getProduct = (...args) => productService.getProduct(...args);
 export const createProduct = (...args) => productService.createProduct(...args);
 export const updateProduct = (...args) => productService.updateProduct(...args);

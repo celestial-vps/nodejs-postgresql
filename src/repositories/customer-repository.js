@@ -50,6 +50,10 @@ export class CustomerRepository {
     });
   }
 
+  findByAccountId(userId) {
+    return Customer.findOne({ where: { userId, active: true } });
+  }
+
   create(values, transaction) {
     return Customer.create(values, { transaction });
   }

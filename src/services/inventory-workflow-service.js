@@ -3,6 +3,8 @@ import { Op, QueryTypes } from 'sequelize';
 import { sequelize } from '../config/database.js';
 import {
   FulfillmentOrder,
+  FulfillmentShipment,
+  FulfillmentShipmentLine,
   InventoryCycleCountSchedule,
   InventoryCycleCountTask,
   InventoryEvent,
@@ -26,9 +28,13 @@ import {
   SaleItem,
   SupplierReturn,
   SupplierReturnLine,
+  SupplierContract,
+  SupplierContractLine,
+  SupplierPortalResponse,
   Vendor
 } from '../config/models.js';
 import { AppError } from '../utils/errors.js';
+import { beginInventoryOperation, completeInventoryOperation } from '../utils/inventory-idempotency.js';
 import { postPurchaseReceiptJournal } from './accounting-service.js';
 import { inventoryService } from './inventory-service.js';
 
@@ -61,6 +67,8 @@ function allocateLandedCost(total, lines) {
 
 const workflowModels = {
   FulfillmentOrder,
+  FulfillmentShipment,
+  FulfillmentShipmentLine,
   InventoryCycleCountSchedule,
   InventoryCycleCountTask,
   InventoryEvent,
@@ -84,6 +92,9 @@ const workflowModels = {
   SaleItem,
   SupplierReturn,
   SupplierReturnLine,
+  SupplierContract,
+  SupplierContractLine,
+  SupplierPortalResponse,
   Vendor
 };
 
@@ -106,7 +117,51 @@ export function createInventoryWorkflowService({
       ]
     },
     { model: models.PurchaseOrderReceipt, as: 'receipts', include: [{ model: models.PurchaseOrderReceiptLine, as: 'items' }] }
-  ];
+  ].concat(
+    models.SupplierPortalResponse ? [
+      { model: models.SupplierPortalResponse, as: 'supplierResponse', required: false }
+    ] : [],
+    models.SupplierContract ? [
+      { model: models.SupplierContract, as: 'supplierContract', attributes: ['id', 'contractNumber', 'paymentTermDays'] }
+    ] : []
+  );
+
+  const fulfillmentIncludes = [{
+    model: models.Sale,
+    as: 'sale',
+    include: [
+      { model: models.SaleItem, as: 'items' },
+      { model: models.Customer, as: 'customer', attributes: ['id', 'name'], required: false }
+    ]
+  }, ...(models.FulfillmentShipment ? [{
+    model: models.FulfillmentShipment,
+    as: 'shipments',
+    include: [{
+      model: models.FulfillmentShipmentLine,
+      as: 'items',
+      include: [{ model: models.SaleItem, as: 'saleItem' }]
+    }]
+  }] : [])];
+
+  async function shippedQuantityBySaleItem(orderId, transaction) {
+    if (!models.FulfillmentShipmentLine) return new Map();
+    const lines = await models.FulfillmentShipmentLine.findAll({
+      attributes: ['saleItemId', 'quantity'],
+      include: [{
+        model: models.FulfillmentShipment,
+        as: 'shipment',
+        attributes: [],
+        where: { fulfillmentOrderId: orderId, status: { [Op.ne]: 'cancelled' } },
+        required: true
+      }],
+      transaction
+    });
+    const totals = new Map();
+    for (const line of lines) {
+      totals.set(line.saleItemId, (totals.get(line.saleItemId) ?? 0) + Number(line.quantity));
+    }
+    return totals;
+  }
 
   async function loadPurchaseOrder(id, transaction) {
     return models.PurchaseOrder.findByPk(id, {
@@ -135,6 +190,45 @@ export function createInventoryWorkflowService({
     }
   }
 
+  async function cycleCountRisk(locationId, transaction) {
+    if (typeof db.query !== 'function') return { score: 0, factors: [] };
+    const [metrics] = await db.query(`
+      SELECT
+        (SELECT COALESCE(SUM(on_hand * average_cost), 0)::numeric
+         FROM inventory_balances WHERE location_id = :locationId) AS stock_value,
+        (SELECT COUNT(*)::integer FROM inventory_movements
+         WHERE location_id = :locationId
+           AND created_at >= CURRENT_DATE - INTERVAL '90 days') AS movement_count,
+        (SELECT COALESCE(SUM(on_hand), 0)::numeric FROM inventory_lots
+         WHERE location_id = :locationId AND on_hand > 0
+           AND expiry_date IS NOT NULL AND expiry_date <= CURRENT_DATE + INTERVAL '30 days') AS expiry_quantity
+    `, { replacements: { locationId }, transaction, type: QueryTypes.SELECT });
+    const stockValue = Number(metrics?.stock_value ?? 0);
+    const movementCount = Number(metrics?.movement_count ?? 0);
+    const expiryQuantity = Number(metrics?.expiry_quantity ?? 0);
+    const factors = [];
+    let score = 0;
+    if (stockValue >= 10_000_000) {
+      score += 35;
+      factors.push('high_stock_value');
+    } else if (stockValue >= 1_000_000) {
+      score += 20;
+      factors.push('moderate_stock_value');
+    }
+    if (movementCount >= 50) {
+      score += 30;
+      factors.push('high_movement');
+    } else if (movementCount >= 10) {
+      score += 20;
+      factors.push('moderate_movement');
+    }
+    if (expiryQuantity > 0) {
+      score += 35;
+      factors.push('near_expiry_stock');
+    }
+    return { score: Math.min(score, 100), factors };
+  }
+
   return {
     async listPurchaseOrders({ page = 1, limit = 20, status = 'all' } = {}) {
       const result = await models.PurchaseOrder.findAndCountAll({
@@ -151,6 +245,81 @@ export function createInventoryWorkflowService({
       };
     },
 
+    async getPurchasePriceVariance({ from, to, vendorId = null, page = 1, limit = 50 }) {
+      const replacements = { from, to, vendorId, limit, offset: (page - 1) * limit };
+      const filter = `
+        r.received_date >= :from
+        AND r.received_date <= :to
+        AND (:vendorId IS NULL OR po.vendor_id = :vendorId)
+      `;
+      const [data, [summary]] = await Promise.all([
+        db.query(`
+          SELECT
+            r.id AS "receiptId",
+            r.purchase_order_id AS "purchaseOrderId",
+            r.received_date AS "receivedDate",
+            r.invoice_number AS "invoiceNumber",
+            v.id AS "vendorId",
+            v.name AS "vendorName",
+            rl.id AS "receiptLineId",
+            pol.id AS "purchaseOrderLineId",
+            COALESCE(p.sku, rm.sku) AS sku,
+            COALESCE(p.name, rm.name) AS "itemName",
+            rl.quantity::text AS quantity,
+            pol.unit_cost::text AS "purchaseOrderUnitCost",
+            rl.base_unit_cost::text AS "invoiceUnitCost",
+            ((rl.base_unit_cost - pol.unit_cost) * rl.quantity)::numeric(14, 2)::text AS "varianceAmount",
+            CASE WHEN pol.unit_cost = 0 THEN NULL
+              ELSE (((rl.base_unit_cost - pol.unit_cost) / pol.unit_cost) * 100)::numeric(9, 2)::text
+            END AS "variancePercent"
+          FROM purchase_order_receipts r
+          JOIN purchase_orders po ON po.id = r.purchase_order_id
+          JOIN vendors v ON v.id = po.vendor_id
+          JOIN purchase_order_receipt_lines rl ON rl.receipt_id = r.id
+          JOIN purchase_order_lines pol ON pol.id = rl.purchase_order_line_id
+          LEFT JOIN products p ON p.id = pol.product_id
+          LEFT JOIN raw_materials rm ON rm.id = pol.raw_material_id
+          WHERE ${filter}
+          ORDER BY r.received_date DESC, r.id, rl.id
+          LIMIT :limit OFFSET :offset
+        `, { replacements, type: QueryTypes.SELECT }),
+        db.query(`
+          SELECT
+            COUNT(*)::integer AS "lineCount",
+            COALESCE(SUM(rl.quantity), 0)::text AS "receivedQuantity",
+            COALESCE(SUM(rl.quantity * pol.unit_cost), 0)::numeric(16, 2)::text AS "purchaseOrderTotal",
+            COALESCE(SUM(rl.quantity * rl.base_unit_cost), 0)::numeric(16, 2)::text AS "invoiceTotal",
+            COALESCE(SUM(rl.quantity * (rl.base_unit_cost - pol.unit_cost)), 0)::numeric(16, 2)::text AS "varianceTotal"
+          FROM purchase_order_receipts r
+          JOIN purchase_orders po ON po.id = r.purchase_order_id
+          JOIN purchase_order_receipt_lines rl ON rl.receipt_id = r.id
+          JOIN purchase_order_lines pol ON pol.id = rl.purchase_order_line_id
+          WHERE ${filter}
+        `, { replacements, type: QueryTypes.SELECT })
+      ]);
+      const count = Number(summary.lineCount);
+      return {
+        from,
+        to,
+        summary: {
+          lineCount: count,
+          receivedQuantity: Number(summary.receivedQuantity),
+          purchaseOrderTotal: Number(summary.purchaseOrderTotal),
+          invoiceTotal: Number(summary.invoiceTotal),
+          varianceTotal: Number(summary.varianceTotal)
+        },
+        data: data.map((line) => ({
+          ...line,
+          quantity: Number(line.quantity),
+          purchaseOrderUnitCost: Number(line.purchaseOrderUnitCost),
+          invoiceUnitCost: Number(line.invoiceUnitCost),
+          varianceAmount: Number(line.varianceAmount),
+          variancePercent: line.variancePercent === null ? null : Number(line.variancePercent)
+        })),
+        pagination: { page, limit, total: count }
+      };
+    },
+
     async createPurchaseOrder(input, actorId) {
       return db.transaction(async (transaction) => {
         const [vendor, warehouse] = await Promise.all([
@@ -159,6 +328,19 @@ export function createInventoryWorkflowService({
         ]);
         if (!vendor?.active) throw new AppError(400, 'INVALID_VENDOR', 'Vendor tidak ditemukan atau nonaktif');
         if (!warehouse?.active) throw new AppError(400, 'INVALID_WAREHOUSE', 'Gudang tidak ditemukan atau nonaktif');
+        const orderDate = input.orderDate ?? today();
+        const contract = models.SupplierContract
+          ? await models.SupplierContract.findOne({
+              where: {
+                vendorId: vendor.id,
+                status: 'active',
+                startDate: { [Op.lte]: orderDate },
+                endDate: { [Op.gte]: orderDate }
+              },
+              include: [{ model: models.SupplierContractLine, as: 'items' }],
+              transaction
+            })
+          : null;
         const itemKeys = input.items.map((line) => `${line.itemType}:${line.itemId}`);
         if (new Set(itemKeys).size !== itemKeys.length) {
           throw new AppError(400, 'DUPLICATE_PURCHASE_ORDER_ITEM', 'Barang hanya boleh muncul satu kali pada PO');
@@ -176,13 +358,24 @@ export function createInventoryWorkflowService({
             throw new AppError(400, 'INVALID_PURCHASE_ORDER_ITEM', 'Satu atau lebih barang tidak ditemukan atau nonaktif');
           }
         }
+        for (const line of input.items) {
+          const contractedLine = contract?.items?.find((item) =>
+            item.itemType === line.itemType &&
+            (line.itemType === 'product' ? item.productId : item.rawMaterialId) === line.itemId
+          );
+          if (contractedLine && currencyCents(line.unitCost) !== currencyCents(contractedLine.unitCost)) {
+            throw new AppError(409, 'SUPPLIER_CONTRACT_PRICE_MISMATCH', `Harga PO untuk barang ${line.itemId} harus sesuai kontrak aktif`);
+          }
+        }
         const order = await models.PurchaseOrder.create({
           id: idGenerator(),
           vendorId: vendor.id,
           warehouseId: warehouse.id,
           status: 'draft',
-          orderDate: input.orderDate ?? today(),
+          orderDate,
           expectedDate: input.expectedDate ?? null,
+          supplierContractId: contract?.id ?? null,
+          supplierPaymentTermDays: contract?.paymentTermDays ?? null,
           notes: input.notes ?? null,
           createdBy: actorId
         }, { transaction });
@@ -232,6 +425,27 @@ export function createInventoryWorkflowService({
 
     async receivePurchaseOrder(id, input, actorId) {
       return db.transaction(async (transaction) => {
+        const { idempotencyKey, ...requestPayload } = input;
+        const idempotency = await beginInventoryOperation(
+          db,
+          transaction,
+          'purchase_receipt',
+          idempotencyKey,
+          { purchaseOrderId: id, actorId, input: requestPayload }
+        );
+        if (idempotency.replay) {
+          const receipt = await models.PurchaseOrderReceipt.findByPk(idempotency.entityId, { transaction });
+          if (!receipt) throw new AppError(409, 'IDEMPOTENT_OPERATION_RESULT_MISSING', 'Hasil penerimaan PO terdahulu tidak ditemukan');
+          const inspection = await models.InventoryQualityInspection.findOne({
+            where: { purchaseOrderReceiptId: receipt.id },
+            transaction
+          });
+          return {
+            receipt: asPlain(receipt),
+            inspection: asPlain(inspection),
+            order: asPlain(await loadPurchaseOrder(id, transaction))
+          };
+        }
         const order = await models.PurchaseOrder.findByPk(id, {
           include: [{ model: models.PurchaseOrderLine, as: 'items' }],
           transaction,
@@ -370,6 +584,7 @@ export function createInventoryWorkflowService({
           vendorId: order.vendorId,
           invoiceNumber: receipt.invoiceNumber,
           receivedDate: receipt.receivedDate,
+          dueDate: input.dueDate ?? addDays(receipt.receivedDate, Number(order.supplierPaymentTermDays ?? 0)),
           total: (receiptValueCents / 100).toFixed(2),
           createdBy: actorId
         }, transaction);
@@ -378,6 +593,7 @@ export function createInventoryWorkflowService({
           Number(line.receivedQuantity) >= Number(line.orderedQuantity) - 0.000001
         );
         await order.update({ status: fullyReceived ? 'received' : 'partially_received' }, { transaction });
+        await completeInventoryOperation(db, transaction, 'purchase_receipt', idempotencyKey, receipt.id);
         return {
           receipt: asPlain(receipt),
           inspection: asPlain(inspection),
@@ -627,12 +843,15 @@ export function createInventoryWorkflowService({
         if (!location?.active || !location.warehouse?.active) {
           throw new AppError(409, 'INVENTORY_LOCATION_NOT_FOUND', 'Lokasi jadwal cycle count tidak aktif');
         }
+        const risk = await cycleCountRisk(location.id, transaction);
         const task = await models.InventoryCycleCountTask.create({
           id: idGenerator(),
           scheduleId: schedule.id,
           locationId: schedule.locationId,
           dueDate: schedule.nextDueDate,
-          status: 'due'
+          status: 'due',
+          riskScore: risk.score,
+          riskFactors: risk.factors
         }, { transaction });
         await schedule.update({ nextDueDate: addDays(today(), schedule.frequencyDays) }, { transaction });
         return asPlain(task);
@@ -647,7 +866,7 @@ export function createInventoryWorkflowService({
           { model: models.InventoryLocation, as: 'location', attributes: ['id', 'code', 'name', 'warehouseId'] },
           { model: models.InventoryStocktake, as: 'stocktake', attributes: ['id', 'status', 'countDate'], required: false }
         ],
-        order: [['dueDate', 'ASC'], ['createdAt', 'DESC']],
+        order: [['riskScore', 'DESC'], ['dueDate', 'ASC'], ['createdAt', 'DESC']],
         limit,
         offset: (page - 1) * limit,
         distinct: true
@@ -851,14 +1070,7 @@ export function createInventoryWorkflowService({
     async listFulfillmentOrders({ page = 1, limit = 20, status = 'all' } = {}) {
       const result = await models.FulfillmentOrder.findAndCountAll({
         where: status === 'all' ? {} : { status },
-        include: [{
-          model: models.Sale,
-          as: 'sale',
-          include: [
-            { model: models.SaleItem, as: 'items' },
-            { model: models.Customer, as: 'customer', attributes: ['id', 'name'], required: false }
-          ]
-        }],
+        include: fulfillmentIncludes,
         order: [['createdAt', 'DESC']],
         limit,
         offset: (page - 1) * limit,
@@ -896,7 +1108,7 @@ export function createInventoryWorkflowService({
           createdBy: actorId
         }, { transaction });
         return asPlain(await models.FulfillmentOrder.findByPk(order.id, {
-          include: [{ model: models.Sale, as: 'sale', include: [{ model: models.SaleItem, as: 'items' }] }],
+          include: fulfillmentIncludes,
           transaction
         }));
       });
@@ -933,6 +1145,15 @@ export function createInventoryWorkflowService({
         if (!allowed[order.status]?.includes(input.status)) {
           throw new AppError(409, 'FULFILLMENT_INVALID_STATE', `Status ${input.status} tidak valid untuk pesanan ini`);
         }
+        if (input.status === 'delivered' && models.FulfillmentShipment) {
+          const shipments = await models.FulfillmentShipment.findAll({
+            where: { fulfillmentOrderId: id, status: { [Op.ne]: 'cancelled' } },
+            transaction
+          });
+          if (shipments.length) {
+            throw new AppError(409, 'SHIPMENTS_MUST_BE_DELIVERED', 'Tandai setiap paket terkirim sebagai diterima sebelum menyelesaikan fulfillment');
+          }
+        }
         if (input.status === 'shipped' && order.fulfillmentType === 'delivery' &&
             (!input.carrier?.trim() || !input.trackingNumber?.trim())) {
           throw new AppError(400, 'TRACKING_DETAILS_REQUIRED', 'Kurir dan nomor resi wajib sebelum pengiriman');
@@ -948,6 +1169,112 @@ export function createInventoryWorkflowService({
           ...(input.status === 'delivered' || input.status === 'collected' ? { deliveredAt: timestamp } : {})
         }, { transaction });
         return asPlain(order);
+      });
+    },
+
+    async createFulfillmentShipment(orderId, input, actorId) {
+      return db.transaction(async (transaction) => {
+        const order = await models.FulfillmentOrder.findByPk(orderId, {
+          transaction,
+          lock: transaction.LOCK.UPDATE
+        });
+        if (!order) throw new AppError(404, 'FULFILLMENT_NOT_FOUND', 'Pesanan fulfillment tidak ditemukan');
+        if (order.fulfillmentType !== 'delivery' || !['packed', 'partially_shipped'].includes(order.status)) {
+          throw new AppError(409, 'FULFILLMENT_NOT_SHIPPABLE', 'Hanya pesanan delivery yang sudah packed atau terkirim sebagian dapat dikirim');
+        }
+        if (!input.items?.length) throw new AppError(400, 'EMPTY_FULFILLMENT_SHIPMENT', 'Paket harus memuat minimal satu barang');
+        const saleItems = await models.SaleItem.findAll({
+          where: { saleId: order.saleId },
+          transaction,
+          lock: transaction.LOCK.UPDATE
+        });
+        const lineIds = input.items.map((line) => line.saleItemId);
+        if (new Set(lineIds).size !== lineIds.length) {
+          throw new AppError(400, 'DUPLICATE_SHIPMENT_ITEM', 'Item hanya boleh muncul satu kali pada satu paket');
+        }
+        const shippedTotals = await shippedQuantityBySaleItem(order.id, transaction);
+        for (const line of input.items) {
+          const saleItem = saleItems.find((item) => item.id === line.saleItemId);
+          if (!saleItem) throw new AppError(400, 'SHIPMENT_ITEM_NOT_IN_SALE', 'Item paket bukan bagian dari transaksi ini');
+          const remaining = Number(saleItem.quantity) - (shippedTotals.get(saleItem.id) ?? 0);
+          if (Number(line.quantity) <= 0 || Number(line.quantity) > remaining + 0.000001) {
+            throw new AppError(409, 'SHIPMENT_QUANTITY_EXCEEDED', 'Jumlah paket melebihi sisa jumlah yang belum dikirim');
+          }
+        }
+
+        const shipment = await models.FulfillmentShipment.create({
+          id: idGenerator(),
+          fulfillmentOrderId: order.id,
+          carrier: input.carrier.trim(),
+          trackingNumber: input.trackingNumber.trim(),
+          status: 'shipped',
+          shippedAt: new Date(),
+          createdBy: actorId
+        }, { transaction });
+        await models.FulfillmentShipmentLine.bulkCreate(input.items.map((line) => ({
+          id: idGenerator(),
+          shipmentId: shipment.id,
+          saleItemId: line.saleItemId,
+          quantity: Number(line.quantity).toFixed(3)
+        })), { transaction });
+
+        for (const line of input.items) {
+          shippedTotals.set(line.saleItemId, (shippedTotals.get(line.saleItemId) ?? 0) + Number(line.quantity));
+        }
+        const fullyShipped = saleItems.every((item) =>
+          (shippedTotals.get(item.id) ?? 0) >= Number(item.quantity) - 0.000001
+        );
+        const shippedAt = new Date();
+        await order.update({
+          status: fullyShipped ? 'shipped' : 'partially_shipped',
+          shippedAt,
+          ...(fullyShipped ? {
+            carrier: shipment.carrier,
+            trackingNumber: shipment.trackingNumber
+          } : {})
+        }, { transaction });
+        return asPlain(await models.FulfillmentOrder.findByPk(order.id, {
+          include: fulfillmentIncludes,
+          transaction
+        }));
+      });
+    },
+
+    async deliverFulfillmentShipment(shipmentId) {
+      return db.transaction(async (transaction) => {
+        const shipment = await models.FulfillmentShipment.findByPk(shipmentId, {
+          transaction,
+          lock: transaction.LOCK.UPDATE
+        });
+        if (!shipment) throw new AppError(404, 'FULFILLMENT_SHIPMENT_NOT_FOUND', 'Paket pengiriman tidak ditemukan');
+        if (shipment.status !== 'shipped') {
+          throw new AppError(409, 'FULFILLMENT_SHIPMENT_INVALID_STATE', 'Hanya paket yang dikirim dapat ditandai diterima');
+        }
+        const order = await models.FulfillmentOrder.findByPk(shipment.fulfillmentOrderId, {
+          transaction,
+          lock: transaction.LOCK.UPDATE
+        });
+        const deliveredAt = new Date();
+        await shipment.update({ status: 'delivered', deliveredAt }, { transaction });
+        const shipments = await models.FulfillmentShipment.findAll({
+          where: { fulfillmentOrderId: order.id, status: { [Op.ne]: 'cancelled' } },
+          transaction
+        });
+        const saleItems = await models.SaleItem.findAll({
+          where: { saleId: order.saleId },
+          transaction,
+          lock: transaction.LOCK.UPDATE
+        });
+        const shippedTotals = await shippedQuantityBySaleItem(order.id, transaction);
+        const fullyShipped = saleItems.every((item) =>
+          (shippedTotals.get(item.id) ?? 0) >= Number(item.quantity) - 0.000001
+        );
+        if (fullyShipped && shipments.length && shipments.every((item) =>
+          item.id === shipment.id || item.status === 'delivered'
+        )) {
+          await order.update({ status: 'delivered', deliveredAt }, { transaction });
+        }
+        return asPlain(shipment);
       });
     }
   };

@@ -5,6 +5,7 @@ import { logger } from '../config/logger.js';
 import { DailyReportRunRepository } from '../repositories/daily-report-run-repository.js';
 import { getReport } from './report-service.js';
 import { getDateInTimeZone } from '../utils/time-zone.js';
+import { operationsMonitoringService } from './operations-monitoring-service.js';
 
 const runs = new DailyReportRunRepository();
 
@@ -81,6 +82,7 @@ export function createDailyReportJob({
       return schedule(cronExpression, () => {
         void runForDate().catch((error) => {
           log.error({ errorCode: error.code ?? 'DAILY_REPORT_FAILED' }, 'daily sales report failed');
+          void operationsMonitoringService.reportJobFailure(error, 'daily-sales-report');
         });
       }, {
         timezone,

@@ -4,18 +4,25 @@ import { asyncHandler } from '../utils/async-handler.js';
 import { successResponse } from '../utils/api-response.js';
 
 export const list = asyncHandler(async (request, response) => {
-  const result = await productService.listProducts(request.validatedQuery, request.user.role === 'admin');
+  const isAdmin = request.user?.role === 'admin';
+  const includeInventoryDetails = Boolean(request.user);
+  const result = await productService.listProducts(request.validatedQuery, isAdmin);
   response.json({
     ...result,
-    data: result.data.map((product) => productDto(product, { includeCostPrice: request.user.role === 'admin' }))
+    data: result.data.map((product) => productDto(product, {
+      includeCostPrice: isAdmin,
+      includeInventoryDetails
+    }))
   });
 });
 
 export const get = asyncHandler(async (request, response) => {
+  const isAdmin = request.user?.role === 'admin';
+  const includeInventoryDetails = Boolean(request.user);
   response.json(successResponse(
     productDto(
-      await productService.getProduct(request.params.id, request.user.role === 'admin'),
-      { includeCostPrice: request.user.role === 'admin' }
+      await productService.getProduct(request.params.id, isAdmin),
+      { includeCostPrice: isAdmin, includeInventoryDetails }
     )
   ));
 });
@@ -24,6 +31,10 @@ export const create = asyncHandler(async (request, response) => {
   response.status(201).json(successResponse(
     productDto(await productService.createProduct(request.body, request.user.id), { includeCostPrice: true })
   ));
+});
+
+export const previewImport = asyncHandler(async (request, response) => {
+  response.json(successResponse(await productService.previewProductImport(request.body.skus)));
 });
 
 export const update = asyncHandler(async (request, response) => {

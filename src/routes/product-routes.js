@@ -1,20 +1,20 @@
 import { Router } from 'express';
-import { changeStock, create, deactivate, get, list, update, uploadImage } from '../controllers/product-controller.js';
-import { authenticate, authorize } from '../middleware/auth.js';
+import { changeStock, create, deactivate, get, list, previewImport, update, uploadImage } from '../controllers/product-controller.js';
+import { authenticate, authorize, optionalAuthenticate } from '../middleware/auth.js';
 import { validate, validateQuery, validateUuidParam } from '../middleware/validate.js';
 import { uploadProductImage } from '../middleware/upload-product-image.js';
 import { requestSchemas } from '../dto/request-schemas.js';
 
 const router = Router();
 
-router.use(authenticate);
 router.param('id', validateUuidParam);
-router.get('/', validateQuery(requestSchemas.productList), list);
-router.get('/:id', get);
-router.post('/', authorize('admin'), validate(requestSchemas.productCreate), create);
-router.patch('/:id', authorize('admin'), validate(requestSchemas.productUpdate), update);
-router.post('/:id/image', authorize('admin'), uploadProductImage, uploadImage);
-router.delete('/:id', authorize('admin'), deactivate);
-router.patch('/:id/stock', authorize('admin'), validate(requestSchemas.stockAdjustment), changeStock);
+router.get('/', optionalAuthenticate, validateQuery(requestSchemas.productList), list);
+router.post('/import-preview', authenticate, authorize('admin'), validate(requestSchemas.productImportPreview), previewImport);
+router.get('/:id', optionalAuthenticate, get);
+router.post('/', authenticate, authorize('admin'), validate(requestSchemas.productCreate), create);
+router.patch('/:id', authenticate, authorize('admin'), validate(requestSchemas.productUpdate), update);
+router.post('/:id/image', authenticate, authorize('admin'), uploadProductImage, uploadImage);
+router.delete('/:id', authenticate, authorize('admin'), deactivate);
+router.patch('/:id/stock', authenticate, authorize('admin'), validate(requestSchemas.stockAdjustment), changeStock);
 
 export default router;

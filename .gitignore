@@ -4,5 +4,6 @@ node_modules/
 !.env.example
 coverage/
 uploads/
+private/hr-documents/
 logs/
 npm-debug.log*

@@ -1,7 +1,22 @@
 import bcrypt from 'bcryptjs';
 import { randomBytes } from 'node:crypto';
+import { mkdir, writeFile } from 'node:fs/promises';
+import { config } from '../src/config/env.js';
 import { sequelize } from '../src/config/database.js';
 import {
+  AuditLog,
+  HRAttendanceRecord,
+  HRCandidate,
+  HREmployee,
+  HREmployeeDocument,
+  HRJobOpening,
+  HRKpiReview,
+  HRLeavePolicy,
+  HRLeaveRequest,
+  HRLifecycleTask,
+  HROvertimeRequest,
+  HRTrainingEnrollment,
+  HRTrainingProgram,
   Customer,
   Equipment,
   InventoryLoss,
@@ -14,11 +29,57 @@ import {
   UserRole,
   Vendor
 } from '../src/config/models.js';
+import {
+  HRDevelopmentPlan,
+  HREmployeeAssignment,
+  HRExpenseClaim,
+  HROrgUnit,
+  HRPosition
+} from '../src/config/hris-extension-models.js';
+import { hrisDocumentStorage } from '../src/services/hris-document-storage.js';
 
-const recordCount = 15;
+const recordCount = 25;
 const productCount = 100;
 const productCategoryCount = 15;
 const pad = (value) => String(value).padStart(2, '0');
+const seedId = (entity, record = 1) =>
+  `a2700000-0000-4000-8000-${String(entity).padStart(4, '0')}${String(record).padStart(8, '0')}`;
+const dateOffset = (days) => {
+  const date = new Date();
+  date.setUTCDate(date.getUTCDate() + days);
+  return date.toISOString().slice(0, 10);
+};
+
+function demoPdf() {
+  const stream = 'BT /F1 12 Tf 20 100 Td (Seed demo HR document) Tj ET\n';
+  const objects = [
+    '<< /Type /Catalog /Pages 2 0 R >>',
+    '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+    '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 144] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>',
+    '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>',
+    `<< /Length ${Buffer.byteLength(stream)} >>\nstream\n${stream}endstream`
+  ];
+  let content = '%PDF-1.4\n';
+  const offsets = [0];
+  for (const [index, object] of objects.entries()) {
+    offsets.push(Buffer.byteLength(content));
+    content += `${index + 1} 0 obj\n${object}\nendobj\n`;
+  }
+  const xrefOffset = Buffer.byteLength(content);
+  content += `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n`;
+  content += offsets.slice(1).map((offset) => `${String(offset).padStart(10, '0')} 00000 n \n`).join('');
+  content += `trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xrefOffset}\n%%EOF\n`;
+  return Buffer.from(content);
+}
+
+async function ensureDemoDocument(storageKey) {
+  await mkdir(config.hrDocumentsDir, { recursive: true });
+  try {
+    await writeFile(hrisDocumentStorage.resolvePath(storageKey), demoPdf(), { flag: 'wx' });
+  } catch (error) {
+    if (error.code !== 'EEXIST') throw error;
+  }
+}
 
 async function seedErp(transaction) {
   const salesmanRole = await UserRole.findOne({
@@ -205,6 +266,311 @@ async function seedErp(transaction) {
       await product.decrement('stock', { by: 1, transaction });
     }
   }
+  return salesmen;
+}
+
+async function seedHris(salesmen, transaction) {
+  const employees = [];
+  for (let index = 0; index < salesmen.length; index += 1) {
+    const salesman = salesmen[index];
+    const suffix = pad(index + 1);
+    const [employee] = await HREmployee.findOrCreate({
+      where: { employeeCode: `SEED-HR-${suffix}` },
+      defaults: {
+        userId: salesman.id,
+        employeeCode: `SEED-HR-${suffix}`,
+        fullName: salesman.name,
+        email: salesman.email,
+        phone: `+62815000000${suffix}`,
+        department: index % 2 === 0 ? 'Operasional' : 'Penjualan',
+        jobTitle: index % 2 === 0 ? 'Staff Operasional' : 'Sales Representative',
+        employmentType: index % 5 === 0 ? 'contract' : 'permanent',
+        hireDate: dateOffset(-400 - index),
+        status: 'active',
+        monthlyBaseSalary: (6500000 + index * 100000).toFixed(2),
+        monthlyFixedAllowance: '500000.00',
+        taxStatus: 'TK0',
+        annualLeaveDays: 12
+      },
+      transaction
+    });
+    employees.push(employee);
+  }
+
+  const [operations] = await HROrgUnit.findOrCreate({
+    where: { code: 'SEED-OPS' },
+    defaults: { id: seedId(1), code: 'SEED-OPS', name: 'Operasional', managerEmployeeId: employees[0].id, active: true },
+    transaction
+  });
+  const [sales] = await HROrgUnit.findOrCreate({
+    where: { code: 'SEED-SALES' },
+    defaults: { id: seedId(1, 2), code: 'SEED-SALES', name: 'Penjualan', parentId: operations.id, managerEmployeeId: employees[1].id, active: true },
+    transaction
+  });
+  const [operationsPosition] = await HRPosition.findOrCreate({
+    where: { code: 'SEED-OPS-STAFF' },
+    defaults: { id: seedId(2), code: 'SEED-OPS-STAFF', title: 'Staff Operasional', grade: 'Staff', description: 'Posisi seed untuk demo HRIS', active: true },
+    transaction
+  });
+  const [salesPosition] = await HRPosition.findOrCreate({
+    where: { code: 'SEED-SALES-REP' },
+    defaults: { id: seedId(2, 2), code: 'SEED-SALES-REP', title: 'Sales Representative', grade: 'Staff', description: 'Posisi seed untuk demo HRIS', active: true },
+    transaction
+  });
+  for (let index = 0; index < employees.length; index += 1) {
+    await HREmployeeAssignment.findOrCreate({
+      where: { id: seedId(3, index + 1) },
+      defaults: {
+        employeeId: employees[index].id,
+        orgUnitId: index % 2 === 0 ? operations.id : sales.id,
+        positionId: index % 2 === 0 ? operationsPosition.id : salesPosition.id,
+        managerEmployeeId: index === 0 ? null : employees[index % 2 === 0 ? 0 : 1].id,
+        effectiveFrom: dateOffset(-200),
+        assignedBy: salesmen[0].id
+      },
+      transaction
+    });
+  }
+
+  const openings = [];
+  for (const [index, title] of ['Staff Gudang', 'Customer Service'].entries()) {
+    const [opening] = await HRJobOpening.findOrCreate({
+      where: { id: seedId(4, index + 1) },
+      defaults: {
+        title,
+        department: index === 0 ? 'Operasional' : 'Layanan Pelanggan',
+        employmentType: 'permanent',
+        description: `Lowongan demo untuk posisi ${title}.`,
+        status: 'open',
+        openingDate: dateOffset(-30 - index),
+        closingDate: null,
+        createdBy: salesmen[0].id
+      },
+      transaction
+    });
+    openings.push(opening);
+  }
+  for (const [index, stage] of ['screening', 'interview', 'applied', 'offer'].entries()) {
+    await HRCandidate.findOrCreate({
+      where: { id: seedId(5, index + 1) },
+      defaults: {
+        openingId: openings[index % openings.length].id,
+        fullName: `Kandidat Demo ${pad(index + 1)}`,
+        email: `seed.candidate${pad(index + 1)}@example.test`,
+        phone: `+62816000000${pad(index + 1)}`,
+        source: index % 2 === 0 ? 'Website karier' : 'Referensi karyawan',
+        stage,
+        notes: 'Data seed demo',
+        appliedAt: new Date(`${dateOffset(-20 + index)}T08:00:00.000Z`)
+      },
+      transaction
+    });
+  }
+
+  for (const [index, employee] of employees.slice(0, 4).entries()) {
+    for (const [taskIndex, lifecycleType] of ['onboarding', 'offboarding'].entries()) {
+      const taskId = seedId(6, index * 2 + taskIndex + 1);
+      await HRLifecycleTask.findOrCreate({
+        where: { id: taskId },
+        defaults: {
+          employeeId: employee.id,
+          lifecycleType,
+          taskName: lifecycleType === 'onboarding' ? 'Pengenalan SOP dan keselamatan kerja' : 'Pengembalian aset perusahaan',
+          dueDate: dateOffset(5 + index),
+          status: index === 0 && taskIndex === 0 ? 'in_progress' : 'pending',
+          notes: 'Tugas checklist demo',
+          assignedTo: salesmen[0].id,
+          createdBy: salesmen[0].id
+        },
+        transaction
+      });
+    }
+
+    const documentId = seedId(7, index + 1);
+    const storageKey = `${documentId}.document`;
+    await ensureDemoDocument(storageKey);
+    await HREmployeeDocument.findOrCreate({
+      where: { id: documentId },
+      defaults: {
+        employeeId: employee.id,
+        category: 'Kepegawaian',
+        title: 'Dokumen identitas demo',
+        storageKey,
+        originalFileName: 'dokumen-demo.pdf',
+        contentType: 'application/pdf',
+        fileSize: demoPdf().length,
+        issueDate: dateOffset(-180),
+        expiryDate: dateOffset(365),
+        status: 'active',
+        createdBy: salesmen[0].id
+      },
+      transaction
+    });
+  }
+
+  const programs = [];
+  for (const [index, title] of ['Pelatihan Layanan Pelanggan', 'Keselamatan Kerja Gudang'].entries()) {
+    const [program] = await HRTrainingProgram.findOrCreate({
+      where: { id: seedId(8, index + 1) },
+      defaults: {
+        title,
+        description: 'Program pelatihan demo untuk karyawan.',
+        provider: 'Tim Internal',
+        startDate: dateOffset(-5 + index),
+        endDate: dateOffset(10 + index),
+        mandatory: index === 1,
+        active: true,
+        createdBy: salesmen[0].id
+      },
+      transaction
+    });
+    programs.push(program);
+  }
+  for (const [index, employee] of employees.slice(0, 6).entries()) {
+    const program = programs[index % programs.length];
+    await HRTrainingEnrollment.findOrCreate({
+      where: { programId: program.id, employeeId: employee.id },
+      defaults: {
+        id: seedId(9, index + 1),
+        status: index === 0 ? 'completed' : index < 3 ? 'in_progress' : 'planned',
+        score: index === 0 ? '92.00' : null,
+        completionDate: index === 0 ? dateOffset(-1) : null,
+        notes: 'Pendaftaran demo',
+        createdBy: salesmen[0].id
+      },
+      transaction
+    });
+  }
+
+  const [annualLeave] = await HRLeavePolicy.findOrCreate({
+    where: { code: 'ANNUAL' },
+    defaults: {
+      id: seedId(10),
+      name: 'Cuti Tahunan',
+      annualQuotaDays: 12,
+      paid: true,
+      active: true
+    },
+    transaction
+  });
+  const leaveRequests = [
+    { employee: employees[2], status: 'approved', daysAgo: -8, requestedDays: '1.00' },
+    { employee: employees[3], status: 'pending', daysAgo: 12, requestedDays: '2.00' }
+  ];
+  for (const [index, request] of leaveRequests.entries()) {
+    const startDate = dateOffset(request.daysAgo);
+    await HRLeaveRequest.findOrCreate({
+      where: { id: seedId(11, index + 1) },
+      defaults: {
+        employeeId: request.employee.id,
+        policyId: annualLeave.id,
+        startDate,
+        endDate: dateOffset(request.daysAgo + Number(request.requestedDays) - 1),
+        requestedDays: request.requestedDays,
+        reason: 'Permohonan demo',
+        status: request.status,
+        decidedBy: request.status === 'approved' ? salesmen[0].id : null,
+        decisionNote: request.status === 'approved' ? 'Disetujui untuk demo' : null,
+        decidedAt: request.status === 'approved' ? new Date() : null
+      },
+      transaction
+    });
+  }
+  await HROvertimeRequest.findOrCreate({
+    where: { id: seedId(12) },
+    defaults: {
+      employeeId: employees[4].id,
+      workDate: dateOffset(-2),
+      hours: '2.00',
+      multiplier: '1.50',
+      reason: 'Penyelesaian stok opname demo',
+      status: 'pending'
+    },
+    transaction
+  });
+
+  for (const [index, status] of ['pending', 'approved', 'paid'].entries()) {
+    await HRExpenseClaim.findOrCreate({
+      where: { id: seedId(13, index + 1) },
+      defaults: {
+        employeeId: employees[index + 5].id,
+        category: index === 0 ? 'Transportasi' : 'Konsumsi',
+        amount: (125000 + index * 50000).toFixed(2),
+        expenseDate: dateOffset(-4 - index),
+        description: 'Klaim reimbursement demo',
+        status,
+        decidedBy: status === 'pending' ? null : salesmen[0].id,
+        decisionNote: status === 'pending' ? null : 'Data seed demo',
+        decidedAt: status === 'pending' ? null : new Date(),
+        paidAt: status === 'paid' ? new Date() : null
+      },
+      transaction
+    });
+  }
+
+  for (const [index, employee] of employees.slice(0, 3).entries()) {
+    await HRDevelopmentPlan.findOrCreate({
+      where: { id: seedId(14, index + 1) },
+      defaults: {
+        employeeId: employee.id,
+        title: 'Pengembangan kompetensi kerja',
+        objective: 'Meningkatkan kompetensi sesuai peran dan target kerja.',
+        action: 'Mengikuti pelatihan internal dan sesi coaching dengan atasan.',
+        dueDate: dateOffset(45 + index),
+        status: index === 0 ? 'in_progress' : 'planned',
+        managerNote: 'Rencana pengembangan demo',
+        createdBy: salesmen[0].id
+      },
+      transaction
+    });
+  }
+  await HRKpiReview.findOrCreate({
+    where: { id: seedId(15) },
+    defaults: {
+      employeeId: employees[1].id,
+      periodStart: dateOffset(-30),
+      periodEnd: dateOffset(-1),
+      metrics: [{ name: 'Pencapaian target', value: 90 }],
+      score: '90.00',
+      managerComment: 'Review demo menunggu persetujuan.',
+      status: 'submitted',
+      createdBy: salesmen[0].id
+    },
+    transaction
+  });
+
+  const attendanceDate = dateOffset(-1);
+  await HRAttendanceRecord.findOrCreate({
+    where: { employeeId: employees[0].id, attendanceDate },
+    defaults: {
+      id: seedId(16, Number(attendanceDate.replaceAll('-', ''))),
+      employeeId: employees[0].id,
+      attendanceDate,
+      checkInAt: new Date(`${attendanceDate}T01:00:00.000Z`),
+      checkOutAt: new Date(`${attendanceDate}T09:00:00.000Z`),
+      status: 'present',
+      source: 'import'
+    },
+    transaction
+  });
+
+  await AuditLog.findOrCreate({
+    where: { id: seedId(17) },
+    defaults: {
+      userId: salesmen[0].id,
+      actorRole: 'admin',
+      action: 'seed_demo',
+      resourceType: 'hris',
+      resourceId: seedId(4),
+      method: 'GET',
+      path: '/api/v1/hris/recruitment/openings',
+      statusCode: 200,
+      outcome: 'success',
+      changedFields: [],
+      requestId: 'seed-hris-demo'
+    },
+    transaction
+  });
 }
 
 try {
@@ -213,9 +579,10 @@ try {
   }
   await sequelize.authenticate();
   await sequelize.transaction(async (transaction) => {
-    await seedErp(transaction);
+    const salesmen = await seedErp(transaction);
+    await seedHris(salesmen, transaction);
   });
-  console.info('ERP seed complete: 100 products, 15 product categories, 15 salesmen, 15 customers, 15 vendors, 15 raw materials, 15 equipment, 15 purchases, 15 inventory losses.');
+  console.info('Demo seed complete: 100 products, 15 product categories, 25 salesmen, customers, vendors, raw materials, equipment and purchases; HRIS employees, recruitment, lifecycle, documents, training, approvals, organization, reimbursements, leave, development and audit records.');
 } finally {
   await sequelize.close();
 }

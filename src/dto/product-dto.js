@@ -1,24 +1,29 @@
-export function productDto(product, { includeCostPrice = false } = {}) {
+export function productDto(product, { includeCostPrice = false, includeInventoryDetails = true } = {}) {
   const result = {
     id: product.id,
     name: product.name,
     sku: product.sku,
-    barcode: product.barcode ?? null,
     category: product.productCategory?.name ?? product.category,
     categoryId: product.categoryId ?? null,
-    vendorId: product.vendorId ?? null,
-    vendorName: product.Vendor?.name ?? product.vendorName ?? null,
+    parentProductId: product.parentProductId ?? null,
+    variantAttributes: product.variantAttributes ?? {},
     brand: product.brand ?? null,
     description: product.description ?? null,
+    warrantyDays: product.warrantyDays ?? 0,
     salePrice: product.salePrice,
-    stock: product.stock,
-    minStock: product.minStock ?? 0,
     unit: product.unit,
     imageUrl: product.imageUrl ?? null,
     active: product.active,
     createdAt: product.createdAt,
     updatedAt: product.updatedAt
   };
+  if (includeInventoryDetails) {
+    result.vendorId = product.vendorId ?? null;
+    result.vendorName = product.Vendor?.name ?? product.vendorName ?? null;
+    result.barcode = product.barcode ?? null;
+    result.stock = product.stock;
+    result.minStock = product.minStock ?? 0;
+  }
   if (includeCostPrice) result.costPrice = product.costPrice;
   return result;
 }

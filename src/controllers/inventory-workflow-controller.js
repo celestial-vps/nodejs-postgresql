@@ -6,6 +6,10 @@ export const listPurchaseOrders = asyncHandler(async (request, response) => {
   response.json(successResponse(await inventoryWorkflowService.listPurchaseOrders(request.validatedQuery)));
 });
 
+export const getPurchasePriceVariance = asyncHandler(async (request, response) => {
+  response.json(successResponse(await inventoryWorkflowService.getPurchasePriceVariance(request.validatedQuery)));
+});
+
 export const createPurchaseOrder = asyncHandler(async (request, response) => {
   response.status(201).json(successResponse(await inventoryWorkflowService.createPurchaseOrder(request.body, request.user.id)));
 });
@@ -115,4 +119,16 @@ export const transitionFulfillmentOrder = asyncHandler(async (request, response)
   response.json(successResponse(await inventoryWorkflowService.transitionFulfillmentOrder(
     request.params.id, request.body
   )));
+});
+
+export const createFulfillmentShipment = asyncHandler(async (request, response) => {
+  response.status(201).json(successResponse(await inventoryWorkflowService.createFulfillmentShipment(
+    request.params.id,
+    request.body,
+    request.user.id
+  )));
+});
+
+export const deliverFulfillmentShipment = asyncHandler(async (request, response) => {
+  response.json(successResponse(await inventoryWorkflowService.deliverFulfillmentShipment(request.params.id)));
 });

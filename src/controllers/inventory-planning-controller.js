@@ -33,6 +33,28 @@ export const createInventoryBin = asyncHandler(async (request, response) => {
   response.status(201).json(successResponse(await inventoryPlanningService.createBin(request.body)));
 });
 
+export const getInventoryCapacityReport = asyncHandler(async (request, response) => {
+  response.json(successResponse(await inventoryPlanningService.capacityReport(request.validatedQuery)));
+});
+
+export const updateWarehouseCapacity = asyncHandler(async (request, response) => {
+  response.json(successResponse(await inventoryPlanningService.updateWarehouseCapacity(
+    request.params.id, request.body
+  )));
+});
+
+export const updateBinCapacity = asyncHandler(async (request, response) => {
+  response.json(successResponse(await inventoryPlanningService.updateBinCapacity(
+    request.params.id, request.body
+  )));
+});
+
+export const getBranchReplenishmentRecommendations = asyncHandler(async (request, response) => {
+  response.json(successResponse(await inventoryPlanningService.branchReplenishmentRecommendations(
+    request.validatedQuery
+  )));
+});
+
 export const listPutawayTasks = asyncHandler(async (request, response) => {
   response.json(successResponse(await inventoryPlanningService.listPutawayTasks(request.validatedQuery)));
 });

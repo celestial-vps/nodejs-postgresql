@@ -1,6 +1,9 @@
 import { randomUUID } from 'node:crypto';
+import { Op } from 'sequelize';
 import { sequelize } from '../config/database.js';
-import { InventoryApproval, User } from '../config/models.js';
+import {
+  InventoryApproval, InventoryLocation, InventoryStocktake, InventoryWarehouse, User, UserNotification
+} from '../config/models.js';
 import { AppError } from '../utils/errors.js';
 import { erpService } from './erp-service.js';
 import { inventoryService } from './inventory-service.js';
@@ -11,6 +14,7 @@ function mapApproval(value) {
     id: row.id,
     requestType: row.requestType,
     payload: row.payload,
+    branchId: row.branchId,
     status: row.status,
     requestedBy: row.requestedBy,
     requesterName: row.requester?.name ?? null,
@@ -28,8 +32,44 @@ export function createInventoryApprovalService({
   inventory = inventoryService,
   erp = erpService,
   approvalModel = InventoryApproval,
-  userModel = User
+  userModel = User,
+  userNotificationModel = UserNotification,
+  locationModel = InventoryLocation,
+  stocktakeModel = InventoryStocktake,
+  warehouseModel = InventoryWarehouse
 } = {}) {
+  async function resolveBranchId(requestType, payload, transaction) {
+    let locationId = payload.locationId;
+    if (requestType === 'writeoff' && !locationId) {
+      locationId = (await inventory.resolveDefaultLocation(transaction)).id;
+    }
+    if (requestType === 'stocktake') {
+      const stocktake = await stocktakeModel.findByPk(payload.stocktakeId, {
+        attributes: ['locationId'],
+        transaction
+      });
+      locationId = stocktake?.locationId;
+    }
+    if (!locationId) {
+      throw new AppError(400, 'APPROVAL_LOCATION_REQUIRED', 'Lokasi gudang permintaan persetujuan tidak ditemukan');
+    }
+    const location = await locationModel.findByPk(locationId, {
+      attributes: ['warehouseId'],
+      transaction
+    });
+    if (!location) {
+      throw new AppError(404, 'APPROVAL_LOCATION_NOT_FOUND', 'Lokasi gudang permintaan persetujuan tidak ditemukan');
+    }
+    const warehouse = await warehouseModel.findByPk(location.warehouseId, {
+      attributes: ['branchId'],
+      transaction
+    });
+    if (!warehouse?.branchId) {
+      throw new AppError(404, 'APPROVAL_BRANCH_NOT_FOUND', 'Cabang lokasi permintaan persetujuan tidak ditemukan');
+    }
+    return warehouse.branchId;
+  }
+
   async function loadApproval(id, transaction) {
     return approvalModel.findByPk(id, {
       include: [
@@ -46,10 +86,12 @@ export function createInventoryApprovalService({
         throw new AppError(400, 'INVALID_APPROVAL_TYPE', 'Jenis persetujuan inventory tidak dikenal');
       }
       return db.transaction(async (transaction) => {
+        const branchId = await resolveBranchId(requestType, payload, transaction);
         const approval = await approvalModel.create({
           id: randomUUID(),
           requestType,
           payload,
+          branchId,
           status: 'pending',
           requestedBy
         }, { transaction });
@@ -57,8 +99,12 @@ export function createInventoryApprovalService({
       });
     },
 
-    async list({ page = 1, limit = 20, status = 'pending' } = {}) {
+    async list({ page = 1, limit = 20, status = 'pending', branchIds } = {}) {
+      if (Array.isArray(branchIds) && branchIds.length === 0) {
+        return { data: [], pagination: { page, limit, total: 0 } };
+      }
       const where = status === 'all' ? {} : { status };
+      if (Array.isArray(branchIds)) where.branchId = { [Op.in]: branchIds };
       const result = await approvalModel.findAndCountAll({
         where,
         include: [
@@ -76,7 +122,7 @@ export function createInventoryApprovalService({
       };
     },
 
-    async approve(id, actorId, decisionNote = null) {
+    async approve(id, actorId, decisionNote = null, branchIds = null) {
       return db.transaction(async (transaction) => {
         const approval = await approvalModel.findByPk(id, {
           transaction,
@@ -88,6 +134,9 @@ export function createInventoryApprovalService({
         }
         if (approval.requestedBy === actorId) {
           throw new AppError(403, 'SELF_APPROVAL_FORBIDDEN', 'Pemohon tidak dapat menyetujui permintaannya sendiri');
+        }
+        if (Array.isArray(branchIds) && !branchIds.includes(approval.branchId)) {
+          throw new AppError(403, 'BRANCH_ACCESS_DENIED', 'Akun tidak memiliki akses ke cabang permintaan ini');
         }
         let result;
         if (approval.requestType === 'adjustment') {
@@ -106,11 +155,18 @@ export function createInventoryApprovalService({
           decisionNote,
           result: result?.get ? result.get({ plain: true }) : result
         }, { transaction });
+        await userNotificationModel.create({
+          userId: approval.requestedBy,
+          category: 'approval',
+          title: 'Permintaan inventory disetujui',
+          body: `Permintaan ${approval.requestType} telah disetujui.`,
+          data: { approvalId: approval.id, requestType: approval.requestType, status: 'approved' }
+        }, { transaction });
         return mapApproval(await loadApproval(approval.id, transaction));
       });
     },
 
-    async reject(id, actorId, decisionNote) {
+    async reject(id, actorId, decisionNote, branchIds = null) {
       return db.transaction(async (transaction) => {
         const approval = await approvalModel.findByPk(id, {
           transaction,
@@ -123,11 +179,21 @@ export function createInventoryApprovalService({
         if (approval.requestedBy === actorId) {
           throw new AppError(403, 'SELF_APPROVAL_FORBIDDEN', 'Pemohon tidak dapat menolak permintaannya sendiri');
         }
+        if (Array.isArray(branchIds) && !branchIds.includes(approval.branchId)) {
+          throw new AppError(403, 'BRANCH_ACCESS_DENIED', 'Akun tidak memiliki akses ke cabang permintaan ini');
+        }
         await approval.update({
           status: 'rejected',
           decisionBy: actorId,
           decisionAt: new Date(),
           decisionNote
+        }, { transaction });
+        await userNotificationModel.create({
+          userId: approval.requestedBy,
+          category: 'approval',
+          title: 'Permintaan inventory ditolak',
+          body: `Permintaan ${approval.requestType} telah ditolak.`,
+          data: { approvalId: approval.id, requestType: approval.requestType, status: 'rejected' }
         }, { transaction });
         return mapApproval(await loadApproval(approval.id, transaction));
       });

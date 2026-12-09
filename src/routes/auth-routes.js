@@ -10,6 +10,7 @@ import {
   regenerateMfaRecoveryCodes,
   refresh,
   register,
+  registerCustomerAccount,
   revokeOwnSession,
   startMfaEnrollment
 } from '../controllers/auth-controller.js';
@@ -21,6 +22,7 @@ import { requestSchemas } from '../dto/request-schemas.js';
 const router = Router();
 
 router.post('/register', redisRateLimit({ keyPrefix: 'rate:register', limit: 10, windowSeconds: 60 }), validate(requestSchemas.userRegister), register);
+router.post('/register/customer', redisRateLimit({ keyPrefix: 'rate:register:customer', limit: 10, windowSeconds: 60 }), validate(requestSchemas.customerRegister), registerCustomerAccount);
 router.post('/login', redisRateLimit({ keyPrefix: 'rate:login', limit: 10, windowSeconds: 60 }), validate(requestSchemas.login), login);
 router.post('/login/mfa', redisRateLimit({ keyPrefix: 'rate:login:mfa', limit: 5, windowSeconds: 60 }), validate(requestSchemas.loginMfa), completeMfaLogin);
 router.post('/refresh', redisRateLimit({ keyPrefix: 'rate:refresh', limit: 20, windowSeconds: 60 }), validate(requestSchemas.refresh), refresh);

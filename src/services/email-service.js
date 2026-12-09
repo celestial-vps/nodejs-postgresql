@@ -2,6 +2,7 @@ import { createTransport } from 'nodemailer';
 import { config } from '../config/env.js';
 import { logger } from '../config/logger.js';
 import { EmailOutboxRepository } from '../repositories/email-outbox-repository.js';
+import { operationsMonitoringService } from './operations-monitoring-service.js';
 
 const outbox = new EmailOutboxRepository();
 
@@ -35,6 +36,8 @@ export function receiptEmailContent(payload) {
       `Diskon: ${payload.discountAmount}`,
       `Pajak: ${payload.taxAmount}`,
       `Total: ${payload.total}`,
+      ...(Number(payload.giftCardAmount ?? 0) > 0 ? [`Gift card: ${payload.giftCardAmount}`] : []),
+      ...(Number(payload.storeCreditAmount ?? 0) > 0 ? [`Store credit: ${payload.storeCreditAmount}`] : []),
       `Dibayar: ${payload.amountPaid}`,
       `Kembalian: ${payload.changeDue}`
     ].join('\n'),
@@ -45,6 +48,8 @@ export function receiptEmailContent(payload) {
       `<p>Diskon: ${escapeHtml(payload.discountAmount)}</p>` +
       `<p>Pajak: ${escapeHtml(payload.taxAmount)}</p>` +
       `<p>Total: ${escapeHtml(payload.total)}</p>` +
+      (Number(payload.giftCardAmount ?? 0) > 0 ? `<p>Gift card: ${escapeHtml(payload.giftCardAmount)}</p>` : '') +
+      (Number(payload.storeCreditAmount ?? 0) > 0 ? `<p>Store credit: ${escapeHtml(payload.storeCreditAmount)}</p>` : '') +
       `<p>Dibayar: ${escapeHtml(payload.amountPaid)}</p>` +
       `<p>Kembalian: ${escapeHtml(payload.changeDue)}</p>`
   };
@@ -79,6 +84,7 @@ export function createEmailWorker({
           log.error({ err: rescheduleError, outboxId: message.id }, 'receipt email retry scheduling failed');
         }
         log.error({ errorCode, outboxId: message.id, attempt: message.attempts }, 'receipt email delivery failed');
+        void operationsMonitoringService.reportJobFailure(error, 'email-outbox-delivery');
       }
     }
   }
@@ -86,7 +92,10 @@ export function createEmailWorker({
   function runOnce() {
     if (batchPromise) return batchPromise;
     batchPromise = processBatch()
-      .catch((error) => log.error({ err: error }, 'receipt email outbox batch failed'))
+      .catch((error) => {
+        log.error({ err: error }, 'receipt email outbox batch failed');
+        void operationsMonitoringService.reportJobFailure(error, 'email-outbox-batch');
+      })
       .finally(() => { batchPromise = undefined; });
     return batchPromise;
   }

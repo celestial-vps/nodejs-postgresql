@@ -2,9 +2,13 @@ import { createHash, randomUUID } from 'node:crypto';
 import { Op, UniqueConstraintError } from 'sequelize';
 import { sequelize } from '../config/database.js';
 import {
+  Customer,
+  CustomerStoreCreditTransaction,
   InventoryEvent,
   InventoryMovement,
   InventorySerial,
+  PosGiftCard,
+  PosGiftCardTransaction,
   Sale,
   SaleItem,
   SaleReturn,
@@ -51,6 +55,8 @@ function mapReturn(returnRow) {
     reason: row.reason,
     refundPaymentMethod: row.refundPaymentMethod,
     refundAmount: row.refundAmount,
+    giftCardRefundAmount: row.giftCardRefundAmount ?? '0.00',
+    storeCreditRefundAmount: row.storeCreditRefundAmount ?? '0.00',
     revenueAmount: row.revenueAmount,
     taxAmount: row.taxAmount,
     restockedCost: row.restockedCost,
@@ -80,7 +86,7 @@ export function createSalesReturnService({
   async function findReturn(id, transaction) {
     return SaleReturn.findByPk(id, {
       include: [
-        { model: Sale, as: 'sale', attributes: ['id', 'total', 'paymentMethod'] },
+        { model: Sale, as: 'sale', attributes: ['id', 'total', 'paymentMethod', 'giftCardAmount', 'storeCreditAmount', 'customerId'] },
         {
           model: SaleReturnLine,
           as: 'lines',
@@ -134,6 +140,8 @@ export function createSalesReturnService({
         createdAt: sale.createdAt,
         total: sale.total,
         paymentMethod: sale.paymentMethod,
+        giftCardAmount: sale.giftCardAmount ?? '0.00',
+        customerId: sale.customerId ?? null,
         items: sale.items.map((item) => {
           const returnedQuantity = returned.get(item.id) ?? 0;
           return {
@@ -158,6 +166,17 @@ export function createSalesReturnService({
           };
         })
       };
+    },
+
+    async getReturnableSaleForCustomer(saleId, userId) {
+      const customer = await Customer.findOne({ where: { userId, active: true } });
+      if (!customer) throw new AppError(404, 'CUSTOMER_PROFILE_NOT_FOUND', 'Profil pelanggan tidak ditemukan');
+      const sale = await Sale.findOne({
+        where: { id: saleId, customerId: customer.id, status: 'done' },
+        attributes: ['id']
+      });
+      if (!sale) throw new AppError(404, 'SALE_NOT_RETURNABLE', 'Transaksi milik pelanggan tidak ditemukan');
+      return this.getReturnableSale(saleId);
     },
 
     async list({ page = 1, limit = 20, search = '' }) {
@@ -192,13 +211,43 @@ export function createSalesReturnService({
       };
     },
 
-    async create({ saleId, input, actorId, idempotencyKey }) {
+    async listMine(userId, { page = 1, limit = 20 }) {
+      const result = await SaleReturn.findAndCountAll({
+        include: [
+          {
+            model: Sale,
+            as: 'sale',
+            attributes: ['id', 'total', 'paymentMethod', 'userId'],
+            where: { userId },
+            required: true
+          },
+          {
+            model: SaleReturnLine,
+            as: 'lines',
+            include: [
+              { model: SaleItem, as: 'saleItem', attributes: ['productName', 'sku'] },
+              { model: InventorySerial, as: 'serial', attributes: ['serialNumber'] }
+            ]
+          }
+        ],
+        order: [['createdAt', 'DESC'], ['id', 'DESC']],
+        limit,
+        offset: (page - 1) * limit,
+        distinct: true
+      });
+      return {
+        data: result.rows.map(mapReturn),
+        pagination: { page, limit, total: result.count }
+      };
+    },
+
+    async create({ saleId, input, actorId, idempotencyKey, transaction: parentTransaction }) {
       const requestHash = fingerprint(saleId, input);
       const existing = await existingIdempotent(idempotencyKey, requestHash);
       if (existing) return mapReturn(existing);
 
       try {
-        return await db.transaction(async (transaction) => {
+        const execute = async (transaction) => {
           const retry = await existingIdempotent(idempotencyKey, requestHash, transaction);
           if (retry) return mapReturn(retry);
 
@@ -351,14 +400,78 @@ export function createSalesReturnService({
           }
 
           const refundAmount = refundRevenue + refundTax;
+          const previousReturns = await SaleReturn.findAll({
+            where: { saleId: sale.id },
+            attributes: ['refundAmount'],
+            transaction
+          });
+          const previousRefundAmount = previousReturns.reduce(
+            (sum, previousReturn) => sum + toCents(previousReturn.refundAmount),
+            0
+          );
+          const saleTotal = toCents(sale.total);
+          if (previousRefundAmount + refundAmount > saleTotal) {
+            throw new AppError(409, 'RETURN_REFUND_EXCEEDED', 'Nilai refund melebihi total transaksi yang tersisa');
+          }
+          const originalGiftCardAmount = toCents(String(sale.giftCardAmount ?? '0'));
+          const originalStoreCreditAmount = toCents(String(sale.storeCreditAmount ?? '0'));
+          let giftCardRefundAmount = 0;
+          let storeCreditRefundAmount = 0;
+          if (originalGiftCardAmount > 0 && input.refundPaymentMethod === undefined) {
+            const cardRefundBefore = Math.round(originalGiftCardAmount * previousRefundAmount / saleTotal);
+            const cardRefundAfter = Math.round(
+              originalGiftCardAmount * (previousRefundAmount + refundAmount) / saleTotal
+            );
+            giftCardRefundAmount = cardRefundAfter - cardRefundBefore;
+          }
+          if (originalStoreCreditAmount > 0 && input.refundPaymentMethod === undefined) {
+            const creditRefundBefore = Math.round(originalStoreCreditAmount * previousRefundAmount / saleTotal);
+            const creditRefundAfter = Math.round(
+              originalStoreCreditAmount * (previousRefundAmount + refundAmount) / saleTotal
+            );
+            storeCreditRefundAmount = creditRefundAfter - creditRefundBefore;
+          }
+          let giftCard;
+          let giftCardBalanceAfter = 0;
+          if (giftCardRefundAmount > 0) {
+            if (!sale.giftCardId) {
+              throw new AppError(409, 'GIFT_CARD_REFUND_UNAVAILABLE', 'Gift card transaksi asal tidak tersedia; pilih metode refund lain');
+            }
+            giftCard = await PosGiftCard.findByPk(sale.giftCardId, {
+              transaction,
+              lock: transaction.LOCK.UPDATE
+            });
+            if (!giftCard || giftCard.status === 'void' ||
+                (giftCard.expiresAt && new Date(giftCard.expiresAt) <= new Date())) {
+              throw new AppError(409, 'GIFT_CARD_REFUND_UNAVAILABLE', 'Gift card transaksi asal tidak aktif atau kedaluwarsa; pilih metode refund lain');
+            }
+            giftCardBalanceAfter = toCents(giftCard.balance) + giftCardRefundAmount;
+            if (giftCardBalanceAfter > toCents(giftCard.initialBalance)) {
+              throw new AppError(409, 'GIFT_CARD_BALANCE_LIMIT', 'Refund melebihi saldo maksimum gift card');
+            }
+          }
+          if (input.refundPaymentMethod === 'store_credit') {
+            if (!sale.customerId) {
+              throw new AppError(409, 'STORE_CREDIT_CUSTOMER_REQUIRED', 'Retur store credit memerlukan transaksi dengan pelanggan terdaftar');
+            }
+            storeCreditRefundAmount = refundAmount;
+          }
+          const refundPaymentMethod = input.refundPaymentMethod ??
+            (storeCreditRefundAmount === refundAmount && storeCreditRefundAmount > 0
+              ? 'store_credit'
+              : giftCardRefundAmount === refundAmount && giftCardRefundAmount > 0
+                ? 'gift_card'
+                : sale.paymentMethod);
           const saleReturn = await SaleReturn.create({
             id: randomUUID(),
             saleId: sale.id,
             idempotencyKey,
             requestHash,
             reason: input.reason,
-            refundPaymentMethod: input.refundPaymentMethod ?? sale.paymentMethod,
+            refundPaymentMethod,
             refundAmount: fromCents(refundAmount),
+            giftCardRefundAmount: fromCents(giftCardRefundAmount),
+            storeCreditRefundAmount: fromCents(storeCreditRefundAmount),
             revenueAmount: fromCents(refundRevenue),
             taxAmount: fromCents(refundTax),
             restockedCost: fromCents(restockedCost),
@@ -368,6 +481,44 @@ export function createSalesReturnService({
             linePlans.map((line) => ({ id: randomUUID(), returnId: saleReturn.id, ...line })),
             { transaction }
           );
+          if (giftCardRefundAmount > 0) {
+            await giftCard.update({
+              balance: fromCents(giftCardBalanceAfter),
+              status: 'active'
+            }, { transaction });
+            await PosGiftCardTransaction.create({
+              id: randomUUID(),
+              giftCardId: giftCard.id,
+              transactionType: 'refund',
+              amount: fromCents(giftCardRefundAmount),
+              balanceAfter: fromCents(giftCardBalanceAfter),
+              saleId: sale.id,
+              saleReturnId: saleReturn.id,
+              createdBy: actorId,
+              createdAt: new Date()
+            }, { transaction });
+          }
+          if (storeCreditRefundAmount > 0) {
+            const customer = await Customer.findByPk(sale.customerId, {
+              transaction,
+              lock: transaction.LOCK.UPDATE
+            });
+            if (!customer || !customer.active) {
+              throw new AppError(409, 'STORE_CREDIT_CUSTOMER_UNAVAILABLE', 'Akun pelanggan untuk store credit tidak tersedia');
+            }
+            const balanceAfter = toCents(String(customer.storeCreditBalance ?? '0')) + storeCreditRefundAmount;
+            await customer.update({ storeCreditBalance: fromCents(balanceAfter) }, { transaction });
+            await CustomerStoreCreditTransaction.create({
+              id: randomUUID(),
+              customerId: customer.id,
+              transactionType: 'credit',
+              amount: fromCents(storeCreditRefundAmount),
+              balanceAfter: fromCents(balanceAfter),
+              saleReturnId: saleReturn.id,
+              createdBy: actorId,
+              createdAt: new Date()
+            }, { transaction });
+          }
           await inventory.restorePosSaleReturn({
             returnId: saleReturn.id,
             actorId,
@@ -375,7 +526,8 @@ export function createSalesReturnService({
           }, transaction);
           await accountingPoster(saleReturn, transaction);
           return mapReturn(await findReturn(saleReturn.id, transaction));
-        });
+        };
+        return parentTransaction ? await execute(parentTransaction) : await db.transaction(execute);
       } catch (error) {
         if (idempotencyKey && error instanceof UniqueConstraintError) {
           const duplicate = await existingIdempotent(idempotencyKey, requestHash);
@@ -389,5 +541,7 @@ export function createSalesReturnService({
 
 const salesReturnService = createSalesReturnService();
 export const getReturnableSale = (...args) => salesReturnService.getReturnableSale(...args);
+export const getReturnableSaleForCustomer = (...args) => salesReturnService.getReturnableSaleForCustomer(...args);
 export const listSalesReturns = (...args) => salesReturnService.list(...args);
+export const listMySalesReturns = (...args) => salesReturnService.listMine(...args);
 export const createSalesReturn = (...args) => salesReturnService.create(...args);

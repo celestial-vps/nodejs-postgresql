@@ -72,7 +72,7 @@ function parseSettlementCsv(csv) {
     const paymentMethod = cells[column.payment_method];
     const amountText = cells[column.amount];
     const paidAt = column.paid_at === undefined ? null : cells[column.paid_at] || null;
-    if (!reference || !['cash', 'bank_transfer', 'card'].includes(paymentMethod)) {
+    if (!reference || !['cash', 'bank_transfer', 'card', 'qris', 'edc'].includes(paymentMethod)) {
       throw new AppError(400, 'INVALID_SETTLEMENT_CSV', `CSV row ${index + 2} has an invalid reference or payment method`);
     }
     let amount;
@@ -112,7 +112,6 @@ export function createPosExtendedService({
     async getCurrentShift(userId) {
       const shift = await models.CashierShift.findOne({
         where: { userId, status: 'open' },
-        include: [{ model: models.InventoryWarehouse, as: 'warehouse', required: false }],
         order: [['openedAt', 'DESC']]
       });
       return plain(shift);
@@ -151,10 +150,21 @@ export function createPosExtendedService({
           throw new AppError(404, 'CASHIER_SHIFT_NOT_FOUND', 'Cashier shift not found');
         }
         if (shift.status !== 'open') throw new AppError(409, 'CASHIER_SHIFT_ALREADY_CLOSED', 'Cashier shift is already closed');
-        const salesTotal = await models.Sale.sum('total', {
-          where: { cashierShiftId: id, status: 'done', paymentMethod: 'cash' },
-          transaction
-        });
+        const cashSalesWhere = { cashierShiftId: id, status: 'done', paymentMethod: 'cash' };
+        const [salesTotal, giftCardTotal, storeCreditTotal] = await Promise.all([
+          models.Sale.sum('total', {
+            where: cashSalesWhere,
+            transaction
+          }),
+          models.Sale.sum('giftCardAmount', {
+            where: cashSalesWhere,
+            transaction
+          }),
+          models.Sale.sum('storeCreditAmount', {
+            where: cashSalesWhere,
+            transaction
+          })
+        ]);
         const returnsTotal = await db.query(
           `SELECT COALESCE(SUM(sr.refund_amount), 0)::numeric(12,2) AS total
            FROM sale_returns sr
@@ -165,6 +175,8 @@ export function createPosExtendedService({
         const expectedCents =
           toCents(String(shift.openingFloat)) +
           toCents(String(salesTotal ?? '0.00')) -
+          toCents(String(giftCardTotal ?? '0.00')) -
+          toCents(String(storeCreditTotal ?? '0.00')) -
           toCents(String(returnsTotal[0]?.total ?? '0.00'));
         const expected = fromSignedCents(expectedCents);
         const difference = fromSignedCents(toCents(String(countedCash)) - expectedCents);
@@ -221,10 +233,63 @@ export function createPosExtendedService({
       return plain(policy);
     },
 
-    async listPriceRules({ page = 1, limit = 100, productId, channel, warehouseId, active } = {}) {
+    async simulatePriceChange({ productId, unitPrice, expectedMonthlyUnits, priceElasticity }) {
+      const product = await models.Product.findByPk(productId);
+      if (!product?.active) throw new AppError(404, 'PRODUCT_NOT_FOUND', 'Produk tidak ditemukan atau nonaktif');
+      const policy = await models.PosBusinessPolicy.findByPk(1);
+      if (!policy) throw new Error('POS business policy is missing; apply database migration 028-pos-business-policies');
+
+      const costCents = toCents(product.costPrice);
+      const currentPriceCents = toCents(product.salePrice);
+      const proposedPriceCents = toCents(unitPrice);
+      const currentMarginExact = currentPriceCents > 0
+        ? ((currentPriceCents - costCents) / currentPriceCents) * 100
+        : null;
+      const proposedMarginExact = ((proposedPriceCents - costCents) / proposedPriceCents) * 100;
+      const currentMarginPercent = currentMarginExact === null ? null : Number(currentMarginExact.toFixed(2));
+      const proposedMarginPercent = Number(proposedMarginExact.toFixed(2));
+      const minimumMarginPercent = Number(policy.minimumMarginPercent ?? 0);
+      const result = {
+        productId: product.id,
+        currentPrice: fromCents(currentPriceCents),
+        proposedPrice: fromCents(proposedPriceCents),
+        costPrice: fromCents(costCents),
+        grossProfit: fromSignedCents(proposedPriceCents - costCents),
+        currentMarginPercent,
+        proposedMarginPercent,
+        minimumMarginPercent,
+        belowMinimumMargin: proposedMarginExact < minimumMarginPercent
+      };
+      if (expectedMonthlyUnits !== undefined && priceElasticity !== undefined) {
+        const currentUnits = Number(expectedMonthlyUnits);
+        const elasticity = Number(priceElasticity);
+        if (!Number.isFinite(currentUnits) || currentUnits <= 0 ||
+            !Number.isFinite(elasticity) || elasticity < -5 || elasticity > 0 ||
+            currentPriceCents <= 0) {
+          throw new AppError(400, 'INVALID_PRICE_SIMULATION_ASSUMPTIONS', 'Asumsi volume atau elastisitas harga tidak valid');
+        }
+        const volumeFactor = (proposedPriceCents / currentPriceCents) ** elasticity;
+        const projectedUnits = currentUnits * volumeFactor;
+        result.assumptions = { expectedMonthlyUnits: currentUnits, priceElasticity: elasticity };
+        result.currentScenario = {
+          expectedMonthlyUnits: Number(currentUnits.toFixed(2)),
+          revenue: fromSignedCents(Math.round(currentUnits * currentPriceCents)),
+          grossProfit: fromSignedCents(Math.round(currentUnits * (currentPriceCents - costCents)))
+        };
+        result.proposedScenario = {
+          expectedMonthlyUnits: Number(projectedUnits.toFixed(2)),
+          revenue: fromSignedCents(Math.round(projectedUnits * proposedPriceCents)),
+          grossProfit: fromSignedCents(Math.round(projectedUnits * (proposedPriceCents - costCents)))
+        };
+      }
+      return result;
+    },
+
+    async listPriceRules({ page = 1, limit = 100, productId, customerId, channel, warehouseId, active } = {}) {
       const result = await models.PosPriceRule.findAndCountAll({
         where: {
           ...(productId ? { productId } : {}),
+          ...(customerId ? { customerId } : {}),
           ...(channel ? { channel } : {}),
           ...(warehouseId ? { warehouseId } : {}),
           ...(active === undefined ? {} : { active })
@@ -236,17 +301,25 @@ export function createPosExtendedService({
       return { data: result.rows.map(plain), pagination: { page, limit, total: result.count } };
     },
 
-    async quoteCurrentPrices({ productIds, channel, warehouseId }) {
+    async quoteCurrentPrices({ productIds, customerId, channel, warehouseId, requester }) {
+      if (requester?.role === 'salesman' && customerId) {
+        const customer = await models.Customer.findOne({
+          where: { id: customerId, salesmanId: requester.id, active: true }
+        });
+        if (!customer) throw new AppError(403, 'CUSTOMER_NOT_ASSIGNED', 'Customer is not assigned to this salesman');
+      }
       const rules = await resolveCurrentPriceRules({
         productIds,
         channel,
+        customerId,
         warehouseId,
         model: models.PosPriceRule
       });
       return [...rules.values()].map((rule) => ({
         productId: rule.productId,
         priceRuleId: rule.id,
-        unitPrice: rule.unitPrice
+        unitPrice: rule.unitPrice,
+        minimumQuantity: rule.minimumQuantity ?? 1
       }));
     },
 
@@ -257,6 +330,10 @@ export function createPosExtendedService({
           lock: transaction.LOCK.UPDATE
         });
         if (!product?.active) throw new AppError(400, 'INVALID_PRODUCT', 'Produk tidak ditemukan atau nonaktif');
+        if (input.customerId) {
+          const customer = await models.Customer.findByPk(input.customerId, { transaction });
+          if (!customer?.active) throw new AppError(400, 'INVALID_CUSTOMER', 'Customer tidak ditemukan atau nonaktif');
+        }
         if (input.warehouseId) {
           const warehouse = await models.InventoryWarehouse.findByPk(input.warehouseId, { transaction });
           if (!warehouse?.active) throw new AppError(400, 'INVALID_WAREHOUSE', 'Gudang tidak ditemukan atau nonaktif');
@@ -264,6 +341,7 @@ export function createPosExtendedService({
         const existing = await models.PosPriceRule.findAll({
           where: {
             productId: input.productId,
+            customerId: input.customerId ?? null,
             channel: input.channel,
             warehouseId: input.warehouseId ?? null,
             active: true
@@ -282,6 +360,7 @@ export function createPosExtendedService({
         return plain(await models.PosPriceRule.create({
           id: randomUUID(),
           ...input,
+          customerId: input.customerId ?? null,
           warehouseId: input.warehouseId ?? null,
           active: true,
           createdBy: actorId
@@ -300,6 +379,9 @@ export function createPosExtendedService({
     async enqueueOfflineSale({ userId, idempotencyKey, sale }) {
       const { error, value } = requestSchemas.saleCreate.validate(sale, { abortEarly: false, convert: true });
       if (error) throw new AppError(400, 'INVALID_OFFLINE_SALE', error.details.map((detail) => detail.message).join('; '));
+      if (value.paymentMethod !== 'cash' || value.giftCardCode) {
+        throw new AppError(409, 'OFFLINE_CASH_ONLY', 'Mode offline hanya mendukung pembayaran tunai');
+      }
       const requestHash = fingerprint(value);
       const existing = await models.PosOfflineSubmission.findOne({ where: { userId, idempotencyKey } });
       if (existing) {
@@ -376,6 +458,9 @@ export function createPosExtendedService({
       if (!row.shouldSync) return row.submission;
       const requestKey = row.submission.idempotencyKey;
       try {
+        if (row.submission.payload.paymentMethod !== 'cash' || row.submission.payload.giftCardCode) {
+          throw new AppError(409, 'OFFLINE_CASH_ONLY', 'Transaksi offline non-tunai memerlukan pemeriksaan dan harus dibuat ulang saat online');
+        }
         const sale = await saleCreator({
           input: row.submission.payload,
           userId: row.submission.userId,
@@ -685,7 +770,10 @@ export function createPosExtendedService({
       const rows = await db.query(
         `SELECT status, payment_method AS "paymentMethod", channel,
                 COUNT(*)::integer AS transactions,
-                COALESCE(SUM(total), 0)::numeric(14,2) AS total
+                COALESCE(SUM(total), 0)::numeric(14,2) AS total,
+                COALESCE(SUM(total - gift_card_amount - store_credit_amount), 0)::numeric(14,2) AS "externalTender",
+                COALESCE(SUM(gift_card_amount), 0)::numeric(14,2) AS "giftCardTender",
+                COALESCE(SUM(store_credit_amount), 0)::numeric(14,2) AS "storeCreditTender"
          FROM sales
          WHERE created_at >= :start AND created_at < :end
            AND (:warehouseId::uuid IS NULL OR warehouse_id = :warehouseId)
@@ -723,7 +811,18 @@ export function createPosExtendedService({
           result.completed += count;
           result.transactions += count;
           result.grossSales += total;
-          result.paymentMethods[row.paymentMethod] = (result.paymentMethods[row.paymentMethod] ?? 0) + total;
+          const externalTender = Number(row.externalTender ?? row.total);
+          const giftCardTender = Number(row.giftCardTender ?? 0);
+          const storeCreditTender = Number(row.storeCreditTender ?? 0);
+          if (externalTender > 0) {
+            result.paymentMethods[row.paymentMethod] = (result.paymentMethods[row.paymentMethod] ?? 0) + externalTender;
+          }
+          if (giftCardTender > 0) {
+            result.paymentMethods['gift card'] = (result.paymentMethods['gift card'] ?? 0) + giftCardTender;
+          }
+          if (storeCreditTender > 0) {
+            result.paymentMethods['store credit'] = (result.paymentMethods['store credit'] ?? 0) + storeCreditTender;
+          }
           result.channels[row.channel] = (result.channels[row.channel] ?? 0) + total;
         } else if (row.status === 'waiting') result.pending += count;
         else if (row.status === 'failed') result.failed += count;

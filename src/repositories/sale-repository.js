@@ -18,6 +18,30 @@ export class SaleRepository {
     });
   }
 
+  async findMine(userId, query) {
+    const result = await Sale.findAndCountAll({
+      where: {
+        userId,
+        ...(query.status ? { status: query.status } : {})
+      },
+      include: [{ model: SaleItem, as: 'items' }],
+      order: [['createdAt', 'DESC']],
+      limit: query.limit,
+      offset: (query.page - 1) * query.limit,
+      distinct: true
+    });
+    const count = Array.isArray(result.count) ? result.count.length : result.count;
+    return {
+      data: result.rows,
+      pagination: {
+        page: query.page,
+        limit: query.limit,
+        total: count,
+        totalPages: Math.ceil(count / query.limit)
+      }
+    };
+  }
+
   async createWithOutbox({ sale, items, event }, transaction) {
     const created = await Sale.create(sale, { transaction });
     await SaleItem.bulkCreate(items.map((item) => ({ ...item, saleId: created.id })), { transaction });

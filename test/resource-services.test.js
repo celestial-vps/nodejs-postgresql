@@ -83,6 +83,27 @@ test('customer service validates the assigned salesman within its transaction', 
     database: { transaction: (callback) => callback(transaction) }
   });
 
+  test('customer loyalty history is limited to the authenticated customer and newest 100 ledger entries', async () => {
+    const query = {};
+    const customerRepository = {
+      findByAccountId: async (userId) => ({ id: 'customer-id', userId, loyaltyPoints: 28, membershipTier: 'silver' })
+    };
+    const loyaltyTransactionModel = {
+      findAll: async (options) => (Object.assign(query, options), [{ id: 'loyalty-transaction' }])
+    };
+    const service = createCustomerService({ customerRepository, loyaltyTransactionModel });
+
+    assert.deepEqual(await service.getMyLoyaltyHistory('user-id'), {
+      balance: 28,
+      membershipTier: 'silver',
+      transactions: [{ id: 'loyalty-transaction' }]
+    });
+    assert.deepEqual(query.where, { customerId: 'customer-id' });
+    assert.deepEqual(query.attributes, ['id', 'transactionType', 'points', 'description', 'saleId', 'createdAt']);
+    assert.deepEqual(query.order, [['createdAt', 'DESC'], ['id', 'DESC']]);
+    assert.equal(query.limit, 100);
+  });
+
   test('customer repository scopes salesman queries to assigned customers', async (t) => {
     let query;
     t.mock.method(Customer, 'findAndCountAll', async (options) => {

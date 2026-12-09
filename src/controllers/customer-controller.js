@@ -2,6 +2,7 @@ import { customerService } from '../services/customer-service.js';
 import { customerDto } from '../dto/customer-dto.js';
 import { asyncHandler } from '../utils/async-handler.js';
 import { successResponse } from '../utils/api-response.js';
+import { getCustomerRfm } from '../services/customer-analytics-service.js';
 
 export const listCustomers = asyncHandler(async (request, response, next) => {
   try {
@@ -13,6 +14,48 @@ export const listCustomers = asyncHandler(async (request, response, next) => {
   } catch (error) {
     next(error);
   }
+});
+
+export const getCustomerRfmAnalytics = asyncHandler(async (request, response) => {
+  response.json(successResponse(await getCustomerRfm(request.validatedQuery)));
+});
+
+export const getMyCustomerProfile = asyncHandler(async (request, response) => {
+  response.json(successResponse(customerDto(
+    await customerService.getMyProfile(request.user.id)
+  )));
+});
+
+export const getMyStoreCreditHistory = asyncHandler(async (request, response) => {
+  const history = await customerService.getMyStoreCreditHistory(request.user.id);
+  response.json(successResponse({
+    balance: history.balance,
+    transactions: history.transactions.map((transaction) => ({
+      id: transaction.id,
+      transactionType: transaction.transactionType,
+      amount: transaction.amount,
+      balanceAfter: transaction.balanceAfter,
+      saleId: transaction.saleId,
+      saleReturnId: transaction.saleReturnId,
+      createdAt: transaction.createdAt
+    }))
+  }));
+});
+
+export const getMyLoyaltyHistory = asyncHandler(async (request, response) => {
+  const history = await customerService.getMyLoyaltyHistory(request.user.id);
+  response.json(successResponse({
+    balance: history.balance,
+    membershipTier: history.membershipTier,
+    transactions: history.transactions.map((transaction) => ({
+      id: transaction.id,
+      transactionType: transaction.transactionType,
+      points: transaction.points,
+      description: transaction.description,
+      saleId: transaction.saleId,
+      createdAt: transaction.createdAt
+    }))
+  }));
 });
 
 export const createCustomer = asyncHandler(async (request, response, next) => {

@@ -22,7 +22,7 @@ export function percentageBasisPoints(value) {
   return basisPoints;
 }
 
-export function calculateSale({ items, discount, taxRate, amountPaid }) {
+export function calculateSale({ items, discount, taxRate, amountPaid, allowUnpaid = false }) {
   if (!Array.isArray(items) || items.length === 0) throw new TypeError('At least one item is required');
   const maximumCents = 9_999_999_999;
   const subtotalCents = items.reduce((sum, item) => {
@@ -44,14 +44,14 @@ export function calculateSale({ items, discount, taxRate, amountPaid }) {
   const taxCents = Math.round(taxableCents * taxRateBasisPoints / 10000);
   const totalCents = taxableCents + taxCents;
   if (totalCents > maximumCents) throw new RangeError('Total exceeds supported range');
-  const paidCents = toCents(amountPaid);
-  if (paidCents < totalCents) throw new RangeError('Amount paid is less than total');
+  const paidCents = allowUnpaid ? 0 : toCents(amountPaid);
+  if (!allowUnpaid && paidCents < totalCents) throw new RangeError('Amount paid is less than total');
   return {
     subtotal: fromCents(subtotalCents),
     discountAmount: fromCents(discountCents),
     taxAmount: fromCents(taxCents),
     total: fromCents(totalCents),
     amountPaid: fromCents(paidCents),
-    changeDue: fromCents(paidCents - totalCents)
+    changeDue: fromCents(Math.max(0, paidCents - totalCents))
   };
 }

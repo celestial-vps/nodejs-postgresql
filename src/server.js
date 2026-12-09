@@ -14,6 +14,14 @@ import { startOutboxPublisher } from './services/outbox-service.js';
 import { createConfiguredEmailWorker } from './services/email-service.js';
 import { createConfiguredNotificationWorker } from './services/notification-service.js';
 import { createConfiguredDailyReportCron } from './services/daily-report-cron.js';
+import { createConfiguredScheduledCustomReportCron } from './services/scheduled-custom-report-cron.js';
+import { createConfiguredAssetDepreciationCron } from './services/asset-depreciation-cron.js';
+import { createConfiguredInventoryReservationMaintenanceCron } from './services/inventory-reservation-cron.js';
+import { createConfiguredReceivableReminderCron } from './services/receivable-reminder-cron.js';
+import { createLoyaltyPointsExpirationJob } from './services/loyalty-points-expiration-cron.js';
+import { createCustomerOrderScheduleJob } from './services/customer-order-schedule-cron.js';
+import { databaseBackupService } from './services/database-backup-service.js';
+import { operationsMonitoringService } from './services/operations-monitoring-service.js';
 import { createMessage } from './services/chat-service.js';
 import { requestSchemas } from './dto/request-schemas.js';
 
@@ -25,6 +33,14 @@ let stopOutboxPublisher = () => {};
 let stopEmailWorker = async () => {};
 let stopNotificationWorker = async () => {};
 let stopDailyReportCron = () => {};
+let stopScheduledCustomReportCron = () => {};
+let stopAssetDepreciationCron = () => {};
+let stopInventoryReservationMaintenanceCron = () => {};
+let stopReceivableReminderCron = () => {};
+let stopLoyaltyPointsExpirationCron = () => {};
+let stopCustomerOrderScheduleCron = () => {};
+let stopDatabaseBackup = () => {};
+let stopOperationsMonitoring = () => {};
 const io = new SocketServer(server, {
   cors: {
     origin: config.corsOrigins,
@@ -110,12 +126,16 @@ async function start() {
   producer = kafka.producer();
   consumer = kafka.consumer({ groupId: config.KAFKA_GROUP_ID });
   admin = kafka.admin();
-  producer.on(producer.events.CONNECT, () => { healthState.kafkaProducer = true; });
-  producer.on(producer.events.DISCONNECT, () => { healthState.kafkaProducer = false; });
-  consumer.on(consumer.events.CONNECT, () => { healthState.kafkaConsumer = true; });
-  consumer.on(consumer.events.DISCONNECT, () => { healthState.kafkaConsumer = false; });
+  const updateKafkaHealth = () => {
+    operationsMonitoringService.setKafkaConnected(healthState.kafkaProducer && healthState.kafkaConsumer);
+  };
+  producer.on(producer.events.CONNECT, () => { healthState.kafkaProducer = true; updateKafkaHealth(); });
+  producer.on(producer.events.DISCONNECT, () => { healthState.kafkaProducer = false; updateKafkaHealth(); });
+  consumer.on(consumer.events.CONNECT, () => { healthState.kafkaConsumer = true; updateKafkaHealth(); });
+  consumer.on(consumer.events.DISCONNECT, () => { healthState.kafkaConsumer = false; updateKafkaHealth(); });
   consumer.on(consumer.events.CRASH, ({ payload }) => {
     healthState.kafkaConsumer = false;
+    updateKafkaHealth();
     logger.error(
       { err: payload.error, restart: payload.restart },
       'Kafka payment consumer crashed'
@@ -160,6 +180,22 @@ async function start() {
   }
   const dailyReportTask = createConfiguredDailyReportCron();
   if (dailyReportTask) stopDailyReportCron = () => dailyReportTask.stop();
+  const scheduledCustomReportTask = createConfiguredScheduledCustomReportCron();
+  if (scheduledCustomReportTask) stopScheduledCustomReportCron = () => scheduledCustomReportTask.stop();
+  const assetDepreciationTask = createConfiguredAssetDepreciationCron();
+  if (assetDepreciationTask) stopAssetDepreciationCron = () => assetDepreciationTask.stop();
+  const reservationMaintenanceTask = createConfiguredInventoryReservationMaintenanceCron();
+  if (reservationMaintenanceTask) stopInventoryReservationMaintenanceCron = () => reservationMaintenanceTask.stop();
+  const receivableReminderTask = createConfiguredReceivableReminderCron();
+  if (receivableReminderTask) stopReceivableReminderCron = () => receivableReminderTask.stop();
+  const loyaltyPointsExpirationTask = createLoyaltyPointsExpirationJob().start();
+  stopLoyaltyPointsExpirationCron = () => loyaltyPointsExpirationTask.stop();
+  const customerOrderScheduleTask = createCustomerOrderScheduleJob().start();
+  stopCustomerOrderScheduleCron = () => customerOrderScheduleTask.stop();
+  const databaseBackupTask = databaseBackupService.start();
+  stopDatabaseBackup = () => databaseBackupTask.stop();
+  const operationsMonitoringTask = operationsMonitoringService.start();
+  stopOperationsMonitoring = () => operationsMonitoringTask.stop();
   server.listen(config.PORT, () => logger.info({ port: config.PORT }, 'POS API listening'));
 
   let stopping = false;
@@ -171,6 +207,14 @@ async function start() {
     healthState.kafkaConsumer = false;
     stopOutboxPublisher();
     stopDailyReportCron();
+    stopScheduledCustomReportCron();
+    stopAssetDepreciationCron();
+    stopInventoryReservationMaintenanceCron();
+    stopReceivableReminderCron();
+    stopLoyaltyPointsExpirationCron();
+    stopCustomerOrderScheduleCron();
+    stopDatabaseBackup();
+    stopOperationsMonitoring();
     await stopEmailWorker();
     await stopNotificationWorker();
     server.close();
@@ -191,6 +235,14 @@ start().catch(async (error) => {
   logger.fatal({ err: error }, 'failed to start POS API');
   stopOutboxPublisher();
   stopDailyReportCron();
+  stopScheduledCustomReportCron();
+  stopAssetDepreciationCron();
+  stopInventoryReservationMaintenanceCron();
+  stopReceivableReminderCron();
+  stopLoyaltyPointsExpirationCron();
+  stopCustomerOrderScheduleCron();
+  stopDatabaseBackup();
+  stopOperationsMonitoring();
   await stopEmailWorker();
   await stopNotificationWorker();
   await Promise.allSettled([

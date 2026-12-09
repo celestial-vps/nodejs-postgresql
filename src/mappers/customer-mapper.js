@@ -9,6 +9,8 @@ function mapCustomerFields(input) {
       customerCode: input.customerCode === undefined ? undefined : input.customerCode || null,
       customerType: input.customerType,
       companyName: input.companyName,
+      creditLimit: input.creditLimit,
+      creditTermDays: input.creditTermDays,
       latitude: input.latitude,
       longitude: input.longitude,
       salesmanId: input.salesmanId,

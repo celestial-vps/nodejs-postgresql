@@ -7,8 +7,8 @@ export const listWarehouses = asyncHandler(async (_request, response) => {
   response.json(successResponse(await inventoryService.listWarehouses()));
 });
 
-export const listPosWarehouses = asyncHandler(async (_request, response) => {
-  response.json(successResponse(await inventoryService.listPosWarehouses()));
+export const listPosWarehouses = asyncHandler(async (request, response) => {
+  response.json(successResponse(await inventoryService.listPosWarehouses(request.user)));
 });
 
 export const createWarehouse = asyncHandler(async (request, response) => {
@@ -88,7 +88,10 @@ export const postStocktake = asyncHandler(async (request, response) => {
 });
 
 export const listInventoryApprovals = asyncHandler(async (request, response) => {
-  response.json(successResponse(await inventoryApprovalService.list(request.validatedQuery)));
+  response.json(successResponse(await inventoryApprovalService.list({
+    ...request.validatedQuery,
+    branchIds: request.branchIds
+  })));
 });
 
 export const inventoryHistoryReport = asyncHandler(async (request, response) => {
@@ -101,12 +104,12 @@ export const inventoryOperationsMetrics = asyncHandler(async (_request, response
 
 export const approveInventoryRequest = asyncHandler(async (request, response) => {
   response.json(successResponse(await inventoryApprovalService.approve(
-    request.params.id, request.user.id, request.body.decisionNote ?? null
+    request.params.id, request.user.id, request.body.decisionNote ?? null, request.branchIds
   )));
 });
 
 export const rejectInventoryRequest = asyncHandler(async (request, response) => {
   response.json(successResponse(await inventoryApprovalService.reject(
-    request.params.id, request.user.id, request.body.decisionNote
+    request.params.id, request.user.id, request.body.decisionNote, request.branchIds
   )));
 });

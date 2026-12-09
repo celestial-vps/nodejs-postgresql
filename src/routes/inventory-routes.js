@@ -31,6 +31,9 @@ import {
   createFulfillmentOrder,
   createPurchaseOrder,
   createSupplierReturn,
+  createFulfillmentShipment,
+  deliverFulfillmentShipment,
+  getPurchasePriceVariance,
   generateCycleCountTask,
   listCycleCountSchedules,
   listCycleCountTasks,
@@ -57,17 +60,23 @@ import {
   createInventoryBin,
   createInventoryReservation,
   createPutawayTask,
+  getBranchReplenishmentRecommendations,
+  getInventoryCapacityReport,
   getInventoryAuditReport,
   getInventoryForecast,
   getSupplierScorecards,
   listInventoryBins,
   listInventoryReservations,
   listPutawayTasks,
-  releaseInventoryReservation
+  releaseInventoryReservation,
+  updateBinCapacity,
+  updateWarehouseCapacity
 } from '../controllers/inventory-planning-controller.js';
-import { authenticate, authorize } from '../middleware/auth.js';
+import { attachBranchScope, authenticate, authorize, authorizePermission } from '../middleware/auth.js';
 import { validate, validateQuery, validateUuidParam } from '../middleware/validate.js';
 import { requestSchemas as schemas } from '../dto/request-schemas.js';
+import { assertUserCanAccessWarehouse } from '../services/branch-access-service.js';
+import { asyncHandler } from '../utils/async-handler.js';
 import {
   approveInventoryTransferOrder,
   createInventoryTransferOrder,
@@ -83,9 +92,25 @@ import {
 const router = Router();
 
 router.get('/pos/warehouses', authenticate, listPosWarehouses);
-router.get('/pos/scan/lookup', authenticate, validateQuery(schemas.inventoryScanLookup), lookupInventoryScanCode);
-router.get('/pos/reservations', authenticate, validateQuery(schemas.inventoryPosReservationList), listMyPosReservations);
-router.post('/pos/reservations', authenticate, validate(schemas.inventoryPosReservationCreate), createPosReservation);
+router.get('/pos/scan/lookup', authenticate, validateQuery(schemas.inventoryScanLookup), asyncHandler(async (request, _response, next) => {
+  if (request.user.role !== 'admin') {
+    await assertUserCanAccessWarehouse(request.user, request.validatedQuery.warehouseId);
+  }
+  next();
+}), lookupInventoryScanCode);
+router.get('/pos/reservations', authenticate, validateQuery(schemas.inventoryPosReservationList), asyncHandler(async (request, _response, next) => {
+  if (request.user.role !== 'admin') {
+    await assertUserCanAccessWarehouse(request.user, request.validatedQuery.warehouseId);
+  }
+  next();
+}), listMyPosReservations);
+router.post('/pos/reservations', authenticate, validate(schemas.inventoryPosReservationCreate), asyncHandler(async (request, _response, next) => {
+  await assertUserCanAccessWarehouse(request.user, request.body.warehouseId);
+  next();
+}), createPosReservation);
+router.get('/approvals', authenticate, authorizePermission('inventory.approvals.view'), attachBranchScope, validateQuery(schemas.inventoryApprovalList), listInventoryApprovals);
+router.post('/approvals/:id/approve', authenticate, authorizePermission('inventory.approvals.decide'), attachBranchScope, validateUuidParam, validate(schemas.inventoryApprovalDecision), approveInventoryRequest);
+router.post('/approvals/:id/reject', authenticate, authorizePermission('inventory.approvals.decide'), attachBranchScope, validateUuidParam, validate(schemas.inventoryApprovalRejection), rejectInventoryRequest);
 router.use(authenticate, authorize('admin'));
 router.get('/warehouses', listWarehouses);
 router.post('/warehouses', validate(schemas.inventoryWarehouseCreate), createWarehouse);
@@ -96,6 +121,10 @@ router.get('/reorder-alerts', validateQuery(schemas.inventoryList), listReorderA
 router.get('/reports/history', validateQuery(schemas.inventoryReportQuery), inventoryHistoryReport);
 router.get('/operations-metrics', inventoryOperationsMetrics);
 router.get('/planning/forecast', validateQuery(schemas.inventoryForecastQuery), getInventoryForecast);
+router.get('/planning/capacity', validateQuery(schemas.inventoryCapacityQuery), getInventoryCapacityReport);
+router.get('/planning/replenishment', validateQuery(schemas.inventoryReplenishmentQuery), getBranchReplenishmentRecommendations);
+router.put('/warehouses/:id/capacity', validateUuidParam, validate(schemas.inventoryCapacityUpdate), updateWarehouseCapacity);
+router.put('/bins/:id/capacity', validateUuidParam, validate(schemas.inventoryCapacityUpdate), updateBinCapacity);
 router.get('/supplier-scorecards', validateQuery(schemas.inventorySupplierScorecardQuery), getSupplierScorecards);
 router.get('/reports/audit', validateQuery(schemas.inventoryAuditQuery), getInventoryAuditReport);
 router.get('/reservations', validateQuery(schemas.inventoryReservationList), listInventoryReservations);
@@ -113,9 +142,6 @@ router.post('/transfer-orders/:id/approve', validateUuidParam, validate(schemas.
 router.post('/transfer-orders/:id/reject', validateUuidParam, validate(schemas.inventoryTransferOrderRejection), rejectInventoryTransferOrder);
 router.post('/transfer-orders/:id/dispatch', validateUuidParam, dispatchInventoryTransferOrder);
 router.post('/transfer-orders/:id/receive', validateUuidParam, receiveInventoryTransferOrder);
-router.get('/approvals', validateQuery(schemas.inventoryApprovalList), listInventoryApprovals);
-router.post('/approvals/:id/approve', validateUuidParam, validate(schemas.inventoryApprovalDecision), approveInventoryRequest);
-router.post('/approvals/:id/reject', validateUuidParam, validate(schemas.inventoryApprovalRejection), rejectInventoryRequest);
 router.get('/reorder-settings', validateQuery(schemas.inventoryReorderSettingQuery), getReorderSetting);
 router.put('/reorder-settings', validate(schemas.inventoryReorderSetting), saveReorderSetting);
 router.get('/movements', validateQuery(schemas.inventoryList), listMovements);
@@ -129,6 +155,7 @@ router.get('/stocktakes', validateQuery(schemas.inventoryList), listStocktakes);
 router.post('/stocktakes', validate(schemas.inventoryStocktakeCreate), createStocktake);
 router.post('/stocktakes/:id/post', validateUuidParam, postStocktake);
 
+router.get('/purchase-orders/price-variance', validateQuery(schemas.inventoryPurchasePriceVarianceQuery), getPurchasePriceVariance);
 router.get('/purchase-orders', validateQuery(schemas.inventoryWorkflowList), listPurchaseOrders);
 router.post('/purchase-orders', validate(schemas.inventoryPurchaseOrderCreate), createPurchaseOrder);
 router.post('/purchase-orders/:id/order', validateUuidParam, orderPurchaseOrder);
@@ -157,6 +184,8 @@ router.get('/recall/serials/:id/trace', validateUuidParam, traceRecallSerial);
 router.get('/fulfillment/eligible-sales', validateQuery(schemas.inventoryWorkflowList), listEligibleFulfillmentSales);
 router.get('/fulfillment/orders', validateQuery(schemas.inventoryWorkflowList), listFulfillmentOrders);
 router.post('/fulfillment/orders', validate(schemas.inventoryFulfillmentCreate), createFulfillmentOrder);
+router.post('/fulfillment/orders/:id/shipments', validateUuidParam, validate(schemas.inventoryFulfillmentShipmentCreate), createFulfillmentShipment);
+router.post('/fulfillment/shipments/:id/deliver', validateUuidParam, deliverFulfillmentShipment);
 router.patch('/fulfillment/orders/:id/status', validateUuidParam, validate(schemas.inventoryFulfillmentStatus), transitionFulfillmentOrder);
 
 export default router;

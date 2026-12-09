@@ -27,6 +27,7 @@ export function userDto(user, role = user.role) {
       : Number(user.commissionRate),
     imageId: null,
     imageUrl: user.imageUrl ?? null,
-    active: user.active
+    active: user.active,
+    branchIds: (user.branches ?? []).map((branch) => branch.id)
   };
 }

@@ -1,6 +1,7 @@
 import { config } from '../config/env.js';
 import { logger } from '../config/logger.js';
 import { NotificationOutboxRepository } from '../repositories/notification-outbox-repository.js';
+import { operationsMonitoringService } from './operations-monitoring-service.js';
 import { PushDeviceRepository } from '../repositories/push-device-repository.js';
 import { getFirebaseMessaging } from './push-device-service.js';
 
@@ -134,6 +135,7 @@ export function createNotificationWorker({
           channel: notification.channel,
           attempt: notification.attempts
         }, 'notification delivery failed');
+        void operationsMonitoringService.reportJobFailure(error, `notification-${notification.channel}-delivery`);
       }
     }));
   }
@@ -141,7 +143,10 @@ export function createNotificationWorker({
   function runOnce() {
     if (batchPromise) return batchPromise;
     batchPromise = processBatch()
-      .catch((error) => log.error({ err: error }, 'notification outbox batch failed'))
+      .catch((error) => {
+        log.error({ err: error }, 'notification outbox batch failed');
+        void operationsMonitoringService.reportJobFailure(error, 'notification-outbox-batch');
+      })
       .finally(() => { batchPromise = undefined; });
     return batchPromise;
   }

@@ -7,6 +7,7 @@ const businessDateInJakarta = (date) =>
 export async function resolveCurrentPriceRules({
   productIds,
   channel,
+  customerId,
   warehouseId,
   transaction,
   model = PosPriceRule,
@@ -17,6 +18,10 @@ export async function resolveCurrentPriceRules({
   const rules = await model.findAll({
     where: {
       productId: { [Op.in]: productIds },
+      [Op.or]: [
+        { customerId: null },
+        ...(customerId ? [{ customerId }] : [])
+      ],
       channel,
       active: true,
       effectiveFrom: { [Op.lte]: businessDate },
@@ -39,7 +44,14 @@ export async function resolveCurrentPriceRules({
   const resolved = new Map();
   for (const rule of rules) {
     const current = resolved.get(rule.productId);
-    if (!current || (rule.warehouseId && !current.warehouseId)) resolved.set(rule.productId, rule);
+    const ruleSpecificity = Number(Boolean(rule.customerId)) * 2 + Number(Boolean(rule.warehouseId));
+    const currentSpecificity = current
+      ? Number(Boolean(current.customerId)) * 2 + Number(Boolean(current.warehouseId))
+      : -1;
+    if (!current || ruleSpecificity > currentSpecificity ||
+        (ruleSpecificity === currentSpecificity && rule.effectiveFrom > current.effectiveFrom)) {
+      resolved.set(rule.productId, rule);
+    }
   }
   return resolved;
 }

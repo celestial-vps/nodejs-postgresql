@@ -1,4 +1,5 @@
 import { vendorService } from '../services/vendor-service.js';
+import { supplierPortalService } from '../services/supplier-portal-service.js';
 import { asyncHandler } from '../utils/async-handler.js';
 import { successResponse } from '../utils/api-response.js';
 
@@ -32,4 +33,9 @@ export const deactivateVendor = asyncHandler(async (request, response, next) => 
   } catch (error) {
     next(error);
   }
+});
+
+export const linkVendorPortalAccount = asyncHandler(async (request, response) => {
+  const vendor = await supplierPortalService.linkAccount(request.params.id, request.body.userId);
+  response.json(successResponse(vendor));
 });

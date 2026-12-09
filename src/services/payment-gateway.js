@@ -93,20 +93,20 @@ export function createXenditPaymentGateway({
 }
 
 export async function createPaymentGateway() {
-  if (config.PAYMENT_PROVIDER === 'mock') {
+  if (config.paymentProvider === 'mock') {
     return {
       async charge({ saleId, amount }) {
-        const failure = Math.random() < config.MOCK_PAYMENT_FAILURE_RATE;
+        const failure = Math.random() < config.mockPaymentFailureRate;
         return failure
           ? { success: false, reason: 'Mock payment declined' }
           : { success: true, reference: `mock-${saleId}-${amount}` };
       }
     };
   }
-  if (config.PAYMENT_PROVIDER === 'xendit') return createXenditPaymentGateway();
-  const moduleUrl = config.PAYMENT_ADAPTER_MODULE.startsWith('file:')
-    ? config.PAYMENT_ADAPTER_MODULE
-    : pathToFileURL(config.PAYMENT_ADAPTER_MODULE).href;
+  if (config.paymentProvider === 'xendit') return createXenditPaymentGateway();
+  const moduleUrl = config.paymentAdapterModule.startsWith('file:')
+    ? config.paymentAdapterModule
+    : pathToFileURL(config.paymentAdapterModule).href;
   const adapter = await import(moduleUrl);
   if (typeof adapter.createPaymentGateway !== 'function') {
     throw new Error('Custom payment adapter must export createPaymentGateway()');

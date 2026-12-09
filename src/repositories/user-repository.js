@@ -1,5 +1,5 @@
 import { literal } from 'sequelize';
-import { User } from '../config/models.js';
+import { StoreBranch, User } from '../config/models.js';
 import { pageOptions, pagedResult, searchWhere } from '../utils/resource-list-query.js';
 
 export class UserRepository {
@@ -8,16 +8,20 @@ export class UserRepository {
   }
 
   findById(id, options = {}) {
-    return User.findByPk(id, options);
+    return User.findByPk(id, {
+      include: [{ model: StoreBranch, as: 'branches', attributes: ['id', 'code', 'name'] }],
+      ...options
+    });
   }
 
-  create(values) {
-    return User.create(values);
+  create(values, options = {}) {
+    return User.create(values, options);
   }
 
   list(filters = {}) {
     return User.findAll({
       where: filters,
+      include: [{ model: StoreBranch, as: 'branches', attributes: ['id', 'code', 'name'] }],
       order: [['name', 'ASC']]
     });
   }
@@ -32,14 +36,16 @@ export class UserRepository {
       : 'name';
     return User.findAndCountAll({
       where,
+      include: [{ model: StoreBranch, as: 'branches', attributes: ['id', 'code', 'name'] }],
+      distinct: true,
       order: [[sortBy, query.sortOrder.toUpperCase()]],
       ...pageOptions(query)
     }).then((result) => pagedResult(result, query));
   }
 
-  async update(id, values) {
-    const [count] = await User.update(values, { where: { id } });
-    return count ? this.findById(id) : null;
+  async update(id, values, options = {}) {
+    const [count] = await User.update(values, { where: { id }, ...options });
+    return count ? this.findById(id, options) : null;
   }
 
   async consumeMfaCounter(id, expectedCounter, nextCounter, transaction) {

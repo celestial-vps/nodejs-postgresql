@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { Op, QueryTypes } from 'sequelize';
 import { sequelize } from '../config/database.js';
+import { config } from '../config/env.js';
 import {
   InventoryBalance,
   InventoryLot,
@@ -34,7 +35,9 @@ export function createInventoryPlanningService({
     Product,
     RawMaterial
   },
-  idGenerator = randomUUID
+  idGenerator = randomUUID,
+  reservationTtlHours = config.inventoryReservationMaintenance.ttlHours,
+  clock = () => new Date()
 } = {}) {
   const reservationIncludes = [
     { model: models.Product, as: 'product', attributes: ['id', 'sku', 'name', 'unit'], required: false },
@@ -63,6 +66,39 @@ export function createInventoryPlanningService({
     });
     if (lock) await balance.reload({ transaction, lock: transaction.LOCK.UPDATE });
     return balance;
+  }
+
+  async function transitionReservation(reservation, status, transaction) {
+    if (!['reserved', 'backordered'].includes(reservation.status)) {
+      throw new AppError(409, 'RESERVATION_INVALID_STATE', 'Reservasi checkout atau terpenuhi tidak dapat dilepas');
+    }
+    if (reservation.status === 'reserved') {
+      const itemId = reservation.productId ?? reservation.rawMaterialId;
+      const balance = await getBalance(reservation.itemType, itemId, reservation.locationId, transaction, true);
+      const reserved = Number(balance.reserved) - Number(reservation.quantity);
+      if (reserved < 0) throw new AppError(409, 'RESERVATION_BALANCE_MISMATCH', 'Saldo reservasi inventory tidak konsisten');
+      await balance.update({ reserved: reserved.toFixed(3) }, { transaction });
+      for (const serialNumber of reservation.serialNumbers ?? []) {
+        const serial = await models.InventorySerial.findOne({
+          where: {
+            ...itemKey(reservation.itemType, itemId),
+            locationId: reservation.locationId,
+            serialNumber,
+            status: 'reserved'
+          },
+          transaction,
+          lock: transaction.LOCK.UPDATE
+        });
+        if (!serial) throw new AppError(409, 'RESERVATION_SERIAL_MISMATCH', 'Nomor seri reservasi tidak konsisten');
+        await serial.update({ status: 'available' }, { transaction });
+      }
+    }
+    const transitionedAt = clock();
+    await reservation.update({
+      status,
+      ...(status === 'expired' ? { expiredAt: transitionedAt } : { releasedAt: transitionedAt })
+    }, { transaction });
+    return reservation;
   }
 
   return {
@@ -99,6 +135,7 @@ export function createInventoryPlanningService({
                   COALESCE(p.name, rm.name) AS item_name,
                   COALESCE(p.sku, rm.sku) AS sku,
                   COALESCE(p.unit, rm.unit) AS unit,
+                  COALESCE(p.cost_price, rm.unit_cost, 0)::numeric AS \"unitCost\",
                   w.id AS \"warehouseId\", w.name AS \"warehouseName\",
                   s.on_hand AS \"onHand\", s.reserved,
                   (s.on_hand - s.reserved)::numeric AS available,
@@ -149,6 +186,7 @@ export function createInventoryPlanningService({
           itemName: row.item_name,
           sku: row.sku,
           unit: row.unit,
+          unitCost: Number(row.unitCost),
           warehouseId: row.warehouseId,
           warehouseName: row.warehouseName,
           onHand: Number(row.onHand),
@@ -455,7 +493,8 @@ export function createInventoryPlanningService({
           serialNumbers: allocated ? serialRows.map((serial) => serial.serialNumber) : serialNumbers,
           reference: input.reference ?? null,
           requestedBy: actorId,
-          allocatedAt: allocated ? new Date() : null
+          allocatedAt: allocated ? clock() : null,
+          expiresAt: new Date(clock().getTime() + reservationTtlHours * 60 * 60 * 1000)
         }, { transaction });
       });
     },
@@ -469,6 +508,9 @@ export function createInventoryPlanningService({
         if (!reservation) throw new AppError(404, 'RESERVATION_NOT_FOUND', 'Reservasi tidak ditemukan');
         if (reservation.status !== 'backordered') {
           throw new AppError(409, 'RESERVATION_NOT_BACKORDERED', 'Hanya backorder yang dapat dialokasikan');
+        }
+        if (reservation.expiresAt && new Date(reservation.expiresAt) <= clock()) {
+          throw new AppError(409, 'RESERVATION_EXPIRED', 'Masa berlaku reservasi telah berakhir');
         }
         const itemId = reservation.productId ?? reservation.rawMaterialId;
         const balance = await getBalance(reservation.itemType, itemId, reservation.locationId, transaction, true);
@@ -520,7 +562,7 @@ export function createInventoryPlanningService({
           await reservation.update({ serialNumbers }, { transaction });
         }
         await balance.update({ reserved: (Number(balance.reserved) + quantity).toFixed(3) }, { transaction });
-        await reservation.update({ status: 'reserved', allocatedAt: new Date() }, { transaction });
+        await reservation.update({ status: 'reserved', allocatedAt: clock() }, { transaction });
         return reservation;
       });
     },
@@ -532,33 +574,74 @@ export function createInventoryPlanningService({
           lock: transaction.LOCK.UPDATE
         });
         if (!reservation) throw new AppError(404, 'RESERVATION_NOT_FOUND', 'Reservasi tidak ditemukan');
-        if (!['reserved', 'backordered'].includes(reservation.status)) {
-          throw new AppError(409, 'RESERVATION_INVALID_STATE', 'Reservasi checkout atau terpenuhi tidak dapat dilepas');
-        }
-        if (reservation.status === 'reserved') {
-          const itemId = reservation.productId ?? reservation.rawMaterialId;
-          const balance = await getBalance(reservation.itemType, itemId, reservation.locationId, transaction, true);
-          const reserved = Number(balance.reserved) - Number(reservation.quantity);
-          if (reserved < 0) throw new AppError(409, 'RESERVATION_BALANCE_MISMATCH', 'Saldo reservasi inventory tidak konsisten');
-          await balance.update({ reserved: reserved.toFixed(3) }, { transaction });
-          for (const serialNumber of reservation.serialNumbers ?? []) {
-            const serial = await models.InventorySerial.findOne({
-              where: {
-                ...itemKey(reservation.itemType, reservation.productId ?? reservation.rawMaterialId),
-                locationId: reservation.locationId,
-                serialNumber,
-                status: 'reserved'
-              },
-              transaction,
-              lock: transaction.LOCK.UPDATE
-            });
-            if (!serial) throw new AppError(409, 'RESERVATION_SERIAL_MISMATCH', 'Nomor seri reservasi tidak konsisten');
-            await serial.update({ status: 'available' }, { transaction });
+        return transitionReservation(reservation, 'released', transaction);
+      });
+    },
+
+    async expireReservations(now = clock()) {
+      const reservations = await models.InventoryReservation.findAll({
+        where: {
+          status: { [Op.in]: ['reserved', 'backordered'] },
+          expiresAt: { [Op.lte]: now }
+        },
+        order: [['expiresAt', 'ASC'], ['createdAt', 'ASC']],
+        limit: 500
+      });
+      const expired = [];
+      for (const candidate of reservations) {
+        const result = await db.transaction(async (transaction) => {
+          const reservation = await models.InventoryReservation.findByPk(candidate.id, {
+            transaction,
+            lock: transaction.LOCK.UPDATE
+          });
+          if (!reservation ||
+              !['reserved', 'backordered'].includes(reservation.status) ||
+              !reservation.expiresAt ||
+              new Date(reservation.expiresAt) > now) return null;
+          await transitionReservation(reservation, 'expired', transaction);
+          return reservation.id;
+        });
+        if (result) expired.push(result);
+      }
+      return expired;
+    },
+
+    async allocateAvailableBackorders(now = clock()) {
+      const reservations = await models.InventoryReservation.findAll({
+        where: {
+          status: 'backordered',
+          [Op.or]: [
+            { expiresAt: null },
+            { expiresAt: { [Op.gt]: now } }
+          ]
+        },
+        order: [['createdAt', 'ASC']],
+        limit: 100
+      });
+      const allocated = [];
+      let blockedByStock = false;
+      const queues = new Map();
+      for (const reservation of reservations) {
+        const itemId = reservation.productId ?? reservation.rawMaterialId;
+        const key = `${reservation.locationId}:${reservation.itemType}:${itemId}`;
+        if (!queues.has(key)) queues.set(key, []);
+        queues.get(key).push(reservation);
+      }
+      for (const queue of queues.values()) {
+        for (const reservation of queue) {
+          try {
+            await this.allocateReservation(reservation.id);
+            allocated.push(reservation.id);
+          } catch (error) {
+            if (error.code === 'INSUFFICIENT_AVAILABLE_STOCK') {
+              blockedByStock = true;
+              break;
+            }
+            throw error;
           }
         }
-        await reservation.update({ status: 'released', releasedAt: new Date() }, { transaction });
-        return reservation;
-      });
+      }
+      return { allocated, blockedByStock };
     },
 
     async listBins({ page = 1, limit = 20, warehouseId } = {}) {
@@ -576,6 +659,190 @@ export function createInventoryPlanningService({
       return { data: result.rows, pagination: { page, limit, total: result.count } };
     },
 
+    async capacityReport({ page = 1, limit = 50, warehouseId } = {}) {
+      const rows = await db.query(`
+        WITH location_usage AS (
+          SELECT location_id, COALESCE(SUM(on_hand), 0)::numeric AS used_quantity
+          FROM inventory_balances
+          GROUP BY location_id
+        ), capacity_rows AS (
+          SELECT 'warehouse'::text AS scope, w.id AS resource_id, w.code, w.name,
+                 w.id AS warehouse_id, w.branch_id, w.capacity_quantity,
+                 w.capacity_alert_threshold,
+                 COALESCE(SUM(lu.used_quantity), 0)::numeric AS used_quantity
+          FROM inventory_warehouses w
+          LEFT JOIN inventory_locations l ON l.warehouse_id = w.id AND l.active = true
+          LEFT JOIN location_usage lu ON lu.location_id = l.id
+          WHERE w.active = true AND (:warehouseId IS NULL OR w.id = :warehouseId)
+          GROUP BY w.id
+          UNION ALL
+          SELECT 'bin'::text, l.id, l.code, l.name, l.warehouse_id, w.branch_id,
+                 l.capacity_quantity, l.capacity_alert_threshold,
+                 COALESCE(lu.used_quantity, 0)::numeric
+          FROM inventory_locations l
+          JOIN inventory_warehouses w ON w.id = l.warehouse_id AND w.active = true
+          LEFT JOIN location_usage lu ON lu.location_id = l.id
+          WHERE l.active = true AND l.location_type = 'bin'
+            AND (:warehouseId IS NULL OR w.id = :warehouseId)
+        ), calculated AS (
+          SELECT scope, resource_id, code, name, warehouse_id AS "warehouseId",
+                 branch_id AS "branchId", capacity_quantity::text AS "capacityQuantity",
+                 used_quantity::text AS "usedQuantity",
+                 CASE WHEN capacity_quantity IS NULL THEN NULL
+                   ELSE ROUND(used_quantity / capacity_quantity * 100, 2)::text
+                 END AS "utilizationPercent",
+                 capacity_alert_threshold::text AS "alertThresholdPercent",
+                 (capacity_quantity IS NOT NULL AND used_quantity >= capacity_quantity)::boolean AS "overCapacity",
+                 (capacity_quantity IS NOT NULL AND
+                   used_quantity >= capacity_quantity * capacity_alert_threshold / 100)::boolean AS "alert"
+          FROM capacity_rows
+        )
+        SELECT calculated.*, COUNT(*) OVER()::integer AS total
+        FROM calculated
+        ORDER BY alert DESC, scope, name, code
+        LIMIT :limit OFFSET :offset
+      `, {
+        replacements: {
+          warehouseId: warehouseId ?? null,
+          limit,
+          offset: (page - 1) * limit
+        },
+        type: QueryTypes.SELECT
+      });
+      return {
+        data: rows.map((row) => ({
+          scope: row.scope,
+          resourceId: row.resource_id,
+          code: row.code,
+          name: row.name,
+          warehouseId: row.warehouseId,
+          branchId: row.branchId,
+          capacityQuantity: row.capacityQuantity === null ? null : Number(row.capacityQuantity),
+          usedQuantity: Number(row.usedQuantity),
+          utilizationPercent: row.utilizationPercent === null ? null : Number(row.utilizationPercent),
+          alertThresholdPercent: Number(row.alertThresholdPercent),
+          overCapacity: row.overCapacity,
+          alert: row.alert
+        })),
+        pagination: { page, limit, total: Number(rows[0]?.total ?? 0) }
+      };
+    },
+
+    async updateWarehouseCapacity(id, input) {
+      const warehouse = await models.InventoryWarehouse.findByPk(id);
+      if (!warehouse) throw new AppError(404, 'WAREHOUSE_NOT_FOUND', 'Gudang tidak ditemukan');
+      await warehouse.update({
+        ...(Object.hasOwn(input, 'capacityQuantity') ? { capacityQuantity: input.capacityQuantity } : {}),
+        ...(input.capacityAlertThreshold !== undefined ? { capacityAlertThreshold: input.capacityAlertThreshold } : {})
+      });
+      return warehouse;
+    },
+
+    async updateBinCapacity(id, input) {
+      const location = await models.InventoryLocation.findByPk(id);
+      if (!location?.active || location.locationType !== 'bin') {
+        throw new AppError(404, 'INVENTORY_BIN_NOT_FOUND', 'Bin aktif tidak ditemukan');
+      }
+      await location.update({
+        ...(Object.hasOwn(input, 'capacityQuantity') ? { capacityQuantity: input.capacityQuantity } : {}),
+        ...(input.capacityAlertThreshold !== undefined ? { capacityAlertThreshold: input.capacityAlertThreshold } : {})
+      });
+      return location;
+    },
+
+    async branchReplenishmentRecommendations({ page = 1, limit = 50, minimumQuantity = 0 } = {}) {
+      const rows = await db.query(`
+        WITH stock AS (
+          SELECT l.warehouse_id, b.item_type, b.product_id, b.raw_material_id,
+                 COALESCE(SUM(b.on_hand - b.reserved), 0)::numeric AS available
+          FROM inventory_balances b
+          JOIN inventory_locations l ON l.id = b.location_id AND l.active = true
+          JOIN inventory_warehouses w ON w.id = l.warehouse_id AND w.active = true
+          GROUP BY l.warehouse_id, b.item_type, b.product_id, b.raw_material_id
+        ), settings AS (
+          SELECT s.warehouse_id, s.item_type, s.product_id, s.raw_material_id,
+                 s.reorder_point, s.reorder_quantity,
+                 COALESCE(st.available, 0)::numeric AS available
+          FROM inventory_reorder_settings s
+          JOIN inventory_warehouses w ON w.id = s.warehouse_id AND w.active = true
+          LEFT JOIN stock st ON st.warehouse_id = s.warehouse_id
+            AND st.item_type = s.item_type
+            AND st.product_id IS NOT DISTINCT FROM s.product_id
+            AND st.raw_material_id IS NOT DISTINCT FROM s.raw_material_id
+        ), candidates AS (
+          SELECT source.branch_id AS "sourceBranchId", sb.code AS "sourceBranchCode",
+                 sb.name AS "sourceBranchName", source.warehouse_id AS "sourceWarehouseId",
+                 sw.code AS "sourceWarehouseCode", sw.name AS "sourceWarehouseName",
+                 destination.branch_id AS "destinationBranchId", db.code AS "destinationBranchCode",
+                 db.name AS "destinationBranchName", destination.warehouse_id AS "destinationWarehouseId",
+                 dw.code AS "destinationWarehouseCode", dw.name AS "destinationWarehouseName",
+                 source.item_type AS "itemType",
+                 COALESCE(source.product_id, source.raw_material_id) AS "itemId",
+                 COALESCE(p.sku, rm.sku) AS sku, COALESCE(p.name, rm.name) AS "itemName",
+                 COALESCE(p.unit, rm.unit) AS unit,
+                 source.available::text AS "sourceAvailable",
+                 destination.available::text AS "destinationAvailable",
+                 GREATEST(source.reorder_point - source.available, 0)::text AS "destinationShortage",
+                 LEAST(
+                   GREATEST(source.available - source.reorder_point, 0),
+                   GREATEST(destination.reorder_quantity,
+                     destination.reorder_point - destination.available)
+                 )::text AS "recommendedQuantity"
+          FROM settings source
+          JOIN inventory_warehouses sw ON sw.id = source.warehouse_id
+          JOIN store_branches sb ON sb.id = sw.branch_id AND sb.active = true
+          JOIN settings destination
+            ON destination.item_type = source.item_type
+            AND destination.product_id IS NOT DISTINCT FROM source.product_id
+            AND destination.raw_material_id IS NOT DISTINCT FROM source.raw_material_id
+            AND destination.warehouse_id <> source.warehouse_id
+          JOIN inventory_warehouses dw ON dw.id = destination.warehouse_id
+          JOIN store_branches db ON db.id = dw.branch_id AND db.active = true
+          LEFT JOIN products p ON source.item_type = 'product' AND p.id = source.product_id AND p.active = true
+          LEFT JOIN raw_materials rm ON source.item_type = 'raw-material' AND rm.id = source.raw_material_id AND rm.active = true
+          WHERE sw.branch_id <> dw.branch_id
+            AND source.available > source.reorder_point
+            AND destination.available < destination.reorder_point
+        ), filtered AS (
+          SELECT * FROM candidates
+          WHERE "recommendedQuantity"::numeric > :minimumQuantity
+        )
+        SELECT filtered.*, COUNT(*) OVER()::integer AS total
+        FROM filtered
+        ORDER BY "recommendedQuantity"::numeric DESC, "destinationBranchName", sku
+        LIMIT :limit OFFSET :offset
+      `, {
+        replacements: { minimumQuantity, limit, offset: (page - 1) * limit },
+        type: QueryTypes.SELECT
+      });
+      return {
+        data: rows.map((row) => ({
+          sourceBranchId: row.sourceBranchId,
+          sourceBranchCode: row.sourceBranchCode,
+          sourceBranchName: row.sourceBranchName,
+          sourceWarehouseId: row.sourceWarehouseId,
+          sourceWarehouseCode: row.sourceWarehouseCode,
+          sourceWarehouseName: row.sourceWarehouseName,
+          destinationBranchId: row.destinationBranchId,
+          destinationBranchCode: row.destinationBranchCode,
+          destinationBranchName: row.destinationBranchName,
+          destinationWarehouseId: row.destinationWarehouseId,
+          destinationWarehouseCode: row.destinationWarehouseCode,
+          destinationWarehouseName: row.destinationWarehouseName,
+          itemType: row.itemType,
+          itemId: row.itemId,
+          sku: row.sku,
+          itemName: row.itemName,
+          unit: row.unit,
+          sourceAvailable: Number(row.sourceAvailable),
+          destinationAvailable: Number(row.destinationAvailable),
+          destinationShortage: Number(row.destinationShortage),
+          recommendedQuantity: Number(row.recommendedQuantity)
+        })),
+        pagination: { page, limit, total: Number(rows[0]?.total ?? 0) }
+      };
+    },
+
     async createBin(input) {
       const warehouse = await models.InventoryWarehouse.findByPk(input.warehouseId);
       if (!warehouse?.active) throw new AppError(404, 'WAREHOUSE_NOT_FOUND', 'Gudang aktif tidak ditemukan');
@@ -591,7 +858,9 @@ export function createInventoryPlanningService({
         parentLocationId: input.parentLocationId ?? null,
         locationType: 'bin',
         code: input.code,
-        name: input.name
+        name: input.name,
+        capacityQuantity: input.capacityQuantity ?? null,
+        capacityAlertThreshold: input.capacityAlertThreshold ?? 90
       });
     },
 

@@ -1,4 +1,4 @@
-import { Op } from 'sequelize';
+import { Op, QueryTypes } from 'sequelize';
 import { randomUUID } from 'node:crypto';
 import { sequelize } from '../config/database.js';
 import {
@@ -9,7 +9,9 @@ import {
   AccountingJournalLine,
   AccountingOpenItem,
   AccountingOpenItemPayment,
+  AccountingReceivableFollowUp,
   AccountingPeriod,
+  AccountingPeriodEvent,
   AccountingSetting,
   Customer,
   Equipment,
@@ -18,6 +20,8 @@ import {
   Vendor
 } from '../config/models.js';
 import { AppError } from '../utils/errors.js';
+import { assertCustomerCreditAvailable } from './customer-credit-service.js';
+import { storeOperationsService } from './store-operations-service.js';
 
 const DEFAULT_MAPPINGS = {
   salesRevenue: '4000',
@@ -32,14 +36,30 @@ const DEFAULT_MAPPINGS = {
   depreciationExpense: '6100',
   accumulatedDepreciation: '1590',
   retainedEarnings: '3100',
+  giftCardsLiability: '2200',
+  customerStoreCreditLiability: '2210',
   taxRate: '0',
-  paymentMethods: { cash: '1000', bank_transfer: '1010', card: '1010' }
+  paymentMethods: { cash: '1000', bank_transfer: '1010', card: '1010', qris: '1010', edc: '1010' }
 };
 
 const toCents = (amount) => Math.round(Number(amount) * 100);
 const fromCents = (amount) => (amount / 100).toFixed(2);
 const amountForQuantity = (unitCost, quantity) => Math.round(toCents(unitCost) * Number(quantity));
 const rangeWhere = (from, to) => ({ [Op.gte]: from, [Op.lte]: to });
+const monthStart = (date) => `${date.slice(0, 7)}-01`;
+
+function nextMonth(date) {
+  const [year, month] = date.slice(0, 7).split('-').map(Number);
+  return month === 12
+    ? `${year + 1}-01-01`
+    : `${year}-${String(month + 1).padStart(2, '0')}-01`;
+}
+
+function addDays(date, days) {
+  const value = new Date(`${date}T00:00:00.000Z`);
+  value.setUTCDate(value.getUTCDate() + days);
+  return value.toISOString().slice(0, 10);
+}
 
 function toPlain(value) {
   return value?.get ? value.get({ plain: true }) : value;
@@ -66,8 +86,18 @@ function mapEntry(entry) {
   };
 }
 
-function mapOpenItem(item) {
+function mapOpenItem(item, asOf = new Date().toISOString().slice(0, 10)) {
   const row = item.get({ plain: true });
+  const daysPastDue = row.dueDate && row.status !== 'paid'
+    ? Math.max(0, Math.floor(
+        (Date.parse(`${asOf}T00:00:00.000Z`) - Date.parse(`${row.dueDate}T00:00:00.000Z`)) / 86400000
+      ))
+    : 0;
+  const agingBucket = row.status === 'paid' ? 'paid'
+    : daysPastDue === 0 ? 'current'
+      : daysPastDue <= 30 ? '1-30'
+        : daysPastDue <= 60 ? '31-60'
+          : daysPastDue <= 90 ? '61-90' : '90+';
   return {
     id: row.id,
     kind: row.kind,
@@ -83,18 +113,33 @@ function mapOpenItem(item) {
     settledAmount: row.settledAmount,
     outstandingAmount: fromCents(toCents(row.total) - toCents(row.settledAmount)),
     status: row.status,
+    daysPastDue,
+    agingBucket,
     payments: (row.payments ?? []).map((payment) => ({
       id: payment.id,
       paidAt: payment.paidAt,
       amount: payment.amount,
       paymentMethod: payment.paymentMethod
+    })),
+    followUps: (row.followUps ?? []).map((followUp) => ({
+      id: followUp.id,
+      contactMethod: followUp.contactMethod,
+      note: followUp.note,
+      contactedAt: followUp.contactedAt,
+      nextFollowUpAt: followUp.nextFollowUpAt,
+      reminderNotifiedAt: followUp.reminderNotifiedAt,
+      createdBy: followUp.createdBy
     }))
   };
 }
 
-export function createAccountingService({ db = sequelize } = {}) {
+export function createAccountingService({
+  db = sequelize,
+  storeOperations = storeOperationsService,
+  cashFlowModels = { AccountingAccount, AccountingOpenItem, AccountingSetting }
+} = {}) {
   async function getMappings(transaction) {
-    const row = await AccountingSetting.findByPk('default', { transaction });
+    const row = await cashFlowModels.AccountingSetting.findByPk('default', { transaction });
     return { ...DEFAULT_MAPPINGS, ...(row?.mappings ?? {}), paymentMethods: {
       ...DEFAULT_MAPPINGS.paymentMethods,
       ...(row?.mappings?.paymentMethods ?? {})
@@ -220,7 +265,7 @@ export function createAccountingService({ db = sequelize } = {}) {
     }));
   }
 
-  return {
+  const accountingService = {
     async listAccounts() {
       return AccountingAccount.findAll({ order: [['code', 'ASC']] });
     },
@@ -311,6 +356,8 @@ export function createAccountingService({ db = sequelize } = {}) {
         next.depreciationExpense,
         next.accumulatedDepreciation,
         next.retainedEarnings,
+        next.giftCardsLiability,
+        next.customerStoreCreditLiability,
         ...Object.values(next.paymentMethods)
       ])];
       const accounts = await AccountingAccount.findAll({ where: { code: { [Op.in]: codes }, active: true } });
@@ -330,7 +377,9 @@ export function createAccountingService({ db = sequelize } = {}) {
         fixedAssets: 'asset',
         depreciationExpense: 'expense',
         accumulatedDepreciation: 'asset',
-        retainedEarnings: 'equity'
+        retainedEarnings: 'equity',
+        giftCardsLiability: 'liability',
+        customerStoreCreditLiability: 'liability'
       };
       for (const [key, expected] of Object.entries(expectedTypes)) {
         if (byCode.get(next[key]).type !== expected) {
@@ -446,11 +495,86 @@ export function createAccountingService({ db = sequelize } = {}) {
         include: [
           { model: Customer, as: 'customer', attributes: ['name'] },
           { model: Vendor, as: 'vendor', attributes: ['name'] },
-          { model: AccountingOpenItemPayment, as: 'payments', order: [['paidAt', 'DESC']] }
+          {
+            model: AccountingOpenItemPayment, as: 'payments', separate: true,
+            order: [['paidAt', 'DESC']]
+          },
+          ...(kind === 'receivable' ? [{
+            model: AccountingReceivableFollowUp, as: 'followUps', separate: true,
+            order: [['contactedAt', 'DESC'], ['id', 'DESC']]
+          }] : [])
         ],
         order: [['issueDate', 'DESC'], ['createdAt', 'DESC']]
       });
       return items.map(mapOpenItem);
+    },
+
+    async receivablesAging(asOf = new Date().toISOString().slice(0, 10)) {
+      const items = await AccountingOpenItem.findAll({
+        where: { kind: 'receivable', status: { [Op.in]: ['open', 'partial'] } },
+        attributes: ['total', 'settledAmount', 'dueDate', 'status']
+      });
+      const buckets = new Map([
+        ['current', { count: 0, outstandingAmount: 0 }],
+        ['1-30', { count: 0, outstandingAmount: 0 }],
+        ['31-60', { count: 0, outstandingAmount: 0 }],
+        ['61-90', { count: 0, outstandingAmount: 0 }],
+        ['90+', { count: 0, outstandingAmount: 0 }]
+      ]);
+      for (const item of items) {
+        const row = item.get({ plain: true });
+        const bucket = mapOpenItem(item, asOf).agingBucket;
+        const entry = buckets.get(bucket);
+        if (!entry) continue;
+        entry.count += 1;
+        entry.outstandingAmount += toCents(row.total) - toCents(row.settledAmount);
+      }
+      const data = [...buckets.entries()].map(([bucket, value]) => ({
+        bucket,
+        count: value.count,
+        outstandingAmount: fromCents(value.outstandingAmount)
+      }));
+      return {
+        asOf,
+        totalOutstanding: fromCents(data.reduce((sum, item) => sum + toCents(item.outstandingAmount), 0)),
+        data
+      };
+    },
+
+    async recordReceivableFollowUp(openItemId, input, userId) {
+      return db.transaction(async (transaction) => {
+        const item = await AccountingOpenItem.findByPk(openItemId, {
+          transaction,
+          lock: { level: transaction.LOCK.UPDATE, of: AccountingOpenItem }
+        });
+        if (!item || item.kind !== 'receivable') {
+          throw new AppError(404, 'RECEIVABLE_NOT_FOUND', 'Tagihan piutang tidak ditemukan');
+        }
+        if (item.status === 'paid') {
+          throw new AppError(409, 'RECEIVABLE_ALREADY_PAID', 'Tagihan lunas tidak memerlukan tindak lanjut');
+        }
+        const followUp = await AccountingReceivableFollowUp.create({
+          id: randomUUID(),
+          openItemId: item.id,
+          contactMethod: input.contactMethod,
+          note: input.note,
+          contactedAt: input.contactedAt ?? new Date(),
+          nextFollowUpAt: input.nextFollowUpAt ?? null,
+          reminderNotifiedAt: null,
+          createdBy: userId,
+          createdAt: new Date()
+        }, { transaction });
+        return {
+          id: followUp.id,
+          openItemId: followUp.openItemId,
+          contactMethod: followUp.contactMethod,
+          note: followUp.note,
+          contactedAt: followUp.contactedAt,
+          nextFollowUpAt: followUp.nextFollowUpAt,
+          reminderNotifiedAt: followUp.reminderNotifiedAt,
+          createdBy: followUp.createdBy
+        };
+      });
     },
 
     async createReceivable(input, userId) {
@@ -463,6 +587,7 @@ export function createAccountingService({ db = sequelize } = {}) {
         const total = toCents(input.total);
         const tax = toCents(input.taxAmount ?? 0);
         if (tax > total) throw new AppError(400, 'INVALID_INVOICE_TAX', 'Pajak tidak boleh melebihi nilai tagihan');
+        await assertCustomerCreditAvailable(customer, fromCents(total), transaction);
         const mappings = await getMappings(transaction);
         const receivables = await findActiveAccountByCode(mappings.receivables, transaction);
         const revenue = await findActiveAccountByCode(mappings.salesRevenue, transaction);
@@ -473,7 +598,8 @@ export function createAccountingService({ db = sequelize } = {}) {
           reference: input.reference,
           description: input.description,
           issueDate: input.issueDate,
-          dueDate: input.dueDate ?? null,
+          dueDate: input.dueDate ??
+            (customer.creditLimit == null ? null : addDays(input.issueDate, customer.creditTermDays)),
           total: fromCents(total),
           createdBy: userId,
           sourceType: 'receivable_invoice'
@@ -774,6 +900,62 @@ export function createAccountingService({ db = sequelize } = {}) {
       });
     },
 
+    async postScheduledDepreciations(periodDate, userId = null) {
+      const parsedPeriod = new Date(`${periodDate}T00:00:00.000Z`);
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(periodDate) ||
+          Number.isNaN(parsedPeriod.getTime()) || parsedPeriod.toISOString().slice(0, 10) !== periodDate) {
+        throw new AppError(400, 'INVALID_DEPRECIATION_PERIOD', 'Periode penyusutan harus berupa tanggal ISO yang valid');
+      }
+      const targetMonth = monthStart(periodDate);
+      const schedules = await AccountingAssetSchedule.findAll({
+        where: { active: true },
+        include: [{ model: Equipment, as: 'equipment', attributes: ['id', 'active', 'status'] }],
+        order: [['startDate', 'ASC'], ['equipmentId', 'ASC']]
+      });
+      const summary = { periodDate: targetMonth, posted: [], skipped: [], failures: [] };
+      for (const schedule of schedules) {
+        if (!schedule.equipment?.active || schedule.equipment.status === 'disposed') {
+          summary.skipped.push({ equipmentId: schedule.equipmentId, reason: 'asset_inactive_or_disposed' });
+          continue;
+        }
+        let period = monthStart(schedule.startDate);
+        if (period > targetMonth) {
+          summary.skipped.push({ equipmentId: schedule.equipmentId, reason: 'not_due' });
+          continue;
+        }
+        const existingRows = await AccountingAssetDepreciation.findAll({
+          where: { scheduleId: schedule.id },
+          attributes: ['periodDate']
+        });
+        const postedPeriods = new Set(existingRows.map((row) => row.periodDate));
+        while (period <= targetMonth) {
+          if (!postedPeriods.has(period)) {
+            try {
+              const record = await this.postAssetDepreciation(
+                schedule.equipmentId,
+                { periodDate: period },
+                userId
+              );
+              summary.posted.push({
+                equipmentId: schedule.equipmentId,
+                periodDate: period,
+                depreciationId: record.id
+              });
+            } catch (error) {
+              summary.failures.push({
+                equipmentId: schedule.equipmentId,
+                periodDate: period,
+                error
+              });
+              break;
+            }
+          }
+          period = nextMonth(period);
+        }
+      }
+      return summary;
+    },
+
     async postInventoryLossJournal(loss, transaction) {
       const existing = await AccountingJournal.findOne({
         where: { sourceType: 'inventory_loss', sourceId: loss.id },
@@ -836,14 +1018,46 @@ export function createAccountingService({ db = sequelize } = {}) {
       });
       if (existing) return existing;
       const mappings = await getMappings(transaction);
-      const paymentAccount = mappings.paymentMethods[sale.paymentMethod ?? 'cash'];
-      if (!paymentAccount) {
+      const onAccount = sale.paymentMethod === 'on_account';
+      const giftCardAmount = toCents(String(sale.giftCardAmount ?? '0'));
+      const storeCreditAmount = toCents(String(sale.storeCreditAmount ?? '0'));
+      const total = toCents(sale.total);
+      if (giftCardAmount + storeCreditAmount > total) {
+        throw new AppError(409, 'INVALID_CUSTOMER_CREDIT_TENDER', 'Gift card and store credit cannot exceed sale total');
+      }
+      const externalTender = total - giftCardAmount - storeCreditAmount;
+      const paymentAccount = onAccount || ['gift_card', 'store_credit'].includes(sale.paymentMethod)
+        ? null
+        : mappings.paymentMethods[sale.paymentMethod ?? 'cash'];
+      if (externalTender > 0 && !paymentAccount && !onAccount) {
         throw new AppError(409, 'UNMAPPED_PAYMENT_METHOD', 'Metode pembayaran belum dipetakan ke akun kas atau bank');
+      }
+      let customer;
+      if (onAccount) {
+        if (!sale.customerId) {
+          throw new AppError(409, 'CUSTOMER_REQUIRED_FOR_CREDIT', 'Pelanggan wajib untuk transaksi tempo');
+        }
+        customer = await Customer.findByPk(sale.customerId, {
+          transaction,
+          lock: transaction.LOCK.UPDATE
+        });
+        if (!customer?.active) throw new AppError(409, 'INVALID_CUSTOMER', 'Pelanggan transaksi tempo tidak aktif');
+        await assertCustomerCreditAvailable(customer, total, transaction, { requireConfiguredLimit: true });
+      }
+      if (giftCardAmount > 0 && !mappings.giftCardsLiability) {
+        throw new AppError(409, 'UNMAPPED_GIFT_CARD_LIABILITY', 'Akun liabilitas gift card belum dipetakan');
+      }
+      if (storeCreditAmount > 0 && !mappings.customerStoreCreditLiability) {
+        throw new AppError(409, 'UNMAPPED_STORE_CREDIT_LIABILITY', 'Akun liabilitas store credit belum dipetakan');
       }
       const accounts = await AccountingAccount.findAll({
         where: {
           code: { [Op.in]: [...new Set([
-            paymentAccount, mappings.salesRevenue, mappings.taxPayable, mappings.cogs, mappings.inventory
+            ...(paymentAccount ? [paymentAccount] : []),
+            ...(onAccount ? [mappings.receivables] : []),
+            ...(giftCardAmount > 0 ? [mappings.giftCardsLiability] : []),
+            ...(storeCreditAmount > 0 ? [mappings.customerStoreCreditLiability] : []),
+            mappings.salesRevenue, mappings.taxPayable, mappings.cogs, mappings.inventory
           ])] },
           active: true
         },
@@ -864,8 +1078,20 @@ export function createAccountingService({ db = sequelize } = {}) {
         0
       );
       const lines = [
-        ...(toCents(sale.total) ? [{
-          accountId: accountId(paymentAccount), debit: fromCents(toCents(sale.total)), credit: '0.00'
+        ...(externalTender > 0 ? [{
+          accountId: onAccount ? accountId(mappings.receivables) : accountId(paymentAccount),
+          debit: fromCents(externalTender),
+          credit: '0.00'
+        }] : []),
+        ...(giftCardAmount > 0 ? [{
+          accountId: accountId(mappings.giftCardsLiability),
+          debit: fromCents(giftCardAmount),
+          credit: '0.00'
+        }] : []),
+        ...(storeCreditAmount > 0 ? [{
+          accountId: accountId(mappings.customerStoreCreditLiability),
+          debit: fromCents(storeCreditAmount),
+          credit: '0.00'
         }] : []),
         ...(revenue ? [{ accountId: accountId(mappings.salesRevenue), debit: '0.00', credit: fromCents(revenue) }] : []),
         ...(tax ? [{ accountId: accountId(mappings.taxPayable), debit: '0.00', credit: fromCents(tax) }] : []),
@@ -875,13 +1101,55 @@ export function createAccountingService({ db = sequelize } = {}) {
         ] : [])
       ];
       if (!lines.length) return null;
-      return createEntry({
+      const journal = await createEntry({
         entryDate,
         description: `Penjualan POS ${sale.id}`,
         sourceType: 'pos_sale',
         sourceId: sale.id,
         createdBy: sale.userId,
         lines
+      }, transaction);
+      if (onAccount) {
+        await AccountingOpenItem.create({
+          kind: 'receivable',
+          customerId: customer.id,
+          reference: sale.id,
+          description: `Penjualan tempo POS ${sale.id}`,
+          issueDate: entryDate,
+          dueDate: addDays(entryDate, customer.creditTermDays),
+          total: fromCents(total),
+          createdBy: sale.userId,
+          sourceType: 'pos_sale',
+          sourceId: sale.id
+        }, { transaction });
+      }
+      return journal;
+    },
+
+    async postGiftCardIssueJournal({ giftCardId, amount, paymentMethod, createdBy }, transaction) {
+      const existing = await AccountingJournal.findOne({
+        where: { sourceType: 'gift_card_issue', sourceId: giftCardId },
+        transaction
+      });
+      if (existing) return existing;
+      const mappings = await getMappings(transaction);
+      const paymentAccount = mappings.paymentMethods[paymentMethod];
+      if (!paymentAccount) {
+        throw new AppError(409, 'UNMAPPED_PAYMENT_METHOD', 'Metode pembayaran belum dipetakan ke akun kas atau bank');
+      }
+      const cashAccount = await findActiveAccountByCode(paymentAccount, transaction);
+      const liabilityAccount = await findActiveAccountByCode(mappings.giftCardsLiability, transaction);
+      const entryDate = new Date().toISOString().slice(0, 10);
+      return createEntry({
+        entryDate,
+        description: `Penerbitan gift card ${giftCardId}`,
+        sourceType: 'gift_card_issue',
+        sourceId: giftCardId,
+        createdBy,
+        lines: [
+          { accountId: cashAccount.id, debit: amount, credit: '0.00' },
+          { accountId: liabilityAccount.id, debit: '0.00', credit: amount }
+        ]
       }, transaction);
     },
 
@@ -892,12 +1160,23 @@ export function createAccountingService({ db = sequelize } = {}) {
       });
       if (existing) return existing;
       const mappings = await getMappings(transaction);
-      const paymentAccount = mappings.paymentMethods[saleReturn.refundPaymentMethod];
-      if (!paymentAccount) {
+      const refund = toCents(saleReturn.refundAmount);
+      const giftCardRefund = toCents(String(saleReturn.giftCardRefundAmount ?? '0'));
+      const storeCreditRefund = toCents(String(saleReturn.storeCreditRefundAmount ?? '0'));
+      if (giftCardRefund + storeCreditRefund > refund) {
+        throw new AppError(409, 'INVALID_CREDIT_REFUND', 'Gift card and store credit refunds cannot exceed the return amount');
+      }
+      const externalRefund = refund - giftCardRefund - storeCreditRefund;
+      const paymentAccount = externalRefund > 0
+        ? mappings.paymentMethods[saleReturn.refundPaymentMethod]
+        : null;
+      if (externalRefund > 0 && !paymentAccount) {
         throw new AppError(409, 'UNMAPPED_PAYMENT_METHOD', 'Metode refund belum dipetakan ke akun kas atau bank');
       }
       const accountCodes = [...new Set([
-        paymentAccount,
+        ...(paymentAccount ? [paymentAccount] : []),
+        ...(giftCardRefund > 0 ? [mappings.giftCardsLiability] : []),
+        ...(storeCreditRefund > 0 ? [mappings.customerStoreCreditLiability] : []),
         mappings.salesRevenue,
         mappings.taxPayable,
         mappings.inventory,
@@ -916,11 +1195,20 @@ export function createAccountingService({ db = sequelize } = {}) {
       const revenue = toCents(saleReturn.revenueAmount);
       const tax = toCents(saleReturn.taxAmount);
       const restockedCost = toCents(saleReturn.restockedCost);
-      const refund = toCents(saleReturn.refundAmount);
       const lines = [
         ...(revenue ? [{ accountId: accountId(mappings.salesRevenue), debit: fromCents(revenue), credit: '0.00' }] : []),
         ...(tax ? [{ accountId: accountId(mappings.taxPayable), debit: fromCents(tax), credit: '0.00' }] : []),
-        ...(refund ? [{ accountId: accountId(paymentAccount), debit: '0.00', credit: fromCents(refund) }] : []),
+        ...(externalRefund ? [{ accountId: accountId(paymentAccount), debit: '0.00', credit: fromCents(externalRefund) }] : []),
+        ...(giftCardRefund ? [{
+          accountId: accountId(mappings.giftCardsLiability),
+          debit: '0.00',
+          credit: fromCents(giftCardRefund)
+        }] : []),
+        ...(storeCreditRefund ? [{
+          accountId: accountId(mappings.customerStoreCreditLiability),
+          debit: '0.00',
+          credit: fromCents(storeCreditRefund)
+        }] : []),
         ...(restockedCost ? [
           { accountId: accountId(mappings.inventory), debit: fromCents(restockedCost), credit: '0.00' },
           { accountId: accountId(mappings.cogs), debit: '0.00', credit: fromCents(restockedCost) }
@@ -974,6 +1262,7 @@ export function createAccountingService({ db = sequelize } = {}) {
         reference: purchase.invoiceNumber || purchase.id,
         description: `Pembelian ${purchase.invoiceNumber || purchase.id}`,
         issueDate: entryDate,
+        dueDate: purchase.dueDate ?? entryDate,
         total: fromCents(amount),
         sourceType: 'pos_purchase',
         sourceId: purchase.id
@@ -1012,6 +1301,7 @@ export function createAccountingService({ db = sequelize } = {}) {
         reference,
         description,
         issueDate: receipt.receivedDate,
+        dueDate: receipt.dueDate ?? receipt.receivedDate,
         total: fromCents(amount),
         sourceType,
         sourceId: receipt.id,
@@ -1031,20 +1321,75 @@ export function createAccountingService({ db = sequelize } = {}) {
           lock: transaction.LOCK.UPDATE
         });
         if (existing) {
-          if (existing.startDate === startDate && existing.endDate === endDate) return existing;
+          if (existing.startDate === startDate && existing.endDate === endDate) {
+            if (existing.status === 'closed') return existing;
+            await storeOperations.assertAccountingPeriodReady({ startDate, endDate, transaction });
+            await existing.update({ status: 'closed', closedBy: userId, closedAt: new Date() }, { transaction });
+            await AccountingPeriodEvent.create({
+              id: randomUUID(),
+              accountingPeriodId: existing.id,
+              eventType: 'closed',
+              actorId: userId
+            }, { transaction });
+            return existing;
+          }
           throw new AppError(409, 'ACCOUNTING_PERIOD_OVERLAP', 'Periode tutup buku bertumpang tindih dengan periode yang sudah ditutup');
         }
-        return AccountingPeriod.create({
+        await storeOperations.assertAccountingPeriodReady({ startDate, endDate, transaction });
+        const period = await AccountingPeriod.create({
           startDate,
           endDate,
           status: 'closed',
           closedBy: userId
         }, { transaction });
+        await AccountingPeriodEvent.create({
+          id: randomUUID(),
+          accountingPeriodId: period.id,
+          eventType: 'closed',
+          actorId: userId
+        }, { transaction });
+        return period;
+      });
+    },
+
+    async reopenPeriod(id, reason, userId) {
+      return db.transaction(async (transaction) => {
+        const period = await AccountingPeriod.findByPk(id, {
+          transaction,
+          lock: transaction.LOCK.UPDATE
+        });
+        if (!period) throw new AppError(404, 'ACCOUNTING_PERIOD_NOT_FOUND', 'Periode akuntansi tidak ditemukan');
+        if (period.status !== 'closed') {
+          throw new AppError(409, 'ACCOUNTING_PERIOD_NOT_CLOSED', 'Hanya periode yang ditutup dapat dibuka kembali');
+        }
+        const normalizedReason = String(reason ?? '').trim();
+        if (!normalizedReason || normalizedReason.length > 500) {
+          throw new AppError(400, 'ACCOUNTING_PERIOD_REOPEN_REASON_REQUIRED', 'Alasan pembukaan kembali wajib diisi');
+        }
+        const reopenedAt = new Date();
+        await period.update({
+          status: 'open',
+          reopenedBy: userId,
+          reopenedAt,
+          reopenReason: normalizedReason
+        }, { transaction });
+        await AccountingPeriodEvent.create({
+          id: randomUUID(),
+          accountingPeriodId: period.id,
+          eventType: 'reopened',
+          reason: normalizedReason,
+          actorId: userId,
+          occurredAt: reopenedAt
+        }, { transaction });
+        return period;
       });
     },
 
     async listPeriods() {
-      return AccountingPeriod.findAll({ order: [['startDate', 'DESC']] });
+      return AccountingPeriod.findAll({
+        include: [{ model: AccountingPeriodEvent, as: 'events', separate: true, order: [['occurredAt', 'DESC']] }],
+        order: [['startDate', 'DESC']]
+      });
     },
 
     async report(type, range) {
@@ -1113,6 +1458,14 @@ export function createAccountingService({ db = sequelize } = {}) {
           netIncome,
           data
         };
+        return {
+          asOf: range.to,
+          assets: fromCents(totalFor('asset')),
+          liabilities: fromCents(totalFor('liability')),
+          equity: fromCents(totalFor('equity')),
+          netIncome,
+          data
+        };
       }
       if (type === 'cash-flow') {
         const accounts = await AccountingAccount.findAll({
@@ -1139,6 +1492,169 @@ export function createAccountingService({ db = sequelize } = {}) {
       return { from: range.from, to: range.to, data: accountRows };
     },
 
+    async forecastCashFlow({ asOf = new Date().toISOString().slice(0, 10), horizonDays = 90 } = {}) {
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(asOf) ||
+          Number.isNaN(Date.parse(`${asOf}T00:00:00.000Z`)) ||
+          new Date(`${asOf}T00:00:00.000Z`).toISOString().slice(0, 10) !== asOf ||
+          !Number.isInteger(horizonDays) || horizonDays < 7 || horizonDays > 365) {
+        throw new AppError(400, 'INVALID_CASH_FLOW_FORECAST_RANGE', 'Tanggal awal atau horizon prakiraan arus kas tidak valid');
+      }
+      const mappings = await getMappings();
+      const paymentAccounts = await cashFlowModels.AccountingAccount.findAll({
+        where: { code: { [Op.in]: [...new Set(Object.values(mappings.paymentMethods))] }, active: true },
+        attributes: ['id']
+      });
+      if (!paymentAccounts.length) {
+        throw new AppError(500, 'ACCOUNTING_CONFIGURATION_ERROR', 'Akun kas/bank untuk metode pembayaran belum tersedia');
+      }
+      const accountIds = paymentAccounts.map((account) => account.id);
+      const historyStart = addDays(asOf, -89);
+      const [balanceRows, historyRows, openItems] = await Promise.all([
+        db.query(`
+          SELECT COALESCE(SUM(l.debit - l.credit), 0)::numeric(16,2)::text AS balance
+          FROM accounting_journal_lines l
+          JOIN accounting_journals j ON j.id = l.journal_id
+          WHERE l.account_id = ANY($accountIds::uuid[]) AND j.entry_date <= $asOf
+        `, { bind: { accountIds, asOf }, type: QueryTypes.SELECT }),
+        db.query(`
+          SELECT j.source_type AS "sourceType",
+                 COALESCE(SUM(GREATEST(l.debit - l.credit, 0)), 0)::numeric(16,2)::text AS inflow,
+                 COALESCE(SUM(GREATEST(l.credit - l.debit, 0)), 0)::numeric(16,2)::text AS outflow
+          FROM accounting_journal_lines l
+          JOIN accounting_journals j ON j.id = l.journal_id
+          WHERE l.account_id = ANY($accountIds::uuid[])
+            AND j.entry_date >= $historyStart AND j.entry_date <= $asOf
+            AND j.source_type IN ('pos_sale', 'pos_sale_return', 'operating_expense')
+          GROUP BY j.source_type
+        `, { bind: { accountIds, historyStart, asOf }, type: QueryTypes.SELECT }),
+        cashFlowModels.AccountingOpenItem.findAll({
+          where: { status: { [Op.in]: ['open', 'partial'] } },
+          attributes: ['id', 'kind', 'reference', 'dueDate', 'total', 'settledAmount']
+        })
+      ]);
+      const openingBalance = toCents(balanceRows[0]?.balance ?? 0);
+      const historyByType = new Map(historyRows.map((row) => [row.sourceType, row]));
+      const averageDailySales = toCents(historyByType.get('pos_sale')?.inflow ?? 0) / 90;
+      const averageDailyRefunds = toCents(historyByType.get('pos_sale_return')?.outflow ?? 0) / 90;
+      const averageDailyOperatingExpenses = toCents(historyByType.get('operating_expense')?.outflow ?? 0) / 90;
+      const buckets = Array.from({ length: Math.ceil(horizonDays / 7) }, (_, index) => {
+        const from = addDays(asOf, index * 7);
+        const dayCount = Math.min(7, horizonDays - index * 7);
+        return {
+          from,
+          to: addDays(asOf, index * 7 + dayCount - 1),
+          receivables: 0,
+          payables: 0,
+          estimatedSalesInflow: Math.round(averageDailySales * dayCount),
+          estimatedRefundOutflow: Math.round(averageDailyRefunds * dayCount),
+          estimatedOperatingOutflow: Math.round(averageDailyOperatingExpenses * dayCount),
+          openingBalance: 0,
+          closingBalance: 0,
+          itemCount: 0
+        };
+      });
+      for (const item of openItems) {
+        const outstanding = Math.max(0, toCents(item.total) - toCents(item.settledAmount));
+        if (!outstanding) continue;
+        const dueDate = item.dueDate && item.dueDate > asOf ? item.dueDate : asOf;
+        const dayOffset = Math.floor(
+          (Date.parse(`${dueDate}T00:00:00.000Z`) - Date.parse(`${asOf}T00:00:00.000Z`)) / 86400000
+        );
+        if (dayOffset < 0 || dayOffset >= horizonDays) continue;
+        const bucket = buckets[Math.floor(dayOffset / 7)];
+        bucket[item.kind === 'receivable' ? 'receivables' : 'payables'] += outstanding;
+        bucket.itemCount += 1;
+      }
+      let closingBalance = openingBalance;
+      for (const bucket of buckets) {
+        bucket.openingBalance = closingBalance;
+        const inflow = bucket.receivables + bucket.estimatedSalesInflow;
+        const outflow = bucket.payables + bucket.estimatedRefundOutflow + bucket.estimatedOperatingOutflow;
+        closingBalance += inflow - outflow;
+        bucket.totalInflow = fromCents(inflow);
+        bucket.totalOutflow = fromCents(outflow);
+        bucket.openingBalance = fromCents(bucket.openingBalance);
+        bucket.closingBalance = fromCents(closingBalance);
+        for (const field of [
+          'receivables', 'payables', 'estimatedSalesInflow',
+          'estimatedRefundOutflow', 'estimatedOperatingOutflow'
+        ]) bucket[field] = fromCents(bucket[field]);
+      }
+      return {
+        asOf,
+        horizonDays,
+        openingBalance: fromCents(openingBalance),
+        projectedEndingBalance: fromCents(closingBalance),
+        assumptions: {
+          historicalWindowDays: 90,
+          dailySalesBaseline: fromCents(Math.round(averageDailySales)),
+          dailyRefundBaseline: fromCents(Math.round(averageDailyRefunds)),
+          dailyOperatingExpenseBaseline: fromCents(Math.round(averageDailyOperatingExpenses)),
+          forecastMethod: '90-day average for sales, refunds, and operating expenses; outstanding receivables/payables projected at due date'
+        },
+        buckets
+      };
+    },
+
+    async simulateFinancialScenario({
+      asOf = new Date().toISOString().slice(0, 10),
+      horizonDays = 90,
+      salesChangePercent = 0,
+      priceChangePercent = 0,
+      expenseChangePercent = 0
+    } = {}) {
+      for (const [label, value] of [
+        ['salesChangePercent', salesChangePercent],
+        ['priceChangePercent', priceChangePercent],
+        ['expenseChangePercent', expenseChangePercent]
+      ]) {
+        if (!Number.isFinite(value) || value < -100 || value > 500) {
+          throw new AppError(400, 'INVALID_FINANCIAL_SCENARIO', `${label} harus berada antara -100 dan 500 persen`);
+        }
+      }
+      const cashForecast = await this.forecastCashFlow({ asOf, horizonDays });
+      const income = await this.report('income-statement', { from: addDays(asOf, -89), to: asOf });
+      const volumeFactor = 1 + salesChangePercent / 100;
+      const priceFactor = 1 + priceChangePercent / 100;
+      const expenseFactor = 1 + expenseChangePercent / 100;
+      const scenarioCashEnding = cashForecast.buckets.reduce((balance, bucket) => {
+        const salesInflow = Math.round(toCents(bucket.estimatedSalesInflow) * volumeFactor * priceFactor);
+        const operatingOutflow = Math.round(toCents(bucket.estimatedOperatingOutflow) * volumeFactor * expenseFactor);
+        return balance + toCents(bucket.receivables) + salesInflow -
+          toCents(bucket.payables) - toCents(bucket.estimatedRefundOutflow) - operatingOutflow;
+      }, toCents(cashForecast.openingBalance));
+      const baselineRevenue = toCents(income.revenue) * horizonDays / 90;
+      const baselineExpenses = toCents(income.expenses) * horizonDays / 90;
+      const scenarioRevenue = baselineRevenue * volumeFactor * priceFactor;
+      const scenarioExpenses = baselineExpenses * volumeFactor * expenseFactor;
+      const baselineProfit = Math.round(baselineRevenue - baselineExpenses);
+      const scenarioProfit = Math.round(scenarioRevenue - scenarioExpenses);
+      return {
+        asOf,
+        horizonDays,
+        parameters: { salesChangePercent, priceChangePercent, expenseChangePercent },
+        baseline: {
+          projectedEndingCash: cashForecast.projectedEndingBalance,
+          projectedProfit: fromCents(baselineProfit)
+        },
+        scenario: {
+          projectedEndingCash: fromCents(scenarioCashEnding),
+          projectedProfit: fromCents(scenarioProfit)
+        },
+        impact: {
+          endingCashChange: fromCents(scenarioCashEnding - toCents(cashForecast.projectedEndingBalance)),
+          profitChange: fromCents(scenarioProfit - baselineProfit)
+        },
+        assumptions: {
+          historicalWindowDays: 90,
+          salesChangeAffectsVolume: true,
+          priceChangeAffectsRevenueOnly: true,
+          expenseChangeAffectsAllHistoricalExpenses: true,
+          forecastMethod: 'Baseline uses 90-day accounting results and cash movements; open receivables/payables stay unchanged'
+        }
+      };
+    },
+
     async dashboard(range) {
       const [income, balances] = await Promise.all([
         this.report('income-statement', range),
@@ -1146,6 +1662,11 @@ export function createAccountingService({ db = sequelize } = {}) {
       ]);
       const mappings = await getMappings();
       const balanceFor = (code) => balances.find((row) => row.code === code)?.balance ?? '0.00';
+      const bankAccountCodes = [...new Set(
+        Object.entries(mappings.paymentMethods)
+          .filter(([method]) => method !== 'cash')
+          .map(([, code]) => code)
+      )];
       return {
         from: range.from,
         to: range.to,
@@ -1153,19 +1674,22 @@ export function createAccountingService({ db = sequelize } = {}) {
         expenses: income.expenses,
         netProfit: income.netProfit,
         cash: balanceFor(mappings.paymentMethods.cash),
-        bank: balanceFor(mappings.paymentMethods.bank_transfer),
+        bank: fromCents(bankAccountCodes.reduce((sum, code) => sum + toCents(balanceFor(code)), 0)),
         receivables: balanceFor(mappings.receivables),
         payables: balanceFor(mappings.payables)
       };
     }
   };
+  return accountingService;
 }
 
 const defaultAccountingService = createAccountingService();
 export const postSaleJournal = (...args) => defaultAccountingService.postSaleJournal(...args);
+export const postGiftCardIssueJournal = (...args) => defaultAccountingService.postGiftCardIssueJournal(...args);
 export const postSaleReturnJournal = (...args) => defaultAccountingService.postSaleReturnJournal(...args);
 export const postPurchaseJournal = (...args) => defaultAccountingService.postPurchaseJournal(...args);
 export const postPurchaseReceiptJournal = (...args) => defaultAccountingService.postPurchaseReceiptJournal(...args);
+export const postScheduledDepreciations = (...args) => defaultAccountingService.postScheduledDepreciations(...args);
 export const postInventoryLossJournal = (...args) => defaultAccountingService.postInventoryLossJournal(...args);
 export const postInventoryAdjustmentJournal = (...args) => defaultAccountingService.postInventoryAdjustmentJournal(...args);
 export const getPosAccountingSettings = (...args) => defaultAccountingService.getPosSettings(...args);
