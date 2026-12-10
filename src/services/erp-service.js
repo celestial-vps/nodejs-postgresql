@@ -21,8 +21,8 @@ export function createErpService({
   inventory = defaultInventoryService
 } = {}) {
   return {
-    async listPurchases(query) {
-      const result = await repo.listPurchases(query);
+    async listPurchases(query, branchIds = null) {
+      const result = await repo.listPurchases(query, branchIds);
       if (Array.isArray(result)) return result.map((purchase) => purchaseDto(purchase));
       return {
         ...result,
@@ -30,7 +30,7 @@ export function createErpService({
       };
     },
 
-    async createPurchase(input, actorId = null) {
+    async createPurchase(input, actorId = null, branchIds = null) {
       return db.transaction(async (transaction) => {
         const vendor = await repo.findVendor(input.vendorId, transaction);
         if (!vendor || !vendor.active) throw new AppError(400, 'INVALID_VENDOR', 'Vendor does not exist or is inactive');
@@ -73,26 +73,27 @@ export function createErpService({
             expiryDate: item.expiryDate,
             serialNumbers: item.serialNumbers ?? []
           }))
-        }, actorId, transaction);
+        }, actorId, transaction, branchIds);
         await accountingPoster(purchase, transaction);
         return purchaseDto(purchase);
       });
     },
 
-    async listLosses(query) {
-      const result = await repo.listLosses(query);
+    async listLosses(query, branchIds = null) {
+      const result = await repo.listLosses(query, branchIds);
       const data = (Array.isArray(result) ? result : result.data).map(inventoryLossDto);
       return Array.isArray(result) ? data : { ...result, data };
     },
 
-    async createLoss(input, actorId, existingTransaction) {
+    async createLoss(input, actorId, existingTransaction, branchIds = null) {
       if (input.inventoryType === 'product' && !Number.isInteger(Number(input.quantity))) {
         throw new AppError(400, 'INVALID_QUANTITY', 'Product quantities must be whole numbers');
       }
       const createInTransaction = async (transaction) => {
-        const inventoryResult = await inventory.writeOff(input, actorId, transaction);
+        const inventoryResult = await inventory.writeOff(input, actorId, transaction, branchIds);
         const loss = await repo.createLoss({
           ...input, actorId, inventoryManaged: true,
+          locationId: inventoryResult.locationId,
           unitCost: inventoryResult.unitCost, totalCost: inventoryResult.totalCost
         }, transaction);
         if (loss.missing) throw new AppError(400, 'INVALID_INVENTORY_ITEM', 'Inventory item does not exist or is inactive');
@@ -119,7 +120,7 @@ export function createErpService({
 
     async reportPurchases(range) {
       const { start, end } = dateBounds(range);
-      const rows = await repo.listPurchasesBetween(start, new Date(end));
+      const rows = await repo.listPurchasesBetween(start, new Date(end), range.branchIds ?? null);
       const data = rows.map((purchase) => purchaseDto(purchase));
       return {
         from: range.from, to: range.to,
@@ -128,16 +129,17 @@ export function createErpService({
       };
     },
 
-    async reportRawMaterials() {
-      const [materials] = await repo.listReportInventory();
+    async reportRawMaterials(branchIds = null) {
+      const [materials] = await repo.listReportInventory(branchIds);
       const data = materials.map((item) => ({
-        ...item.get({ plain: true }), totalValue: money(amountForQuantity(item.unitCost, item.stock))
+        ...(item.get ? item.get({ plain: true }) : item),
+        totalValue: item.branchValue ?? money(amountForQuantity(item.unitCost, item.stock))
       }));
       return { data, totalValue: money(data.reduce((sum, item) => sum + cents(item.totalValue), 0)) };
     },
 
-    async reportEquipment() {
-      const [, equipment] = await repo.listReportInventory();
+    async reportEquipment(branchIds = null) {
+      const [, equipment] = await repo.listReportInventory(branchIds);
       const data = equipment.map((item) => ({
         ...item.get({ plain: true }), totalValue: item.status === 'disposed' ? '0.00' : item.purchaseCost
       }));
@@ -146,7 +148,7 @@ export function createErpService({
 
     async reportProfitLoss(range) {
       const { start, end } = dateBounds(range);
-      const { sales, losses } = await repo.profitLoss(start, new Date(end));
+      const { sales, losses } = await repo.profitLoss(start, new Date(end), range.branchIds ?? null);
       const revenueCents = sales.reduce((sum, sale) => sum + cents(sale.total), 0);
       const cogsCents = sales.reduce((sum, sale) => sum + sale.items.reduce(
         (itemSum, item) => itemSum + amountForQuantity(item.costPrice, item.quantity), 0

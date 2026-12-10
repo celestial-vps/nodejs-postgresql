@@ -10,6 +10,7 @@ export function productDto(product, { includeCostPrice = false, includeInventory
     brand: product.brand ?? null,
     description: product.description ?? null,
     warrantyDays: product.warrantyDays ?? 0,
+    shippingWeightKg: product.shippingWeightKg ?? 0,
     salePrice: product.salePrice,
     unit: product.unit,
     imageUrl: product.imageUrl ?? null,

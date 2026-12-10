@@ -13,6 +13,7 @@ const exportFields = [
   ['status_code', 'statusCode'],
   ['outcome', 'outcome'],
   ['changed_fields', 'changedFields'],
+  ['change_reason', 'changeReason'],
   ['ip_address', 'ipAddress'],
   ['user_agent', 'userAgent'],
   ['request_id', 'requestId']
@@ -42,6 +43,7 @@ export const list = asyncHandler(async (request, response) => {
       statusCode: entry.statusCode,
       outcome: entry.outcome,
       changedFields: entry.changedFields,
+      changeReason: entry.changeReason ?? null,
       ipAddress: entry.ipAddress,
       userAgent: entry.userAgent,
       requestId: entry.requestId,

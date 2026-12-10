@@ -48,6 +48,7 @@ export function createPaymentService(gateway, {
           : 0;
         await sale.update({
           status: 'done',
+          finishedAt: new Date(),
           paymentReference: result.reference ?? sale.paymentReference,
           ...(sale.channel === 'online' ? { amountPaid: sale.total, changeDue: '0.00' } : {}),
           loyaltyPointsEarned
@@ -82,6 +83,7 @@ export function createPaymentService(gateway, {
         await inventory.releasePosSale({ saleId: sale.id, actorId: sale.userId }, transaction);
         await sale.update({
           status: 'failed',
+          finishedAt: new Date(),
           failureReason: String(result.reason ?? 'Payment declined').slice(0, 300)
         }, { transaction });
         if (sale.customerId && sale.loyaltyPointsRedeemed) {
@@ -176,7 +178,7 @@ export function createPaymentService(gateway, {
       if (!current) throw new Error(`Payment references unknown sale ${saleId}`);
       if (current.status !== 'waiting') return { status: current.status, saleId };
       const manualPosPayment = current.channel !== 'online' &&
-        ['cash', 'qris', 'edc', 'gift_card', 'store_credit', 'on_account'].includes(current.paymentMethod);
+        ['cash', 'qris', 'edc', 'gift_card', 'store_credit', 'on_account', 'mixed'].includes(current.paymentMethod);
       if (!manualPosPayment && (!gateway || typeof gateway.charge !== 'function')) {
         throw new Error('Payment gateway does not support synchronous charge processing');
       }

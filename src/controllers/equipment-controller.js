@@ -5,7 +5,7 @@ import { successResponse } from '../utils/api-response.js';
 
 export const listEquipment = asyncHandler(async (request, response, next) => {
   try {
-    const result = await equipmentService.list(request.body);
+    const result = await equipmentService.list(request.body, request.branchIds);
     response.json({ ...result, data: result.data.map(equipmentDto) });
   } catch (error) {
     next(error);
@@ -15,7 +15,7 @@ export const listEquipment = asyncHandler(async (request, response, next) => {
 export const createEquipment = asyncHandler(async (request, response, next) => {
   try {
     response.status(201).json(successResponse(equipmentDto(
-      await equipmentService.create(request.body)
+      await equipmentService.create(request.body, request.branchIds)
     )));
   } catch (error) {
     next(error);
@@ -25,7 +25,7 @@ export const createEquipment = asyncHandler(async (request, response, next) => {
 export const updateEquipment = asyncHandler(async (request, response, next) => {
   try {
     response.json(successResponse(equipmentDto(
-      await equipmentService.update(request.params.id, request.body)
+      await equipmentService.update(request.params.id, request.body, request.branchIds)
     )));
   } catch (error) {
     next(error);
@@ -35,7 +35,7 @@ export const updateEquipment = asyncHandler(async (request, response, next) => {
 export const deactivateEquipment = asyncHandler(async (request, response, next) => {
   try {
     response.json(successResponse(equipmentDto(
-      await equipmentService.deactivate(request.params.id)
+      await equipmentService.deactivate(request.params.id, request.branchIds)
     )));
   } catch (error) {
     next(error);

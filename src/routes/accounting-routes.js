@@ -16,6 +16,7 @@ import {
   createExpense,
   createAccount,
   createJournal,
+  createJournalDraft,
   createOpeningBalance,
   createReceivable,
   dashboard,
@@ -27,10 +28,12 @@ import {
   listAccounts,
   listAssets,
   listJournals,
+  listUnpostedJournalDrafts,
   listOpenItems,
   listParties,
   listPeriods,
   postAssetDepreciation,
+  postJournalDraft,
   processDueRecurringJournals,
   listRecurringJournals,
   reopenPeriod,
@@ -45,7 +48,7 @@ import {
   updateRecurringJournal,
   updateSettings
 } from '../controllers/accounting-controller.js';
-import { authenticate, authorize } from '../middleware/auth.js';
+import { attachBranchScope, authenticate, authorize } from '../middleware/auth.js';
 import { validate, validateQuery, validateUuidParam } from '../middleware/validate.js';
 import { requestSchemas } from '../dto/request-schemas.js';
 
@@ -67,15 +70,18 @@ router.get('/financial-scenarios', validateQuery(requestSchemas.accountingFinanc
 router.get('/accounts', listAccounts);
 router.post('/accounts', validate(requestSchemas.accountingAccountCreate), createAccount);
 router.patch('/accounts/:id', validateUuidParam, validate(requestSchemas.accountingAccountUpdate), updateAccount);
-router.get('/journals', validateQuery(requestSchemas.accountingRange), listJournals);
-router.post('/journals', validate(requestSchemas.accountingJournalCreate), createJournal);
+router.get('/journals', attachBranchScope, validateQuery(requestSchemas.accountingRange), listJournals);
+router.post('/journals', attachBranchScope, validate(requestSchemas.accountingJournalCreate), createJournal);
+router.get('/journal-drafts', attachBranchScope, listUnpostedJournalDrafts);
+router.post('/journal-drafts', attachBranchScope, validate(requestSchemas.accountingJournalCreate), createJournalDraft);
+router.post('/journal-drafts/:id/post', attachBranchScope, validateUuidParam, postJournalDraft);
 router.get('/recurring-journals', listRecurringJournals);
 router.post('/recurring-journals', validate(requestSchemas.accountingRecurringJournalCreate), createRecurringJournal);
 router.patch('/recurring-journals/:id', validateUuidParam, validate(requestSchemas.accountingRecurringJournalUpdate), updateRecurringJournal);
 router.post('/recurring-journals/process-due', validate(requestSchemas.accountingRecurringJournalProcess), processDueRecurringJournals);
-router.post('/opening-balances', validate(requestSchemas.accountingOpeningBalance), createOpeningBalance);
-router.post('/cash-transactions', validate(requestSchemas.accountingCashTransaction), createCashTransaction);
-router.post('/expenses', validate(requestSchemas.accountingExpense), createExpense);
+router.post('/opening-balances', attachBranchScope, validate(requestSchemas.accountingOpeningBalance), createOpeningBalance);
+router.post('/cash-transactions', attachBranchScope, validate(requestSchemas.accountingCashTransaction), createCashTransaction);
+router.post('/expenses', attachBranchScope, validate(requestSchemas.accountingExpense), createExpense);
 router.get('/parties/:kind', validate(requestSchemas.accountingPartyKind, 'params'), listParties);
 router.get('/open-items/:kind', validate(requestSchemas.accountingOpenItemKind, 'params'), listOpenItems);
 router.get('/receivables/aging', validateQuery(requestSchemas.accountingReceivableAging), getReceivablesAging);

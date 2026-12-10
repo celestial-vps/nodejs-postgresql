@@ -7,20 +7,23 @@ import {
   deactivateScheduledCustomReport,
   listScheduledCustomReports
 } from '../controllers/scheduled-custom-report-controller.js';
-import { attachBranchScope, authenticate, authorize, requireUnscopedAccess } from '../middleware/auth.js';
+import {
+  applyRequestedBranchScope, attachBranchScope, authenticate, authorize, requireSingleBranchForScopedReport
+} from '../middleware/auth.js';
 import { validate, validateQuery, validateUuidParam } from '../middleware/validate.js';
 import { requestSchemas } from '../dto/request-schemas.js';
 
 const router = Router();
 router.use(authenticate, authorize('admin'), attachBranchScope);
-router.get('/daily', validateQuery(requestSchemas.dailyReport), daily);
-router.get('/monthly', validateQuery(requestSchemas.monthlyReport), monthly);
-router.get('/sales', validateQuery(requestSchemas.reportRange), salesReport);
-router.get('/purchases', requireUnscopedAccess, validateQuery(requestSchemas.reportRange), purchasesReport);
-router.get('/raw-materials', requireUnscopedAccess, rawMaterialsReport);
-router.get('/equipment', requireUnscopedAccess, equipmentReport);
-router.get('/profit-loss', requireUnscopedAccess, validateQuery(requestSchemas.reportRange), profitLossReport);
-router.get('/schedules', requireUnscopedAccess, validateQuery(requestSchemas.scheduledCustomReportList), listScheduledCustomReports);
-router.post('/schedules', requireUnscopedAccess, validate(requestSchemas.scheduledCustomReportCreate), createScheduledCustomReport);
-router.delete('/schedules/:id', requireUnscopedAccess, validateUuidParam, deactivateScheduledCustomReport);
+router.get('/daily', validateQuery(requestSchemas.dailyReport), applyRequestedBranchScope, daily);
+router.get('/monthly', validateQuery(requestSchemas.monthlyReport), applyRequestedBranchScope, monthly);
+router.get('/sales', validateQuery(requestSchemas.reportRange), applyRequestedBranchScope, salesReport);
+router.get('/purchases', validateQuery(requestSchemas.reportRange), applyRequestedBranchScope, purchasesReport);
+router.get('/raw-materials', validateQuery(requestSchemas.branchReport), applyRequestedBranchScope, rawMaterialsReport);
+router.get('/equipment', validateQuery(requestSchemas.branchReport), applyRequestedBranchScope, equipmentReport);
+router.get('/profit-loss', validateQuery(requestSchemas.reportRange), applyRequestedBranchScope, profitLossReport);
+router.get('/schedules', validateQuery(requestSchemas.scheduledCustomReportList), applyRequestedBranchScope, listScheduledCustomReports);
+router.post('/schedules', validate(requestSchemas.scheduledCustomReportCreate), applyRequestedBranchScope,
+  requireSingleBranchForScopedReport, createScheduledCustomReport);
+router.delete('/schedules/:id', validateUuidParam, deactivateScheduledCustomReport);
 export default router;

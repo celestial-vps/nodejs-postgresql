@@ -13,6 +13,9 @@ import authRoutes from './routes/auth-routes.js';
 import userRoutes from './routes/user-routes.js';
 import productRoutes from './routes/product-routes.js';
 import saleRoutes from './routes/sale-routes.js';
+import storeShippingRoutes from './routes/store-shipping-routes.js';
+import integrationRoutes from './routes/integration-routes.js';
+import externalApiRoutes from './routes/external-api-routes.js';
 import reportRoutes from './routes/report-routes.js';
 import chatRoutes from './routes/chat-routes.js';
 import userRoleRoutes from './routes/user-role-routes.js';
@@ -44,6 +47,7 @@ import posRegisterRoutes from './routes/pos-register-routes.js';
 import posMerchandisingRoutes from './routes/pos-merchandising-routes.js';
 import posServiceOrderRoutes from './routes/pos-service-order-routes.js';
 import posProductivityRoutes from './routes/pos-productivity-routes.js';
+import posCashierDraftRoutes from './routes/pos-cashier-draft-routes.js';
 import loyaltyRewardRoutes from './routes/loyalty-reward-routes.js';
 import monitoringRoutes from './routes/monitoring-routes.js';
 import storeOperationsRoutes from './routes/store-operations-routes.js';
@@ -129,6 +133,7 @@ export function createApp() {
   app.use('/api/v1/pos-merchandising', posMerchandisingRoutes);
   app.use('/api/v1/pos/service-orders', posServiceOrderRoutes);
   app.use('/api/v1/pos-productivity', posProductivityRoutes);
+  app.use('/api/v1/pos/cashier-drafts', posCashierDraftRoutes);
   app.use('/api/v1/loyalty', loyaltyRewardRoutes);
   app.use('/api/v1/monitoring', monitoringRoutes);
   app.use('/api/v1/store-operations', storeOperationsRoutes);
@@ -140,6 +145,9 @@ export function createApp() {
   app.use('/api/v1/notification-center', notificationCenterRoutes);
   app.use('/api/v1/products', productRoutes);
   app.use('/api/v1/sales', saleRoutes);
+  app.use('/api/v1/store-shipping', storeShippingRoutes);
+  app.use('/api/v1/integrations', integrationRoutes);
+  app.use('/api/v1/external', externalApiRoutes);
   app.use('/api/v1/reports', reportRoutes);
   app.use('/api/v1/chat', chatRoutes);
 

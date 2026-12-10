@@ -15,7 +15,8 @@ function mapEquipmentFields(input) {
       location: input.location,
       status: input.status,
       notes: input.notes,
-      active: input.active
+      active: input.active,
+      branchId: input.branchId
     }).filter(([, value]) => value !== undefined)
   );
 }

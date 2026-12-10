@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { Op } from 'sequelize';
 import { config } from '../config/env.js';
 import { ScheduledCustomReport } from '../config/models.js';
 import { AppError } from '../utils/errors.js';
@@ -8,8 +9,12 @@ export function createScheduledCustomReportService({
   smtpConfigured = Boolean(config.smtp)
 } = {}) {
   return {
-    async list({ page = 1, limit = 20 } = {}) {
+    async list({ page = 1, limit = 20, branchIds = null, userId } = {}) {
       const result = await reportModel.findAndCountAll({
+        ...(Array.isArray(branchIds) ? { where: {
+          createdBy: userId,
+          branchId: { [Op.in]: branchIds }
+        } } : {}),
         order: [['createdAt', 'DESC'], ['id', 'DESC']],
         limit,
         offset: (page - 1) * limit
@@ -32,8 +37,11 @@ export function createScheduledCustomReportService({
       });
     },
 
-    async deactivate(id) {
-      const report = await reportModel.findByPk(id);
+    async deactivate(id, userId, branchIds = null) {
+      const report = await reportModel.findOne({ where: {
+        id,
+        ...(Array.isArray(branchIds) ? { createdBy: userId, branchId: { [Op.in]: branchIds } } : {})
+      } });
       if (!report) throw new AppError(404, 'SCHEDULED_REPORT_NOT_FOUND', 'Jadwal laporan tidak ditemukan');
       if (report.active) await report.update({ active: false });
       return report;

@@ -4,6 +4,8 @@ const uuid = Joi.string().guid({ version: ['uuidv4', 'uuidv5'] });
 
 export const customerEngagementSchemas = {
   productParams: Joi.object({ productId: uuid.required() }),
+  shareId: Joi.object({ id: uuid.required() }),
+  shareToken: Joi.object({ token: Joi.string().length(43).pattern(/^[A-Za-z0-9_-]+$/).required() }),
   wishlistCreate: Joi.object({ productId: uuid.required() }),
   compatibilityCreate: Joi.object({
     productId: uuid.required(),

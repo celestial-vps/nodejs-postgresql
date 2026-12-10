@@ -21,6 +21,7 @@ import { createConfiguredInventoryReservationMaintenanceCron } from './services/
 import { createConfiguredReceivableReminderCron } from './services/receivable-reminder-cron.js';
 import { createLoyaltyPointsExpirationJob } from './services/loyalty-points-expiration-cron.js';
 import { createCustomerOrderScheduleJob } from './services/customer-order-schedule-cron.js';
+import { createConfiguredStoreTaskReminderCron } from './services/store-task-reminder-cron.js';
 import { databaseBackupService } from './services/database-backup-service.js';
 import { operationsMonitoringService } from './services/operations-monitoring-service.js';
 import { createMessage } from './services/chat-service.js';
@@ -41,6 +42,7 @@ let stopInventoryReservationMaintenanceCron = () => {};
 let stopReceivableReminderCron = () => {};
 let stopLoyaltyPointsExpirationCron = () => {};
 let stopCustomerOrderScheduleCron = () => {};
+let stopStoreTaskReminderCron = () => {};
 let stopDatabaseBackup = () => {};
 let stopOperationsMonitoring = () => {};
 const io = new SocketServer(server, {
@@ -196,6 +198,8 @@ async function start() {
   stopLoyaltyPointsExpirationCron = () => loyaltyPointsExpirationTask.stop();
   const customerOrderScheduleTask = createCustomerOrderScheduleJob().start();
   stopCustomerOrderScheduleCron = () => customerOrderScheduleTask.stop();
+  const storeTaskReminderTask = createConfiguredStoreTaskReminderCron();
+  stopStoreTaskReminderCron = () => storeTaskReminderTask.stop();
   const databaseBackupTask = databaseBackupService.start();
   stopDatabaseBackup = () => databaseBackupTask.stop();
   const operationsMonitoringTask = operationsMonitoringService.start();
@@ -218,6 +222,7 @@ async function start() {
     stopReceivableReminderCron();
     stopLoyaltyPointsExpirationCron();
     stopCustomerOrderScheduleCron();
+    stopStoreTaskReminderCron();
     stopDatabaseBackup();
     stopOperationsMonitoring();
     await stopEmailWorker();

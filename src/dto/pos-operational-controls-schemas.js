@@ -19,6 +19,7 @@ export const posOperationalControlsSchemas = {
     receiptReference: Joi.string().trim().max(240).allow('', null)
   }),
   cashHandoffCreate: Joi.object({
+    branchId: uuid,
     toUserId: uuid,
     safeReference: Joi.string().trim().min(1).max(120),
     amount: amount.required(),

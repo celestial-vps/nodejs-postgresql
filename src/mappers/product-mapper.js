@@ -12,6 +12,7 @@ export function productCreateMapper(input) {
       brand: input.brand,
       description: input.description,
       warrantyDays: input.warrantyDays,
+      shippingWeightKg: input.shippingWeightKg,
       salePrice: input.salePrice,
       costPrice: input.costPrice,
       stock: input.stock,

@@ -16,6 +16,10 @@ export const list = asyncHandler(async (request, response) => {
   });
 });
 
+export const listDataQuality = asyncHandler(async (request, response) => {
+  response.json(successResponse(await productService.listProductDataQuality(request.validatedQuery)));
+});
+
 export const get = asyncHandler(async (request, response) => {
   const isAdmin = request.user?.role === 'admin';
   const includeInventoryDetails = Boolean(request.user);

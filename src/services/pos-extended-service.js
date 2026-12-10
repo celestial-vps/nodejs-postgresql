@@ -3,6 +3,7 @@ import { Op, QueryTypes, UniqueConstraintError } from 'sequelize';
 import { sequelize } from '../config/database.js';
 import {
   CashierShift,
+  PosShiftNote,
   Customer,
   PaymentSettlementImport,
   PaymentSettlementRow,
@@ -91,13 +92,21 @@ function parseSettlementCsv(csv) {
 export function createPosExtendedService({
   db = sequelize,
   models = {
-    CashierShift, Customer, PaymentSettlementImport, PaymentSettlementRow,
+    CashierShift, PosShiftNote, Customer, PaymentSettlementImport, PaymentSettlementRow,
     PosOfflineSubmission, PosBusinessPolicy, PosPriceRule, PosPromotion,
     Product, Sale, SaleItem, InventoryWarehouse
   },
   saleCreator,
   xenditTransactionProvider = createXenditTransactionClient()
 } = {}) {
+  async function assertWarehouseBranchAccess(warehouseId, branchIds, transaction) {
+    if (!Array.isArray(branchIds)) return;
+    const warehouse = await models.InventoryWarehouse.findByPk(warehouseId, { attributes: ['id', 'branchId'], transaction });
+    if (!warehouse || !branchIds.some((id) => String(id).toLowerCase() === String(warehouse.branchId).toLowerCase())) {
+      throw new AppError(404, 'POS_WAREHOUSE_NOT_FOUND', 'Gudang tidak ditemukan');
+    }
+  }
+
   async function requireOpenShift(shiftId, userId, transaction) {
     const shift = await models.CashierShift.findOne({
       where: { id: shiftId, userId, status: 'open' },
@@ -115,6 +124,31 @@ export function createPosExtendedService({
         order: [['openedAt', 'DESC']]
       });
       return plain(shift);
+    },
+
+    async listShiftNotes({ shiftId, userId, requester, branchIds = null }) {
+      const shift = await models.CashierShift.findByPk(shiftId);
+      if (!shift || (requester.role !== 'admin' && shift.userId !== userId)) {
+        throw new AppError(404, 'CASHIER_SHIFT_NOT_FOUND', 'Shift kasir tidak ditemukan');
+      }
+      await assertWarehouseBranchAccess(shift.warehouseId, requester.role === 'admin' ? branchIds : null);
+      return (await models.PosShiftNote.findAll({
+        where: { cashierShiftId: shiftId }, order: [['createdAt', 'ASC']]
+      })).map(plain);
+    },
+
+    async createShiftNote({ shiftId, userId, requester, note, branchIds = null }) {
+      return db.transaction(async (transaction) => {
+        const shift = await models.CashierShift.findByPk(shiftId, { transaction, lock: transaction.LOCK.UPDATE });
+        if (!shift || (requester.role !== 'admin' && shift.userId !== userId)) {
+          throw new AppError(404, 'CASHIER_SHIFT_NOT_FOUND', 'Shift kasir tidak ditemukan');
+        }
+        await assertWarehouseBranchAccess(shift.warehouseId, requester.role === 'admin' ? branchIds : null, transaction);
+        if (shift.status !== 'open') throw new AppError(409, 'CASHIER_SHIFT_CLOSED', 'Catatan hanya dapat ditambahkan pada shift terbuka');
+        return plain(await models.PosShiftNote.create({
+          id: randomUUID(), cashierShiftId: shiftId, userId, note: note.trim(), createdAt: new Date()
+        }, { transaction }));
+      });
     },
 
     async openShift({ userId, warehouseId, openingFloat, openingNote }) {
@@ -158,19 +192,26 @@ export function createPosExtendedService({
         if (!shift || (requester.role !== 'admin' && shift.userId !== userId)) {
           throw new AppError(404, 'CASHIER_SHIFT_NOT_FOUND', 'Cashier shift not found');
         }
+        await assertWarehouseBranchAccess(shift.warehouseId, requester.role === 'admin' ? requester.branchIds : null, transaction);
         if (shift.status !== 'open') throw new AppError(409, 'CASHIER_SHIFT_ALREADY_CLOSED', 'Cashier shift is already closed');
-        const cashSalesWhere = { cashierShiftId: id, status: 'done', paymentMethod: 'cash' };
         const [salesTotal, giftCardTotal, storeCreditTotal] = await Promise.all([
-          models.Sale.sum('total', {
-            where: cashSalesWhere,
-            transaction
-          }),
+          db.query(`SELECT COALESCE(SUM(CASE
+              WHEN payment_method = 'cash' THEN total
+              WHEN payment_method = 'mixed' THEN (
+                SELECT COALESCE(SUM((tender->>'amount')::numeric), 0)
+                FROM jsonb_array_elements(payment_breakdown) tender
+                WHERE tender->>'method' = 'cash'
+              )
+              ELSE 0 END), 0)::numeric(14,2)::text AS total
+            FROM sales WHERE cashier_shift_id = :shiftId AND status = 'done'`, {
+            replacements: { shiftId: id }, type: QueryTypes.SELECT, transaction
+          }).then((rows) => rows[0]?.total),
           models.Sale.sum('giftCardAmount', {
-            where: cashSalesWhere,
+            where: { cashierShiftId: id, status: 'done', paymentMethod: 'cash' },
             transaction
           }),
           models.Sale.sum('storeCreditAmount', {
-            where: cashSalesWhere,
+            where: { cashierShiftId: id, status: 'done', paymentMethod: 'cash' },
             transaction
           })
         ]);
@@ -202,9 +243,12 @@ export function createPosExtendedService({
       });
     },
 
-    async listShifts({ page = 1, limit = 20 } = {}) {
+    async listShifts({ page = 1, limit = 20 } = {}, branchIds = null) {
+      const warehouseIds = Array.isArray(branchIds)
+        ? (await models.InventoryWarehouse.findAll({ where: { branchId: { [Op.in]: branchIds } }, attributes: ['id'] })).map((warehouse) => warehouse.id)
+        : null;
       const result = await models.CashierShift.findAndCountAll({
-        include: [{ model: models.InventoryWarehouse, as: 'warehouse', required: false }],
+        include: [{ model: models.InventoryWarehouse, as: 'warehouse', required: Array.isArray(branchIds), ...(Array.isArray(branchIds) ? { where: { id: { [Op.in]: warehouseIds } } } : {}) }],
         order: [['openedAt', 'DESC']],
         limit,
         offset: (page - 1) * limit,
@@ -558,12 +602,15 @@ export function createPosExtendedService({
           });
           let status = 'unmatched';
           let note = null;
+          const matchedTender = sale?.paymentMethod === 'mixed'
+            ? sale.paymentBreakdown?.find((tender) => tender.method === row.paymentMethod)
+            : null;
           if (!sale) note = 'No matching sale/reference';
           else if (sale.status !== 'done') note = `Sale status is ${sale.status}; CSV does not confirm payment`;
-          else if (sale.paymentMethod !== row.paymentMethod) note = 'Payment method mismatch';
-          else if (toCents(String(sale.total)) !== toCents(row.amount)) {
+          else if (sale.paymentMethod === 'mixed' ? !matchedTender : sale.paymentMethod !== row.paymentMethod) note = 'Payment method mismatch';
+          else if (toCents(String(matchedTender?.amount ?? sale.total)) !== toCents(row.amount)) {
             status = 'amount_mismatch';
-            note = `Sale total ${sale.total} differs from imported amount ${row.amount}`;
+            note = `Payment amount ${matchedTender?.amount ?? sale.total} differs from imported amount ${row.amount}`;
           } else {
             status = 'matched';
             matchedCount += 1;

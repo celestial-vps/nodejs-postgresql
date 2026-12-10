@@ -7,6 +7,7 @@ import {
   InventoryEvent,
   InventoryMovement,
   InventorySerial,
+  InventoryWarehouse,
   PosGiftCard,
   PosGiftCardTransaction,
   Sale,
@@ -179,7 +180,11 @@ export function createSalesReturnService({
       return this.getReturnableSale(saleId);
     },
 
-    async list({ page = 1, limit = 20, search = '' }) {
+    async list({ page = 1, limit = 20, search = '', branchIds = null }) {
+      if (Array.isArray(branchIds) && !branchIds.length) return { data: [], pagination: { page, limit, total: 0 } };
+      const warehouseIds = Array.isArray(branchIds)
+        ? (await InventoryWarehouse.findAll({ where: { branchId: { [Op.in]: branchIds } }, attributes: ['id'] })).map((row) => row.id)
+        : null;
       const term = search.trim();
       const where = term ? {
         [Op.or]: [
@@ -190,7 +195,7 @@ export function createSalesReturnService({
       const result = await SaleReturn.findAndCountAll({
         where,
         include: [
-          { model: Sale, as: 'sale', attributes: ['id', 'total', 'paymentMethod'] },
+          { model: Sale, as: 'sale', attributes: ['id', 'total', 'paymentMethod', 'warehouseId'], ...(Array.isArray(branchIds) ? { required: true, where: { warehouseId: { [Op.in]: warehouseIds } } } : {}) },
           {
             model: SaleReturnLine,
             as: 'lines',
@@ -462,6 +467,10 @@ export function createSalesReturnService({
               : giftCardRefundAmount === refundAmount && giftCardRefundAmount > 0
                 ? 'gift_card'
                 : sale.paymentMethod);
+          if (sale.paymentMethod === 'mixed' && input.refundPaymentMethod === undefined &&
+              storeCreditRefundAmount === 0 && giftCardRefundAmount === 0) {
+            throw new AppError(400, 'REFUND_METHOD_REQUIRED', 'Pilih metode untuk mengembalikan pembayaran transaksi campuran');
+          }
           const saleReturn = await SaleReturn.create({
             id: randomUUID(),
             saleId: sale.id,

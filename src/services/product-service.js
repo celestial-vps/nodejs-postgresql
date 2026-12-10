@@ -1,12 +1,12 @@
 import { randomUUID } from 'node:crypto';
 import { mkdir, readFile, rename, unlink } from 'node:fs/promises';
-import { UniqueConstraintError } from 'sequelize';
+import { Op, UniqueConstraintError } from 'sequelize';
 import { basename, dirname, join, resolve } from 'node:path';
 import { config } from '../config/env.js';
 import { logger } from '../config/logger.js';
 import { ProductRepository } from '../repositories/product-repository.js';
 import { sequelize } from '../config/database.js';
-import { ProductBarcodeAlias } from '../config/models.js';
+import { Product, ProductBarcodeAlias } from '../config/models.js';
 import { productCreateMapper } from '../mappers/product-mapper.js';
 import { getVerifiedImageExtension } from '../utils/image-validation.js';
 import { AppError } from '../utils/errors.js';
@@ -116,6 +116,36 @@ export function createProductService({
         }));
       }
       return { data, pagination: { page: query.page, limit: query.limit, total: count } };
+    },
+
+    async listProductDataQuality({ page = 1, limit = 20 }) {
+      const where = {
+        active: true,
+        [Op.or]: [
+          { imageUrl: null }, { category: null }, { category: '' },
+          { description: null }, { description: '' }, { unit: null }, { unit: '' }
+        ]
+      };
+      const result = await Product.findAndCountAll({
+        where, attributes: ['id', 'name', 'sku', 'category', 'description', 'imageUrl', 'unit'],
+        order: [['name', 'ASC']], limit, offset: (page - 1) * limit
+      });
+      return {
+        data: result.rows.map((product) => {
+          const row = product.get({ plain: true });
+          return {
+            id: row.id, name: row.name, sku: row.sku, category: row.category,
+            description: row.description, imageUrl: row.imageUrl, unit: row.unit,
+            missingFields: [
+              ...(!row.imageUrl ? ['image'] : []),
+              ...(!row.category?.trim() ? ['category'] : []),
+              ...(!row.description?.trim() ? ['description'] : []),
+              ...(!row.unit?.trim() ? ['unit'] : [])
+            ]
+          };
+        }),
+        pagination: { page, limit, total: result.count, totalPages: Math.ceil(result.count / limit) }
+      };
     },
 
     async getProduct(id, canSeeInactive = false) {
@@ -261,6 +291,7 @@ export function createProductService({
 
 const productService = createProductService();
 export const listProducts = (...args) => productService.listProducts(...args);
+export const listProductDataQuality = (...args) => productService.listProductDataQuality(...args);
 export const previewProductImport = (...args) => productService.previewProductImport(...args);
 export const getProduct = (...args) => productService.getProduct(...args);
 export const createProduct = (...args) => productService.createProduct(...args);

@@ -6,6 +6,8 @@ import { DailyReportRunRepository } from '../repositories/daily-report-run-repos
 import { getReport } from './report-service.js';
 import { getDateInTimeZone } from '../utils/time-zone.js';
 import { operationsMonitoringService } from './operations-monitoring-service.js';
+import { sequelize } from '../config/database.js';
+import { QueryTypes } from 'sequelize';
 
 const runs = new DailyReportRunRepository();
 
@@ -46,12 +48,52 @@ export function dailyReportEmailContent(report) {
   };
 }
 
+export function branchDailyCloseEmailSection(closures = []) {
+  if (!closures.length) {
+    return {
+      text: 'Tidak ada penutupan cabang tercatat untuk tanggal ini.',
+      html: '<p>Tidak ada penutupan cabang tercatat untuk tanggal ini.</p>'
+    };
+  }
+  const lines = closures.map((closure) => {
+    const summary = closure.summary ?? {};
+    const note = closure.closingNote ? `; catatan: ${closure.closingNote}` : '';
+    return `${closure.branchName} (${closure.branchCode}): ${summary.completedTransactions ?? 0} transaksi, ` +
+      `omzet Rp${summary.salesTotal ?? '0.00'}, selisih kas Rp${summary.cashDifference ?? '0.00'}${note}`;
+  });
+  const rows = closures.map((closure) => {
+    const summary = closure.summary ?? {};
+    return `<tr><td>${escapeHtml(closure.branchCode)} · ${escapeHtml(closure.branchName)}</td>` +
+      `<td>${escapeHtml(summary.completedTransactions ?? 0)}</td>` +
+      `<td>Rp${escapeHtml(summary.salesTotal ?? '0.00')}</td>` +
+      `<td>Rp${escapeHtml(summary.cashDifference ?? '0.00')}</td>` +
+      `<td>${escapeHtml(closure.closingNote || '—')}</td></tr>`;
+  }).join('');
+  return {
+    text: ['Laporan penutupan cabang:', ...lines].join('\n'),
+    html: '<h2>Laporan penutupan cabang</h2><table><thead><tr><th>Cabang</th><th>Transaksi selesai</th>' +
+      '<th>Omzet</th><th>Selisih kas</th><th>Catatan penutupan</th></tr></thead>' + `<tbody>${rows}</tbody></table>`
+  };
+}
+
+async function listBranchClosures(reportDate) {
+  return sequelize.query(
+    `SELECT b.code AS "branchCode", b.name AS "branchName", c.summary,
+            c.closing_note AS "closingNote"
+     FROM branch_daily_closures c JOIN store_branches b ON b.id = c.branch_id
+     WHERE c.business_date = CAST(:reportDate AS date)
+     ORDER BY b.name`,
+    { replacements: { reportDate }, type: QueryTypes.SELECT }
+  );
+}
+
 export function createDailyReportJob({
   mailer,
   recipient,
   timezone = config.DAILY_REPORT_TIMEZONE,
   reportService = getReport,
   runRepository = runs,
+  branchCloseProvider = async () => [],
   clock = () => new Date(),
   log = logger,
   sender = config.SMTP_FROM
@@ -62,10 +104,18 @@ export function createDailyReportJob({
 
     try {
       const report = await reportService({ period: 'daily', date, timeZone: timezone });
+      const closures = await branchCloseProvider(date);
+      const closeSection = branchDailyCloseEmailSection(closures);
+      const content = dailyReportEmailContent({ ...report, date, timeZone: timezone });
+      const messageContent = closures.length ? {
+        ...content,
+        text: `${content.text}\n\n${closeSection.text}`,
+        html: `${content.html}${closeSection.html}`
+      } : content;
       await mailer.sendMail({
         from: sender,
         to: recipient,
-        ...dailyReportEmailContent({ ...report, date, timeZone: timezone })
+        ...messageContent
       });
       await runRepository.markSent(date);
       return { sent: true, date };
@@ -102,7 +152,8 @@ export function createConfiguredDailyReportCron() {
   const job = createDailyReportJob({
     mailer,
     recipient: config.dailyReport.recipient,
-    timezone: config.dailyReport.timezone
+    timezone: config.dailyReport.timezone,
+    branchCloseProvider: listBranchClosures
   });
   const task = job.start(config.dailyReport.cron);
   return {

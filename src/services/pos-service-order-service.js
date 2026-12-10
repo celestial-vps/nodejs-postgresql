@@ -10,6 +10,54 @@ export function createPosServiceOrderService({ db = sequelize } = {}) {
     type: QueryTypes.SELECT
   });
 
+  function assertBranchAccess(branchId, branchIds) {
+    if (Array.isArray(branchIds) && !branchIds.some((id) => String(id).toLowerCase() === String(branchId).toLowerCase())) {
+      throw new AppError(404, 'POS_RECORD_NOT_FOUND', 'Data cabang tidak ditemukan');
+    }
+  }
+
+  async function resolveTicketBranchId(requestedBranchId, branchIds, transaction) {
+    const branchId = requestedBranchId ?? (Array.isArray(branchIds) && branchIds.length === 1 ? branchIds[0] : null);
+    if (!branchId) throw new AppError(400, 'SERVICE_TICKET_BRANCH_REQUIRED', 'Pilih cabang untuk tiket servis');
+    assertBranchAccess(branchId, branchIds);
+    const [branch] = await select('SELECT id FROM store_branches WHERE id = :branchId AND active = true', { branchId }, transaction);
+    if (!branch) throw new AppError(400, 'INVALID_BRANCH', 'Cabang tiket servis tidak aktif atau tidak ditemukan');
+    return branch.id;
+  }
+
+  async function assertLocationBranchAccess(locationId, branchIds, transaction) {
+    const [location] = await select(
+      `SELECT l.id, w.branch_id AS "branchId"
+       FROM inventory_locations l JOIN inventory_warehouses w ON w.id = l.warehouse_id
+       JOIN store_branches b ON b.id = w.branch_id AND b.active = true
+       WHERE l.id = :locationId AND l.active = true AND w.active = true`,
+      { locationId }, transaction
+    );
+    if (!location) throw new AppError(404, 'POS_RECORD_NOT_FOUND', 'Lokasi cabang tidak ditemukan');
+    assertBranchAccess(location.branchId, branchIds);
+    return location.branchId;
+  }
+
+  async function assertTicketAccess(ticketId, branchIds, transaction) {
+    const [ticket] = await select(
+      `SELECT id, branch_id AS "branchId" FROM pos_service_tickets WHERE id = :ticketId${transaction ? ' FOR UPDATE' : ''}`,
+      { ticketId }, transaction
+    );
+    if (!ticket) throw new AppError(404, 'SERVICE_TICKET_NOT_FOUND', 'Tiket servis tidak ditemukan');
+    assertBranchAccess(ticket.branchId, branchIds);
+    return ticket;
+  }
+
+  async function assertTicketStepAccess(stepId, branchIds, transaction) {
+    const [step] = await select(
+      `SELECT id, ticket_id AS "ticketId" FROM pos_service_ticket_steps WHERE id = :stepId${transaction ? ' FOR UPDATE' : ''}`,
+      { stepId }, transaction
+    );
+    if (!step) throw new AppError(404, 'SERVICE_STEP_NOT_FOUND', 'Langkah pekerjaan tidak ditemukan');
+    await assertTicketAccess(step.ticketId, branchIds, transaction);
+    return step;
+  }
+
   async function assertActive(table, id, label, transaction) {
     const [row] = await select(`SELECT id FROM ${table} WHERE id = :id AND active = true`, { id }, transaction);
     if (!row) throw new AppError(400, `INVALID_${label.toUpperCase()}`, `${label} tidak ditemukan atau tidak aktif`);
@@ -68,9 +116,9 @@ export function createPosServiceOrderService({ db = sequelize } = {}) {
   }
 
   return {
-    async listTickets() {
+    async listTickets(branchIds = null) {
       return select(
-        `SELECT id, ticket_number AS "ticketNumber", customer_id AS "customerId",
+        `SELECT id, branch_id AS "branchId", ticket_number AS "ticketNumber", customer_id AS "customerId",
                 product_id AS "productId", instruction_template_id AS "instructionTemplateId",
                 serial_number AS "serialNumber", title, description,
                 status, scheduled_due_at AS "scheduledDueAt", delay_reason AS "delayReason",
@@ -80,21 +128,26 @@ export function createPosServiceOrderService({ db = sequelize } = {}) {
                 configuration_approval_status AS "configurationApprovalStatus",
                 configuration_decision_note AS "configurationDecisionNote",
                 configuration_approved_at AS "configurationApprovedAt",
+                branch_id AS "branchId",
                 created_at AS "createdAt", updated_at AS "updatedAt"
-         FROM pos_service_tickets ORDER BY
+         FROM pos_service_tickets
+         WHERE (:branchIds::uuid[] IS NULL OR branch_id = ANY(:branchIds::uuid[])) ORDER BY
            CASE WHEN status IN ('completed','cancelled') THEN 1 ELSE 0 END,
-           scheduled_due_at NULLS LAST, created_at DESC LIMIT 300`
+           scheduled_due_at NULLS LAST, created_at DESC LIMIT 300`,
+        { branchIds: Array.isArray(branchIds) ? branchIds : null }
       );
     },
 
-    async getTicketReport(view = 'all') {
+    async getTicketReport(view = 'all', branchIds = null) {
       const [summary] = await select(
         `SELECT
            COUNT(*) FILTER (WHERE status NOT IN ('completed','cancelled'))::integer AS "openCount",
            COUNT(*) FILTER (
              WHERE status NOT IN ('completed','cancelled') AND scheduled_due_at < now()
            )::integer AS "overdueCount"
-         FROM pos_service_tickets`
+         FROM pos_service_tickets
+         WHERE (:branchIds::uuid[] IS NULL OR branch_id = ANY(:branchIds::uuid[]))`,
+        { branchIds: Array.isArray(branchIds) ? branchIds : null }
       );
       const costSummaryByCategory = await select(
         `SELECT COALESCE(p.category, 'Uncategorized') AS "productCategory",
@@ -122,11 +175,13 @@ export function createPosServiceOrderService({ db = sequelize } = {}) {
          FROM pos_service_tickets t
          LEFT JOIN products p ON p.id = t.product_id
          WHERE t.status NOT IN ('completed','cancelled')
+           AND (:branchIds::uuid[] IS NULL OR t.branch_id = ANY(:branchIds::uuid[]))
          GROUP BY COALESCE(p.category, 'Uncategorized')
-         ORDER BY "productCategory"`
+         ORDER BY "productCategory"`,
+        { branchIds: Array.isArray(branchIds) ? branchIds : null }
       );
       const tickets = await select(
-        `SELECT id, ticket_number AS "ticketNumber", customer_id AS "customerId",
+        `SELECT id, branch_id AS "branchId", ticket_number AS "ticketNumber", customer_id AS "customerId",
                 product_id AS "productId", instruction_template_id AS "instructionTemplateId",
                 serial_number AS "serialNumber", title, description, status,
                 scheduled_due_at AS "scheduledDueAt", delay_reason AS "delayReason",
@@ -138,14 +193,15 @@ export function createPosServiceOrderService({ db = sequelize } = {}) {
                 configuration_approved_at AS "configurationApprovedAt",
                 created_at AS "createdAt", updated_at AS "updatedAt"
          FROM pos_service_tickets
-         WHERE (:view = 'all')
+         WHERE (:branchIds::uuid[] IS NULL OR branch_id = ANY(:branchIds::uuid[]))
+           AND ((:view = 'all')
            OR (:view = 'open' AND status NOT IN ('completed','cancelled'))
            OR (:view = 'overdue' AND status NOT IN ('completed','cancelled')
-               AND scheduled_due_at < now())
+               AND scheduled_due_at < now()))
          ORDER BY CASE WHEN scheduled_due_at < now()
                        AND status NOT IN ('completed','cancelled') THEN 0 ELSE 1 END,
            scheduled_due_at NULLS LAST, created_at DESC LIMIT 300`,
-        { view }
+        { view, branchIds: Array.isArray(branchIds) ? branchIds : null }
       );
       return {
         view,
@@ -254,13 +310,14 @@ export function createPosServiceOrderService({ db = sequelize } = {}) {
       });
     },
 
-    async createTicket(input, actor) {
+    async createTicket(input, actor, branchIds = null) {
       if (input.customerId) await assertActive('customers', input.customerId, 'customer');
       if (input.productId) await assertActive('products', input.productId, 'product');
       if (input.configurationApprovalRequired && !input.customerId) {
         throw new AppError(400, 'CUSTOMER_REQUIRED_FOR_APPROVAL', 'Persetujuan konfigurasi memerlukan pelanggan');
       }
       return db.transaction(async (transaction) => {
+        const branchId = await resolveTicketBranchId(input.branchId, branchIds, transaction);
         const ticketId = randomUUID();
         const approvalStatus = input.configurationApprovalRequired ? 'pending' : 'not_required';
         let templateSteps = [];
@@ -288,22 +345,23 @@ export function createPosServiceOrderService({ db = sequelize } = {}) {
         }
         const [ticket] = await select(
           `INSERT INTO pos_service_tickets (
-             id, ticket_number, customer_id, product_id, instruction_template_id, serial_number, title, description,
+             id, branch_id, ticket_number, customer_id, product_id, instruction_template_id, serial_number, title, description,
              scheduled_due_at, estimated_cost, actual_cost, customer_configuration, configuration_approval_required,
              configuration_approval_status, created_by
            ) VALUES (
-             :id, :ticketNumber, :customerId, :productId, :instructionTemplateId, :serialNumber, :title, :description,
+             :id, :branchId, :ticketNumber, :customerId, :productId, :instructionTemplateId, :serialNumber, :title, :description,
              :scheduledDueAt, :estimatedCost, :actualCost, CAST(:customerConfiguration AS jsonb), :configurationApprovalRequired,
              :approvalStatus, :actorId
            )
            RETURNING id, ticket_number AS "ticketNumber", customer_id AS "customerId",
-             product_id AS "productId", instruction_template_id AS "instructionTemplateId",
+             branch_id AS "branchId", product_id AS "productId", instruction_template_id AS "instructionTemplateId",
              title, status, scheduled_due_at AS "scheduledDueAt",
              estimated_cost AS "estimatedCost", actual_cost AS "actualCost",
              configuration_approval_status AS "configurationApprovalStatus"`,
           {
             id: ticketId,
             ...input,
+            branchId,
             instructionTemplateId: input.instructionTemplateId || null,
             serialNumber: input.serialNumber || null,
             description: input.description || null,
@@ -344,9 +402,8 @@ export function createPosServiceOrderService({ db = sequelize } = {}) {
       });
     },
 
-    async updateTicket(ticketId, input) {
-      const [current] = await select('SELECT id FROM pos_service_tickets WHERE id = :ticketId', { ticketId });
-      if (!current) throw new AppError(404, 'SERVICE_TICKET_NOT_FOUND', 'Tiket servis tidak ditemukan');
+    async updateTicket(ticketId, input, branchIds = null) {
+      await assertTicketAccess(ticketId, branchIds);
       const [ticket] = await select(
         `UPDATE pos_service_tickets SET
            status = COALESCE(:status, status),
@@ -376,7 +433,8 @@ export function createPosServiceOrderService({ db = sequelize } = {}) {
       return ticket;
     },
 
-    async decideTicketConfiguration(ticketId, { decision, note }, actor) {
+    async decideTicketConfiguration(ticketId, { decision, note }, actor, branchIds = null) {
+      await assertTicketAccess(ticketId, branchIds);
       const [ticket] = await select(
         `UPDATE pos_service_tickets SET configuration_approval_status = :decision,
            configuration_approved_by = :actorId, configuration_approved_at = now(),
@@ -395,9 +453,8 @@ export function createPosServiceOrderService({ db = sequelize } = {}) {
       throw new AppError(409, 'CONFIGURATION_DECISION_NOT_PENDING', 'Persetujuan konfigurasi tidak sedang menunggu keputusan');
     },
 
-    async listTicketSteps(ticketId) {
-      const [ticket] = await select('SELECT id FROM pos_service_tickets WHERE id = :ticketId', { ticketId });
-      if (!ticket) throw new AppError(404, 'SERVICE_TICKET_NOT_FOUND', 'Tiket servis tidak ditemukan');
+    async listTicketSteps(ticketId, branchIds = null) {
+      await assertTicketAccess(ticketId, branchIds);
       return select(
         `SELECT id, ticket_id AS "ticketId", component_name AS "componentName",
                 work_description AS "workDescription", status,
@@ -408,7 +465,8 @@ export function createPosServiceOrderService({ db = sequelize } = {}) {
       );
     },
 
-    async addTicketStep(ticketId, input) {
+    async addTicketStep(ticketId, input, branchIds = null) {
+      await assertTicketAccess(ticketId, branchIds);
       const [step] = await select(
         `INSERT INTO pos_service_ticket_steps
            (id, ticket_id, component_name, work_description, scheduled_due_at)
@@ -422,7 +480,8 @@ export function createPosServiceOrderService({ db = sequelize } = {}) {
       return step;
     },
 
-    async updateTicketStep(stepId, input) {
+    async updateTicketStep(stepId, input, branchIds = null) {
+      await assertTicketStepAccess(stepId, branchIds);
       const [step] = await select(
         `UPDATE pos_service_ticket_steps SET
            status = COALESCE(:status, status),
@@ -456,7 +515,7 @@ export function createPosServiceOrderService({ db = sequelize } = {}) {
       return step;
     },
 
-    async listRentals() {
+    async listRentals(branchIds = null) {
       return select(
         `SELECT r.id, r.customer_id AS "customerId", c.name AS "customerName",
                 r.product_id AS "productId", p.name AS "productName", p.sku,
@@ -466,19 +525,27 @@ export function createPosServiceOrderService({ db = sequelize } = {}) {
                 r.checked_out_at AS "checkedOutAt", r.returned_at AS "returnedAt"
          FROM pos_rentals r JOIN customers c ON c.id = r.customer_id
          JOIN products p ON p.id = r.product_id
+         JOIN inventory_locations l ON l.id = r.location_id
+         JOIN inventory_warehouses w ON w.id = l.warehouse_id
+         WHERE (:branchIds::uuid[] IS NULL OR w.branch_id = ANY(:branchIds::uuid[]))
          ORDER BY CASE WHEN r.status IN ('returned','damaged','lost','cancelled') THEN 1 ELSE 0 END,
-           r.due_at LIMIT 300`
+           r.due_at LIMIT 300`,
+        { branchIds: Array.isArray(branchIds) ? branchIds : null }
       );
     },
 
-    async createRental(input, actor) {
+    async createRental(input, actor, branchIds = null) {
       await assertActive('customers', input.customerId, 'customer');
       await assertActive('products', input.productId, 'product');
       const [location] = await select(
-        'SELECT id FROM inventory_locations WHERE id = :locationId AND active = true',
+        `SELECT l.id, w.branch_id AS "branchId" FROM inventory_locations l
+         JOIN inventory_warehouses w ON w.id = l.warehouse_id
+         JOIN store_branches b ON b.id = w.branch_id AND b.active = true
+         WHERE l.id = :locationId AND l.active = true AND w.active = true`,
         { locationId: input.locationId }
       );
       if (!location) throw new AppError(400, 'INVALID_LOCATION', 'Lokasi stok tidak ditemukan atau tidak aktif');
+      assertBranchAccess(location.branchId, branchIds);
       return db.transaction(async (transaction) => {
         await reserveStock(input, transaction);
         const [rental] = await select(
@@ -498,7 +565,7 @@ export function createPosServiceOrderService({ db = sequelize } = {}) {
       });
     },
 
-    async returnRental(rentalId, input, actor) {
+    async returnRental(rentalId, input, actor, branchIds = null) {
       return db.transaction(async (transaction) => {
         const [rental] = await select(
           `SELECT id, product_id AS "productId", location_id AS "locationId", quantity, status
@@ -507,6 +574,7 @@ export function createPosServiceOrderService({ db = sequelize } = {}) {
           transaction
         );
         if (!rental) throw new AppError(404, 'RENTAL_NOT_FOUND', 'Transaksi rental tidak ditemukan');
+        await assertLocationBranchAccess(rental.locationId, branchIds, transaction);
         if (rental.status !== 'rented') throw new AppError(409, 'RENTAL_NOT_ACTIVE', 'Rental sudah ditutup atau dibatalkan');
         await releaseStock({
           productId: rental.productId,
@@ -530,7 +598,7 @@ export function createPosServiceOrderService({ db = sequelize } = {}) {
       });
     },
 
-    async listLayaways() {
+    async listLayaways(branchIds = null) {
       return select(
         `SELECT l.id, l.customer_id AS "customerId", c.name AS "customerName",
                 l.location_id AS "locationId", l.total_amount AS "totalAmount",
@@ -545,18 +613,26 @@ export function createPosServiceOrderService({ db = sequelize } = {}) {
                   FROM pos_layaway_lines li JOIN products p ON p.id = li.product_id
                   WHERE li.layaway_id = l.id), '[]'::jsonb) AS lines
          FROM pos_layaways l JOIN customers c ON c.id = l.customer_id
+         JOIN inventory_locations loc ON loc.id = l.location_id
+         JOIN inventory_warehouses w ON w.id = loc.warehouse_id
+         WHERE (:branchIds::uuid[] IS NULL OR w.branch_id = ANY(:branchIds::uuid[]))
          ORDER BY CASE WHEN l.status IN ('collected','cancelled') THEN 1 ELSE 0 END,
-           l.created_at DESC LIMIT 300`
+           l.created_at DESC LIMIT 300`,
+        { branchIds: Array.isArray(branchIds) ? branchIds : null }
       );
     },
 
-    async createLayaway(input, actor) {
+    async createLayaway(input, actor, branchIds = null) {
       await assertActive('customers', input.customerId, 'customer');
       const [location] = await select(
-        'SELECT id FROM inventory_locations WHERE id = :locationId AND active = true',
+        `SELECT l.id, w.branch_id AS "branchId" FROM inventory_locations l
+         JOIN inventory_warehouses w ON w.id = l.warehouse_id
+         JOIN store_branches b ON b.id = w.branch_id AND b.active = true
+         WHERE l.id = :locationId AND l.active = true AND w.active = true`,
         { locationId: input.locationId }
       );
       if (!location) throw new AppError(400, 'INVALID_LOCATION', 'Lokasi stok tidak ditemukan atau tidak aktif');
+      assertBranchAccess(location.branchId, branchIds);
       const productIds = input.lines.map((line) => line.productId);
       if (new Set(productIds).size !== productIds.length) {
         throw new AppError(400, 'DUPLICATE_LAYAWAY_PRODUCT', 'Produk pada layaway tidak boleh berulang');
@@ -609,9 +685,10 @@ export function createPosServiceOrderService({ db = sequelize } = {}) {
       });
     },
 
-    async recordLayawayPayment(layawayId, input, actor) {
+    async recordLayawayPayment(layawayId, input, actor, branchIds = null) {
       return db.transaction(async (transaction) => {
         const layaway = await getLayaway(layawayId, transaction, true);
+        await assertLocationBranchAccess(layaway.locationId, branchIds, transaction);
         if (['collected', 'cancelled'].includes(layaway.status)) {
           throw new AppError(409, 'LAYAWAY_NOT_PAYABLE', 'Layaway ini tidak lagi menerima pembayaran');
         }
@@ -673,9 +750,10 @@ export function createPosServiceOrderService({ db = sequelize } = {}) {
       });
     },
 
-    async updateLayawayStatus(layawayId, status) {
+    async updateLayawayStatus(layawayId, status, branchIds = null) {
       return db.transaction(async (transaction) => {
         const layaway = await getLayaway(layawayId, transaction, true);
+        await assertLocationBranchAccess(layaway.locationId, branchIds, transaction);
         if (!['active', 'ready_for_pickup'].includes(layaway.status)) {
           throw new AppError(409, 'LAYAWAY_NOT_ACTIVE', 'Layaway sudah ditutup atau dibatalkan');
         }

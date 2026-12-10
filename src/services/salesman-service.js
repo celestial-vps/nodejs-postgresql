@@ -22,22 +22,22 @@ export function createSalesmanService({
       return salesmanRepository.findPage(query);
     },
 
-    create(input) {
-      return createSalesmanUser(salesmanCreateMapper(input));
+    create(input, actor = null) {
+      return createSalesmanUser(salesmanCreateMapper(input), actor);
     },
 
-    async update(id, input) {
+    async update(id, input, actor = null) {
       if (!(await salesmanRepository.findById(id))) {
         throw new AppError(404, 'SALESMAN_NOT_FOUND', 'Salesman not found');
       }
-      return updateSalesmanUser(id, salesmanUpdateMapper(input));
+      return updateSalesmanUser(id, { ...salesmanUpdateMapper(input), changeReason: input.changeReason }, actor);
     },
 
-    async deactivate(id) {
+    async deactivate(id, actor = null) {
       if (!(await salesmanRepository.findById(id))) {
         throw new AppError(404, 'SALESMAN_NOT_FOUND', 'Salesman not found');
       }
-      return deactivateSalesmanUser(id);
+      return deactivateSalesmanUser(id, actor);
     },
 
     replaceImage(id, file) {

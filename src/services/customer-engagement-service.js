@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { QueryTypes } from 'sequelize';
 import { sequelize } from '../config/database.js';
 import { AppError } from '../utils/errors.js';
@@ -59,6 +59,52 @@ export function createCustomerEngagementService(db = sequelize) {
       );
       if (!metadata?.rowCount) throw new AppError(404, 'WISHLIST_ITEM_NOT_FOUND', 'Produk tidak ada di wishlist');
       return { removed: true };
+    },
+
+    async createWishlistShare(userId) {
+      const customer = await customerForUser(userId);
+      const [count] = await db.query(`SELECT count(*)::integer AS count
+        FROM customer_wishlists WHERE customer_id = :customerId`, {
+        replacements: { customerId: customer.id }, type: QueryTypes.SELECT
+      });
+      if (!count?.count) throw new AppError(409, 'WISHLIST_EMPTY', 'Tambahkan produk ke wishlist sebelum membagikannya');
+      const token = randomBytes(32).toString('base64url');
+      const tokenHash = createHash('sha256').update(token).digest('hex');
+      const [share] = await db.query(`INSERT INTO customer_wishlist_shares (id, customer_id, token_hash)
+        VALUES (:id, :customerId, :tokenHash)
+        RETURNING id, expires_at AS "expiresAt"`, {
+        replacements: { id: randomUUID(), customerId: customer.id, tokenHash }, type: QueryTypes.SELECT
+      });
+      return { ...share, token };
+    },
+
+    async getSharedWishlist(token) {
+      const tokenHash = createHash('sha256').update(token).digest('hex');
+      const [share] = await db.query(`SELECT id, expires_at AS "expiresAt"
+        FROM customer_wishlist_shares WHERE token_hash = :tokenHash
+          AND revoked_at IS NULL AND expires_at > NOW()`, {
+        replacements: { tokenHash }, type: QueryTypes.SELECT
+      });
+      if (!share) throw new AppError(404, 'WISHLIST_SHARE_NOT_FOUND', 'Tautan wishlist tidak berlaku atau sudah kedaluwarsa');
+      const items = await db.query(`SELECT p.id AS "productId", p.name, p.sku, p.sale_price AS "currentPrice", p.stock
+        FROM customer_wishlist_shares s
+        JOIN customer_wishlists w ON w.customer_id = s.customer_id
+        JOIN products p ON p.id = w.product_id AND p.active = true
+        WHERE s.id = :id ORDER BY w.created_at DESC`, {
+        replacements: { id: share.id }, type: QueryTypes.SELECT
+      });
+      return { expiresAt: share.expiresAt, items };
+    },
+
+    async revokeWishlistShare(userId, id) {
+      const customer = await customerForUser(userId);
+      const [share] = await db.query(`UPDATE customer_wishlist_shares SET revoked_at = NOW()
+        WHERE id = :id AND customer_id = :customerId AND revoked_at IS NULL
+        RETURNING id`, {
+        replacements: { id, customerId: customer.id }, type: QueryTypes.SELECT
+      });
+      if (!share) throw new AppError(404, 'WISHLIST_SHARE_NOT_FOUND', 'Tautan wishlist tidak ditemukan');
+      return { revoked: true };
     },
 
     async subscribeToStock(userId, productId) {

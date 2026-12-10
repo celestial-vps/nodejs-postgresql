@@ -89,7 +89,9 @@ export const requestSchemas = {
     employeeCode: optionalText(40).allow(null),
     territory: optionalText(160).allow(null),
     commissionRate: decimalString({ maximum: 100 }).allow(null),
+    maxTransactionAmount: Joi.number().min(0).max(999999999999.99).precision(2).allow(null),
     branchIds: Joi.array().items(uuid).unique().min(1),
+    changeReason: text(1000),
     role: roleCode.required(),
     active: Joi.boolean().default(true)
   }),
@@ -101,13 +103,22 @@ export const requestSchemas = {
     employeeCode: optionalText(40).allow(null),
     territory: optionalText(160).allow(null),
     commissionRate: decimalString({ maximum: 100 }).allow(null),
+    maxTransactionAmount: Joi.number().min(0).max(999999999999.99).precision(2).allow(null),
     branchIds: Joi.array().items(uuid).unique().min(1),
+    changeReason: text(1000),
     role: roleCode,
     active: Joi.boolean()
   }).min(1),
   userResetAccess: Joi.object({
     password: Joi.string().min(12).max(200).required(),
     restoreAccount: Joi.boolean().default(false)
+  }),
+  userBranchPermissionsUpdate: Joi.object({
+    branches: Joi.array().items(Joi.object({
+      branchId: uuid.required(),
+      actions: Joi.array().items(Joi.string().valid('view', 'approve', 'change', 'export')).unique().required()
+    }).required()).unique('branchId').min(1).required(),
+    changeReason: text(1000).required()
   }),
   branchCreate: Joi.object({
     code: text(40).pattern(/^[A-Za-z0-9][A-Za-z0-9_-]{1,39}$/).required(),
@@ -145,9 +156,23 @@ export const requestSchemas = {
     budgetAmount: decimalString().required(),
     notes: Joi.string().trim().max(1000).allow(null, '')
   }),
+  branchDashboardQuery: Joi.object({
+    branchId: uuid.optional(),
+    from: isoDate.optional(),
+    to: isoDate.optional()
+  }).custom((value, helpers) => value.from && value.to && value.from > value.to
+    ? helpers.error('date.range')
+    : value).messages({ 'date.range': 'Tanggal mulai harus sama atau sebelum tanggal akhir' }),
   branchBudgetQuery: Joi.object({
     month: Joi.string().pattern(/^\d{4}-(0[1-9]|1[0-2])$/).required(),
     branchId: uuid.optional()
+  }),
+  branchDailyCloseQuery: Joi.object({
+    date: Joi.string().pattern(/^\d{4}-\d{2}-\d{2}$/).required()
+  }),
+  branchDailyClose: Joi.object({
+    date: Joi.string().pattern(/^\d{4}-\d{2}-\d{2}$/).required(),
+    closingNote: text(1000).allow(null)
   }),
   userList: Joi.object({
     page: Joi.number().integer().min(1).max(1000000).default(1),
@@ -196,6 +221,7 @@ export const requestSchemas = {
     ? value
     : helpers.error('any.invalid'))
     .messages({ 'any.invalid': 'reorderQuantity must be greater than or equal to reorderPoint' }),
+  inventoryReorderPlan: Joi.object({ warehouseId: uuid.optional() }),
   inventoryApprovalList: Joi.object({
     page: Joi.number().integer().min(1).max(1000000).default(1),
     limit: Joi.number().integer().min(1).max(100).default(20),
@@ -492,6 +518,7 @@ export const requestSchemas = {
     receivedDate: isoDate.optional(),
     dueDate: isoDate.optional(),
     landedCostAmount: decimalString().default('0'),
+    evidenceUrls: Joi.array().items(Joi.string().trim().uri({ scheme: ['https'] }).max(1000)).unique().max(10).default([]),
     notes: Joi.string().trim().max(500).allow(null),
     lines: Joi.array().items(Joi.object({
       purchaseOrderLineId: uuid.required(),
@@ -515,6 +542,7 @@ export const requestSchemas = {
     sourceLocationId: uuid.required(),
     destinationLocationId: uuid.required(),
     notes: Joi.string().trim().max(500).allow(null),
+    scheduledDispatchAt: Joi.date().iso().greater('now').optional(),
     items: Joi.array().items(Joi.object({
       itemType: Joi.string().valid('product', 'raw-material').required(),
       itemId: uuid.required(),
@@ -536,6 +564,7 @@ export const requestSchemas = {
     warehouseId: uuid.optional()
   }),
   inventorySupplierReturnCreate: Joi.object({
+    branchId: uuid.optional(),
     vendorId: uuid.required(),
     supplierReference: optionalText(120),
     reason: text(500).required(),
@@ -727,6 +756,7 @@ export const requestSchemas = {
     territory: optionalText(160),
     commissionRate: decimalString({ maximum: 100 }).allow(null),
     branchIds: Joi.array().items(uuid).unique().min(1),
+    changeReason: text(1000),
     role: Joi.string().valid('salesman').optional(),
     active: Joi.boolean().default(true)
   }),
@@ -738,6 +768,7 @@ export const requestSchemas = {
     territory: optionalText(160).allow(null),
     commissionRate: decimalString({ maximum: 100 }).allow(null),
     branchIds: Joi.array().items(uuid).unique().min(1),
+    changeReason: text(1000),
     active: Joi.boolean()
   }).min(1),
 
@@ -844,6 +875,7 @@ export const requestSchemas = {
     journalLineId: uuid.required()
   }),
   accountingJournalCreate: Joi.object({
+    branchId: uuid.optional(),
     entryDate: isoDate.required(),
     description: text(500).required(),
     currencyCode: Joi.string().trim().uppercase().pattern(/^[A-Z]{3}$/),
@@ -883,6 +915,7 @@ export const requestSchemas = {
     asOf: isoDate.optional()
   }),
   accountingOpeningBalance: Joi.object({
+    branchId: uuid.optional(),
     entryDate: isoDate.required(),
     description: text(500).required(),
     lines: Joi.array().items(Joi.object({
@@ -893,6 +926,7 @@ export const requestSchemas = {
     })).min(2).max(100).required()
   }),
   accountingCashTransaction: Joi.object({
+    branchId: uuid.optional(),
     entryDate: isoDate.required(),
     description: text(500).required(),
     direction: Joi.string().valid('receipt', 'payment').required(),
@@ -901,6 +935,7 @@ export const requestSchemas = {
     paymentMethod: Joi.string().valid('cash', 'bank_transfer', 'card', 'qris', 'edc').required()
   }),
   accountingExpense: Joi.object({
+    branchId: uuid.optional(),
     entryDate: isoDate.required(),
     description: text(500).required(),
     accountId: uuid.optional(),
@@ -1054,6 +1089,7 @@ export const requestSchemas = {
     occurredAt: isoDate.required(), notes: Joi.string().trim().max(4000).allow(null)
   }),
   equipmentCreate: Joi.object({
+    branchId: uuid.optional(),
     name: text(160).required(), category: text(100).required(), serialNumber: optionalText(120),
     assetTag: Joi.string().trim().uppercase().max(60).allow('', null),
     manufacturer: optionalText(100).allow(null), model: optionalText(100).allow(null),
@@ -1063,6 +1099,7 @@ export const requestSchemas = {
     notes: Joi.string().trim().max(4000).allow(null), active: Joi.boolean().default(true)
   }),
   equipmentUpdate: Joi.object({
+    branchId: uuid.optional(),
     name: text(160), category: text(100), serialNumber: optionalText(120), purchaseDate: isoDate.allow(null),
     assetTag: Joi.string().trim().uppercase().max(60).allow('', null),
     manufacturer: optionalText(100).allow(null), model: optionalText(100).allow(null),
@@ -1188,11 +1225,40 @@ export const requestSchemas = {
     occurredAt: isoDate.required(),
     notes: Joi.string().trim().max(4000).allow('', null)
   }),
-  reportRange: Joi.object({ from: isoDate.required(), to: isoDate.required() }).custom((value, helpers) =>
+  storeTemperatureLogCreate: Joi.object({
+    warehouseId: uuid.required(),
+    area: text(120).required(),
+    temperatureCelsius: Joi.number().min(-100).max(100).precision(2).required(),
+    minimumCelsius: Joi.number().min(-100).max(100).precision(2).required(),
+    maximumCelsius: Joi.number().min(-100).max(100).precision(2).required(),
+    notes: Joi.string().trim().max(1000).allow('', null)
+  }).custom((value, helpers) => value.minimumCelsius >= value.maximumCelsius
+    ? helpers.error('any.invalid')
+    : value
+  ).messages({ 'any.invalid': 'Batas suhu minimum harus lebih rendah dari batas maksimum' }),
+  storeCleanlinessLogCreate: Joi.object({
+    warehouseId: uuid.required(),
+    area: text(120).required(),
+    condition: Joi.string().valid('clean', 'needs_attention').required(),
+    notes: Joi.string().trim().max(1000).allow('', null)
+  }),
+  storeAssetHandoverCreate: Joi.object({
+    warehouseId: uuid.required(),
+    assetType: Joi.string().valid('key', 'access_card', 'device', 'other').required(),
+    assetLabel: text(160).required(),
+    handedTo: uuid.required(),
+    handoverNote: Joi.string().trim().max(1000).allow('', null)
+  }),
+  storeAssetHandoverReturn: Joi.object({
+    returnNote: Joi.string().trim().max(1000).allow('', null)
+  }),
+  reportRange: Joi.object({ from: isoDate.required(), to: isoDate.required(), branchId: uuid.optional() }).custom((value, helpers) =>
     value.from > value.to ? helpers.error('date.range') : value
   ).messages({ 'date.range': '"from" must be on or before "to"' }),
+  branchReport: Joi.object({ branchId: uuid.optional() }),
   scheduledCustomReportCreate: Joi.object({
     name: text(120).required(),
+    branchId: uuid.optional(),
     recipientEmail: Joi.string().trim().lowercase().email().max(254).required(),
     reportTypes: Joi.array().items(Joi.string().valid(
       'sales', 'purchases', 'profit_loss', 'raw_materials', 'equipment'
@@ -1224,25 +1290,32 @@ export const requestSchemas = {
   }).messages({ 'any.invalid': 'Schedule report frequency settings are invalid' }),
   scheduledCustomReportList: Joi.object({
     page: Joi.number().integer().min(1).max(1000000).default(1),
-    limit: Joi.number().integer().min(1).max(100).default(20)
+    limit: Joi.number().integer().min(1).max(100).default(20),
+    branchId: uuid.optional()
   }),
 
   userRoleCreate: Joi.object({
     code: roleCode.required(),
     name: text(100).required(),
+    changeReason: text(1000),
     permissions: Joi.array().items(Joi.string().valid(
       'inventory.approvals.view',
-      'inventory.approvals.decide'
-    )).unique().max(2).default([]),
+      'inventory.approvals.decide',
+      'branch.dashboard.view',
+      'branch.daily-close.close'
+    )).unique().max(3).default([]),
     active: Joi.boolean().default(true)
   }),
 
   userRoleUpdate: Joi.object({
     name: text(100),
+    changeReason: text(1000),
     permissions: Joi.array().items(Joi.string().valid(
       'inventory.approvals.view',
-      'inventory.approvals.decide'
-    )).unique().max(2),
+      'inventory.approvals.decide',
+      'branch.dashboard.view',
+      'branch.daily-close.close'
+    )).unique().max(3),
     active: Joi.boolean()
   }).min(1),
 
@@ -1258,6 +1331,7 @@ export const requestSchemas = {
     brand: optionalText(100),
     description: Joi.string().trim().max(4000).allow('', null),
     warrantyDays: Joi.number().integer().min(0).max(3650).default(0),
+    shippingWeightKg: Joi.number().min(0).max(10000).precision(3).default(0),
     salePrice: decimalString().required(),
     costPrice: decimalString().required(),
     stock: Joi.number().integer().min(0).max(2147483647).default(0),
@@ -1281,6 +1355,7 @@ export const requestSchemas = {
     brand: optionalText(100).allow(null),
     description: Joi.string().trim().max(4000).allow('', null),
     warrantyDays: Joi.number().integer().min(0).max(3650),
+    shippingWeightKg: Joi.number().min(0).max(10000).precision(3),
     salePrice: decimalString(),
     costPrice: decimalString(),
     minStock: Joi.number().integer().min(0).max(2147483647),
@@ -1303,6 +1378,10 @@ export const requestSchemas = {
     warehouseId: uuid.optional(),
     sortBy: Joi.string().valid('name', 'sku', 'category', 'salePrice', 'stock', 'active', 'createdAt').optional(),
     sortOrder: Joi.string().lowercase().valid('asc', 'desc').default('asc')
+  }),
+  productDataQualityList: Joi.object({
+    page: Joi.number().integer().min(1).max(1000000).default(1),
+    limit: Joi.number().integer().min(1).max(100).default(20)
   }),
 
   productCategoryList: Joi.object({
@@ -1344,6 +1423,7 @@ export const requestSchemas = {
       value: decimalString().required()
     }).default({ type: 'amount', value: '0' }),
     taxRate: decimalString({ maximum: 100 }).optional(),
+    tipAmount: decimalString().default('0'),
     amountPaid: Joi.when('channel', {
       is: 'online',
       then: Joi.forbidden(),
@@ -1360,7 +1440,15 @@ export const requestSchemas = {
     paymentMethod: Joi.when('channel', {
       is: 'online',
       then: Joi.string().valid('bank_transfer', 'card').default('bank_transfer'),
-      otherwise: Joi.string().valid('cash', 'bank_transfer', 'card', 'qris', 'edc', 'gift_card', 'store_credit', 'on_account').default('cash')
+      otherwise: Joi.string().valid('cash', 'bank_transfer', 'card', 'qris', 'edc', 'gift_card', 'store_credit', 'on_account', 'mixed').default('cash')
+    }),
+    paymentTenders: Joi.when('paymentMethod', {
+      is: 'mixed',
+      then: Joi.array().items(Joi.object({
+        method: Joi.string().valid('cash', 'qris', 'edc').required(),
+        amount: positiveAmount.required()
+      }).unknown(false)).min(2).max(3).required(),
+      otherwise: Joi.forbidden()
     }),
     giftCardCode: Joi.string().trim().uppercase().length(40).pattern(/^[A-F0-9]{40}$/).optional(),
     storeCreditAmount: decimalString().default('0'),
@@ -1383,7 +1471,10 @@ export const requestSchemas = {
       pickupLocation: optionalText(240),
       pickupWindowStart: Joi.date().iso().optional(),
       pickupWindowEnd: Joi.date().iso().optional(),
-      notes: Joi.string().trim().max(500).allow(null, '')
+      notes: Joi.string().trim().max(500).allow(null, ''),
+      postalCode: Joi.string().trim().pattern(/^\d{5,10}$/).optional(),
+      shippingZoneId: uuid.optional(),
+      quotedShippingAmount: decimalString().optional()
     }).optional(),
     customerEmail: Joi.string().trim().lowercase().email().max(254).optional(),
     customerPhone: Joi.string().trim().pattern(/^\+[1-9]\d{7,14}$/)
@@ -1391,6 +1482,10 @@ export const requestSchemas = {
       .optional(),
     whatsappOptIn: Joi.boolean().default(false)
   }).custom((value, helpers) => {
+    if (value.paymentMethod === 'mixed' && (
+      value.channel === 'online' || value.giftCardCode || Number(value.storeCreditAmount) > 0 ||
+      !value.paymentTenders || value.paymentTenders.length < 2
+    )) return helpers.error('any.invalid');
     if ((value.paymentMethod === 'gift_card' && (!value.giftCardCode || Number(value.amountPaid) !== 0 || Number(value.storeCreditAmount) > 0)) ||
         (value.paymentMethod === 'store_credit' &&
           (value.channel === 'online' || !value.customerId || value.giftCardCode || Number(value.amountPaid) !== 0)) ||
@@ -1410,6 +1505,10 @@ export const requestSchemas = {
     if (value.fulfillment?.type === 'delivery' && (!value.fulfillment.recipientName || !value.fulfillment.address)) {
       return helpers.error('any.invalid');
     }
+    if (value.channel === 'online' && value.fulfillment?.type === 'delivery' &&
+        (!value.fulfillment.postalCode || !value.fulfillment.shippingZoneId || value.fulfillment.quotedShippingAmount === undefined)) {
+      return helpers.error('any.invalid');
+    }
     if (value.fulfillment?.type === 'pickup' && !value.fulfillment.pickupLocation) {
       return helpers.error('any.invalid');
     }
@@ -1424,6 +1523,54 @@ export const requestSchemas = {
     warehouseId: uuid.optional(),
     openingFloat: decimalString({ maximum: 999999999.99 }).required(),
     openingNote: Joi.string().trim().max(500).allow('', null)
+  }),
+
+  shippingQuote: Joi.object({
+    postalCode: Joi.string().trim().pattern(/^\d{5,10}$/).required(),
+    items: Joi.array().items(Joi.object({
+      productId: uuid.required(),
+      quantity: Joi.number().integer().min(1).max(100000).required()
+    }).unknown(false)).min(1).max(100).unique('productId').required()
+  }),
+  shippingZoneCreate: Joi.object({
+    name: text(120).required(),
+    postalPrefix: Joi.string().trim().pattern(/^\d{1,10}$/).required(),
+    baseFee: decimalString().required(),
+    perKgFee: decimalString().required(),
+    etaMinDays: Joi.number().integer().min(0).max(90).required(),
+    etaMaxDays: Joi.number().integer().min(Joi.ref('etaMinDays')).max(120).required(),
+    active: Joi.boolean().default(true)
+  }),
+  posShiftNoteCreate: Joi.object({ note: text(1000).required() }),
+
+  saleSplitBillCreate: Joi.object({
+    warehouseId: uuid.required(),
+    cashierShiftId: uuid.optional(),
+    taxRate: decimalString({ maximum: 100 }).optional(),
+    bills: Joi.array().items(Joi.object({
+      label: text(80).required(),
+      customerId: uuid.optional(),
+      items: Joi.array().items(Joi.object({
+        productId: uuid.required(), quantity: Joi.number().integer().min(1).max(100000).required(),
+        serialNumbers: Joi.array().items(text(160)).unique().max(100000), note: optionalText(500)
+      }).unknown(false)).min(1).max(100).unique('productId').required(),
+      paymentMethod: Joi.string().valid('cash', 'bank_transfer', 'card', 'qris', 'edc', 'mixed').default('cash'),
+      amountPaid: decimalString().required(),
+      paymentTenders: Joi.when('paymentMethod', {
+        is: 'mixed', then: Joi.array().items(Joi.object({
+          method: Joi.string().valid('cash', 'qris', 'edc').required(), amount: positiveAmount.required()
+        }).unknown(false)).min(2).max(3).required(), otherwise: Joi.forbidden()
+      })
+    }).unknown(false).custom((bill, helpers) => {
+      if (bill.paymentMethod === 'mixed' && Number(bill.amountPaid) !== bill.paymentTenders.reduce((sum, tender) => sum + Number(tender.amount), 0)) {
+        return helpers.error('any.invalid');
+      }
+      return bill;
+    })).min(2).max(8).required()
+  }).unknown(false).custom((value, helpers) => {
+    const productIds = value.bills.flatMap((bill) => bill.items.map((item) => item.productId));
+    if (new Set(productIds).size !== productIds.length) return helpers.error('any.invalid');
+    return value;
   }),
   posShiftClose: Joi.object({
     countedCash: decimalString({ maximum: 999999999.99 }).required(),
@@ -1441,6 +1588,10 @@ export const requestSchemas = {
     page: Joi.number().integer().min(1).max(1000000).default(1),
     limit: Joi.number().integer().min(1).max(100).default(20),
     status: Joi.string().valid('waiting', 'done', 'failed', 'voided')
+  }),
+  saleSearch: Joi.object({
+    q: Joi.string().trim().min(3).max(120).required(),
+    limit: Joi.number().integer().min(1).max(50).default(20)
   }),
   posGiftCardCreate: Joi.object({
     amount: positiveAmount.required(),
@@ -1622,11 +1773,13 @@ export const requestSchemas = {
   uuidParam: uuid,
 
   dailyReport: Joi.object({
-    date: Joi.string().pattern(/^\d{4}-\d{2}-\d{2}$/).required()
+    date: Joi.string().pattern(/^\d{4}-\d{2}-\d{2}$/).required(),
+    branchId: uuid.optional()
   }),
 
   monthlyReport: Joi.object({
-    month: Joi.string().pattern(/^\d{4}-(0[1-9]|1[0-2])$/).required()
+    month: Joi.string().pattern(/^\d{4}-(0[1-9]|1[0-2])$/).required(),
+    branchId: uuid.optional()
   }),
 
   auditLogList: Joi.object({

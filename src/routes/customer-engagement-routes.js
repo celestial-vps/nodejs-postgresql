@@ -5,14 +5,17 @@ import { customerEngagementSchemas as schemas } from '../dto/customer-engagement
 import {
   addCompatibility, addWishlist, cancelStockSubscription, listMySurveys,
   listStockSubscriptions, listWishlist, recommendations, removeWishlist,
-  subscribeToStock, submitSurvey
+  subscribeToStock, submitSurvey, createWishlistShare, getSharedWishlist, revokeWishlistShare
 } from '../controllers/customer-engagement-controller.js';
 
 const router = Router();
+router.get('/wishlist/shared/:token', validate(schemas.shareToken, 'params'), getSharedWishlist);
 router.use(authenticate);
 router.get('/wishlist', authorize('customer'), listWishlist);
 router.post('/wishlist', authorize('customer'), validate(schemas.wishlistCreate), addWishlist);
 router.delete('/wishlist/:productId', authorize('customer'), validate(schemas.productParams, 'params'), removeWishlist);
+router.post('/wishlist/shares', authorize('customer'), createWishlistShare);
+router.delete('/wishlist/shares/:id', authorize('customer'), validate(schemas.shareId, 'params'), revokeWishlistShare);
 router.get('/stock-subscriptions', authorize('customer'), listStockSubscriptions);
 router.post('/stock-subscriptions', authorize('customer'), validate(schemas.wishlistCreate), subscribeToStock);
 router.delete('/stock-subscriptions/:productId', authorize('customer'), validate(schemas.productParams, 'params'), cancelStockSubscription);

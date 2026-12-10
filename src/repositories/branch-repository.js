@@ -2,8 +2,9 @@ import { Op } from 'sequelize';
 import { InventoryWarehouse, StoreBranch, UserBranchAccess } from '../config/models.js';
 
 export class BranchRepository {
-  findAll() {
+  findAll(branchIds = null) {
     return StoreBranch.findAll({
+      ...(Array.isArray(branchIds) ? { where: { id: { [Op.in]: branchIds } } } : {}),
       include: [{
         model: InventoryWarehouse,
         as: 'warehouses',

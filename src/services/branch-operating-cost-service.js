@@ -20,13 +20,19 @@ export function createBranchOperatingCostService({
   branchModel = StoreBranch,
   idGenerator = randomUUID
 } = {}) {
+  function assertBranch(branchId, branchIds) {
+    if (Array.isArray(branchIds) && !branchIds.some((id) => String(id).toLowerCase() === String(branchId).toLowerCase())) {
+      throw new AppError(403, 'BRANCH_ACCESS_DENIED', 'Akun tidak memiliki akses ke cabang ini');
+    }
+  }
   return {
-    async create(input, actorId) {
+    async create(input, actorId, branchIds = null) {
       if (!categories.has(input.category)) {
         throw new AppError(400, 'INVALID_BRANCH_EXPENSE_CATEGORY', 'Kategori biaya cabang tidak valid');
       }
       const branch = await branchModel.findByPk(input.branchId);
       if (!branch?.active) throw new AppError(404, 'BRANCH_NOT_FOUND', 'Cabang aktif tidak ditemukan');
+      assertBranch(branch.id, branchIds);
       return expenseModel.create({
         id: idGenerator(),
         branchId: input.branchId,
@@ -40,9 +46,10 @@ export function createBranchOperatingCostService({
       });
     },
 
-    async list({ page = 1, limit = 20, branchId, category, from, to } = {}) {
+    async list({ page = 1, limit = 20, branchId, category, from, to } = {}, branchIds = null) {
+      if (branchId) assertBranch(branchId, branchIds);
       const where = {
-        ...(branchId ? { branchId } : {}),
+        ...(branchId ? { branchId } : Array.isArray(branchIds) ? { branchId: { [Op.in]: branchIds } } : {}),
         ...(category && category !== 'all' ? { category } : {}),
         ...(from || to ? {
           expenseDate: {
@@ -64,7 +71,8 @@ export function createBranchOperatingCostService({
       };
     },
 
-    async trends({ from, to, branchId } = {}) {
+    async trends({ from, to, branchId } = {}, branchIds = null) {
+      if (branchId) assertBranch(branchId, branchIds);
       if (!from || !to || from > to) {
         throw new AppError(400, 'INVALID_EXPENSE_DATE_RANGE', 'Rentang tanggal laporan biaya tidak valid');
       }
@@ -77,9 +85,10 @@ export function createBranchOperatingCostService({
          JOIN store_branches b ON b.id = e.branch_id
          WHERE e.expense_date >= $from AND e.expense_date <= $to
            AND ($branchId::uuid IS NULL OR e.branch_id = $branchId)
+           AND ($branchIds::uuid[] IS NULL OR e.branch_id = ANY($branchIds::uuid[]))
          GROUP BY e.branch_id, b.code, b.name, e.category, date_trunc('month', e.expense_date)
          ORDER BY month, b.name, e.category`,
-        { bind: { from, to, branchId: branchId ?? null }, type: QueryTypes.SELECT }
+        { bind: { from, to, branchId: branchId ?? null, branchIds: Array.isArray(branchIds) ? branchIds : null }, type: QueryTypes.SELECT }
       );
       return rows.map((row) => ({
         ...row,

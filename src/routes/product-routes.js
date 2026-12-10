@@ -7,6 +7,7 @@ import {
   deactivateBarcodeAlias,
   get,
   list,
+  listDataQuality,
   listBarcodeAliases,
   previewImport,
   update,
@@ -21,6 +22,7 @@ const router = Router();
 
 router.param('id', validateUuidParam);
 router.get('/', optionalAuthenticate, validateQuery(requestSchemas.productList), list);
+router.get('/data-quality', authenticate, authorize('admin'), validateQuery(requestSchemas.productDataQualityList), listDataQuality);
 router.post('/import-preview', authenticate, authorize('admin'), validate(requestSchemas.productImportPreview), previewImport);
 router.get('/:id/barcode-aliases', authenticate, authorize('admin'), listBarcodeAliases);
 router.post('/:id/barcode-aliases', authenticate, authorize('admin'), validate(requestSchemas.productBarcodeAliasCreate), createBarcodeAlias);

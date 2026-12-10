@@ -66,12 +66,13 @@ function isDue(report, date) {
   return true;
 }
 
-async function loadReportData(reportType, period, reportProvider) {
-  if (reportType === 'sales') return reportProvider.reportSales(period);
-  if (reportType === 'purchases') return reportProvider.reportPurchases(period);
-  if (reportType === 'profit_loss') return reportProvider.reportProfitLoss(period);
-  if (reportType === 'raw_materials') return reportProvider.reportRawMaterials();
-  if (reportType === 'equipment') return reportProvider.reportEquipment();
+async function loadReportData(reportType, period, reportProvider, branchId = null) {
+  const range = branchId ? { ...period, branchIds: [branchId] } : period;
+  if (reportType === 'sales') return reportProvider.reportSales(range);
+  if (reportType === 'purchases') return reportProvider.reportPurchases(range);
+  if (reportType === 'profit_loss') return reportProvider.reportProfitLoss(range);
+  if (reportType === 'raw_materials') return reportProvider.reportRawMaterials(branchId ? [branchId] : null);
+  if (reportType === 'equipment') return reportProvider.reportEquipment(branchId ? [branchId] : null);
   throw new Error(`Unsupported scheduled report type: ${reportType}`);
 }
 
@@ -83,7 +84,7 @@ function escapeCsv(value) {
 export async function buildScheduledReportCsv(report, period, reportProvider = erpService) {
   const rows = [['report_type', 'period_from', 'period_to', 'summary_json', 'data_json']];
   for (const reportType of report.reportTypes) {
-    const result = await loadReportData(reportType, period, reportProvider);
+    const result = await loadReportData(reportType, period, reportProvider, report.branchId);
     const { data = [], ...summary } = result;
     if (!Array.isArray(data) || data.length === 0) {
       rows.push([reportType, period.from, period.to, JSON.stringify(summary), '']);

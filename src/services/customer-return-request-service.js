@@ -4,6 +4,7 @@ import { sequelize } from '../config/database.js';
 import {
   Customer,
   CustomerReturnRequest,
+  InventoryWarehouse,
   Sale,
   SaleItem,
   SaleReturnLine,
@@ -151,9 +152,16 @@ export function createCustomerReturnRequestService({
       };
     },
 
-    async listAll({ page = 1, limit = 20, status = 'all' } = {}) {
+    async listAll({ page = 1, limit = 20, status = 'all' } = {}, branchIds = null) {
+      if (Array.isArray(branchIds) && !branchIds.length) return { data: [], pagination: { page, limit, total: 0 } };
+      const warehouseIds = Array.isArray(branchIds)
+        ? (await InventoryWarehouse.findAll({ where: { branchId: { [Op.in]: branchIds } }, attributes: ['id'] })).map((row) => row.id)
+        : null;
+      const saleIds = Array.isArray(branchIds) ? (await saleModel.findAll({
+        where: { warehouseId: { [Op.in]: warehouseIds } }, attributes: ['id']
+      })).map((sale) => sale.id) : null;
       const result = await requestModel.findAndCountAll({
-        where: status === 'all' ? {} : { status },
+        where: { ...(status === 'all' ? {} : { status }), ...(Array.isArray(branchIds) ? { saleId: { [Op.in]: saleIds } } : {}) },
         order: [['createdAt', 'ASC'], ['id', 'ASC']],
         limit,
         offset: (page - 1) * limit
@@ -164,13 +172,22 @@ export function createCustomerReturnRequestService({
       };
     },
 
-    async review(requestId, { status, decisionNote = null }, actorId) {
+    async review(requestId, { status, decisionNote = null }, actorId, branchIds = null) {
       return db.transaction(async (transaction) => {
         const request = await requestModel.findByPk(requestId, {
           transaction,
           lock: transaction.LOCK.UPDATE
         });
         if (!request) throw new AppError(404, 'RETURN_REQUEST_NOT_FOUND', 'Pengajuan retur tidak ditemukan');
+        if (Array.isArray(branchIds)) {
+          const sale = await saleModel.findByPk(request.saleId, {
+            include: [{ model: InventoryWarehouse, as: 'warehouse', attributes: ['id', 'branchId'], required: false }],
+            transaction
+          });
+          if (!sale || !branchIds.some((id) => String(id).toLowerCase() === String(sale.warehouse?.branchId).toLowerCase())) {
+            throw new AppError(404, 'RETURN_REQUEST_NOT_FOUND', 'Pengajuan retur tidak ditemukan');
+          }
+        }
         if (request.status !== 'pending') {
           throw new AppError(409, 'RETURN_REQUEST_ALREADY_REVIEWED', 'Pengajuan retur sudah ditinjau');
         }

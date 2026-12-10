@@ -22,6 +22,7 @@ const instructionSteps = Joi.array().items(Joi.object({
 
 export const posServiceOrderSchemas = {
   ticketCreate: Joi.object({
+    branchId: uuid.optional(),
     ticketNumber: Joi.string().trim().min(1).max(40).required(),
     instructionTemplateId: uuid.allow(null),
     customerId: uuid.allow(null),

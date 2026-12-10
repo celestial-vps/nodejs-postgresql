@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { Op } from 'sequelize';
 import { sequelize } from '../config/database.js';
 import {
-  InventoryApproval, InventoryLocation, InventoryStocktake, InventoryWarehouse, User, UserNotification
+  InventoryApproval, InventoryApprovalStep, InventoryLocation, InventoryStocktake, InventoryWarehouse, User, UserNotification
 } from '../config/models.js';
 import { AppError } from '../utils/errors.js';
 import { erpService } from './erp-service.js';
@@ -22,6 +22,11 @@ function mapApproval(value) {
     deciderName: row.decider?.name ?? null,
     decisionAt: row.decisionAt,
     decisionNote: row.decisionNote,
+    approvalStep: row.approvalStep ?? 0,
+    requiredApprovalSteps: 2,
+    firstApprovedBy: row.firstApprovedBy ?? null,
+    firstApproverName: row.firstApprover?.name ?? null,
+    firstApprovedAt: row.firstApprovedAt ?? null,
     result: row.result,
     createdAt: row.createdAt
   };
@@ -32,6 +37,7 @@ export function createInventoryApprovalService({
   inventory = inventoryService,
   erp = erpService,
   approvalModel = InventoryApproval,
+  approvalStepModel = InventoryApprovalStep,
   userModel = User,
   userNotificationModel = UserNotification,
   locationModel = InventoryLocation,
@@ -74,19 +80,23 @@ export function createInventoryApprovalService({
     return approvalModel.findByPk(id, {
       include: [
         { model: userModel, as: 'requester', attributes: ['id', 'name'] },
-        { model: userModel, as: 'decider', attributes: ['id', 'name'], required: false }
+        { model: userModel, as: 'decider', attributes: ['id', 'name'], required: false },
+        { model: userModel, as: 'firstApprover', attributes: ['id', 'name'], required: false }
       ],
       transaction
     });
   }
 
   return {
-    async createRequest(requestType, payload, requestedBy) {
+    async createRequest(requestType, payload, requestedBy, branchIds = null) {
       if (!['adjustment', 'writeoff', 'stocktake'].includes(requestType)) {
         throw new AppError(400, 'INVALID_APPROVAL_TYPE', 'Jenis persetujuan inventory tidak dikenal');
       }
       return db.transaction(async (transaction) => {
         const branchId = await resolveBranchId(requestType, payload, transaction);
+        if (Array.isArray(branchIds) && !branchIds.some((id) => String(id).toLowerCase() === String(branchId).toLowerCase())) {
+          throw new AppError(403, 'BRANCH_ACCESS_DENIED', 'Akun tidak memiliki akses ke cabang ini');
+        }
         const approval = await approvalModel.create({
           id: randomUUID(),
           requestType,
@@ -138,16 +148,32 @@ export function createInventoryApprovalService({
         if (Array.isArray(branchIds) && !branchIds.includes(approval.branchId)) {
           throw new AppError(403, 'BRANCH_ACCESS_DENIED', 'Akun tidak memiliki akses ke cabang permintaan ini');
         }
+        const approvalStep = Number(approval.approvalStep ?? 0);
+        if (approvalStep === 0) {
+          await approvalStepModel.create({
+            id: randomUUID(), approvalId: approval.id, step: 1, decision: 'approved',
+            actorId, note: decisionNote
+          }, { transaction });
+          await approval.update({ approvalStep: 1, firstApprovedBy: actorId, firstApprovedAt: new Date() }, { transaction });
+          return mapApproval(await loadApproval(approval.id, transaction));
+        }
+        if (approval.firstApprovedBy === actorId) {
+          throw new AppError(403, 'DISTINCT_APPROVERS_REQUIRED', 'Tahap kedua harus diputuskan admin lain');
+        }
         let result;
         if (approval.requestType === 'adjustment') {
-          result = await inventory.adjust(approval.payload, actorId, transaction);
+          result = await inventory.adjust(approval.payload, actorId, transaction, branchIds);
         } else if (approval.requestType === 'writeoff') {
-          result = await erp.createLoss(approval.payload, actorId, transaction);
+          result = await erp.createLoss(approval.payload, actorId, transaction, branchIds);
         } else if (approval.requestType === 'stocktake') {
-          result = await inventory.postStocktake(approval.payload.stocktakeId, actorId, transaction);
+          result = await inventory.postStocktake(approval.payload.stocktakeId, actorId, transaction, branchIds);
         } else {
           throw new AppError(500, 'INVALID_APPROVAL_TYPE', 'Jenis persetujuan inventory tersimpan tidak dikenal');
         }
+        await approvalStepModel.create({
+          id: randomUUID(), approvalId: approval.id, step: 2, decision: 'approved',
+          actorId, note: decisionNote
+        }, { transaction });
         await approval.update({
           status: 'approved',
           decisionBy: actorId,
@@ -182,6 +208,14 @@ export function createInventoryApprovalService({
         if (Array.isArray(branchIds) && !branchIds.includes(approval.branchId)) {
           throw new AppError(403, 'BRANCH_ACCESS_DENIED', 'Akun tidak memiliki akses ke cabang permintaan ini');
         }
+        const approvalStep = Number(approval.approvalStep ?? 0);
+        if (approvalStep >= 1 && approval.firstApprovedBy === actorId) {
+          throw new AppError(403, 'DISTINCT_APPROVERS_REQUIRED', 'Keputusan tahap kedua harus dilakukan admin lain');
+        }
+        await approvalStepModel.create({
+          id: randomUUID(), approvalId: approval.id, step: Math.min(approvalStep + 1, 2),
+          decision: 'rejected', actorId, note: decisionNote
+        }, { transaction });
         await approval.update({
           status: 'rejected',
           decisionBy: actorId,

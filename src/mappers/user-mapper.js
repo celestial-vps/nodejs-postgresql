@@ -9,6 +9,7 @@ export function userCreateMapper(input, passwordHash, role) {
     employeeCode: input.employeeCode || null,
     territory: input.territory,
     commissionRate: input.commissionRate,
+    maxTransactionAmount: input.maxTransactionAmount ?? null,
     active: input.active
   };
 }
@@ -25,6 +26,9 @@ export function userDto(user, role = user.role) {
     commissionRate: user.commissionRate === null || user.commissionRate === undefined
       ? null
       : Number(user.commissionRate),
+    maxTransactionAmount: user.maxTransactionAmount === null || user.maxTransactionAmount === undefined
+      ? null
+      : Number(user.maxTransactionAmount),
     imageId: null,
     imageUrl: user.imageUrl ?? null,
     active: user.active,

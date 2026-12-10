@@ -20,6 +20,7 @@ export const User = sequelize.define('User', {
   employeeCode: { type: DataTypes.STRING(40), allowNull: true, field: 'employee_code' },
   territory: { type: DataTypes.STRING(160), allowNull: true },
   commissionRate: { type: DataTypes.DECIMAL(5, 2), allowNull: true, field: 'commission_rate' },
+  maxTransactionAmount: { type: DataTypes.DECIMAL(14, 2), allowNull: true, field: 'max_transaction_amount' },
   imageUrl: { type: DataTypes.STRING(500), allowNull: true, field: 'image_url' },
   mfaEnabled: { type: DataTypes.BOOLEAN, allowNull: false, defaultValue: false, field: 'mfa_enabled' },
   mfaSecretEncrypted: { type: DataTypes.TEXT, allowNull: true, field: 'mfa_secret_encrypted' },
@@ -90,6 +91,34 @@ export const UserBranchAccess = sequelize.define('UserBranchAccess', {
   branchId: { type: DataTypes.UUID, primaryKey: true, field: 'branch_id' }
 }, { tableName: 'user_branch_access', underscored: true, timestamps: false });
 
+export const UserBranchAccessHistory = sequelize.define('UserBranchAccessHistory', {
+  id: { type: DataTypes.UUID, primaryKey: true, defaultValue: DataTypes.UUIDV4 },
+  targetUserId: { type: DataTypes.UUID, allowNull: false, field: 'target_user_id' },
+  actorUserId: { type: DataTypes.UUID, allowNull: true, field: 'actor_user_id' },
+  action: { type: DataTypes.STRING(20), allowNull: false },
+  previousBranchIds: { type: DataTypes.JSONB, allowNull: false, defaultValue: [], field: 'previous_branch_ids' },
+  newBranchIds: { type: DataTypes.JSONB, allowNull: false, defaultValue: [], field: 'new_branch_ids' },
+  changeReason: { type: DataTypes.STRING(1000), allowNull: false, field: 'change_reason' }
+}, { tableName: 'user_branch_access_history', underscored: true, timestamps: true, updatedAt: false });
+
+export const UserBranchPermission = sequelize.define('UserBranchPermission', {
+  userId: { type: DataTypes.UUID, primaryKey: true, field: 'user_id' },
+  branchId: { type: DataTypes.UUID, primaryKey: true, field: 'branch_id' },
+  actions: { type: DataTypes.ARRAY(DataTypes.STRING(20)), allowNull: false, defaultValue: [] },
+  updatedBy: { type: DataTypes.UUID, allowNull: true, field: 'updated_by' }
+}, { tableName: 'user_branch_permissions', underscored: true, timestamps: true });
+
+export const BranchDailyClosure = sequelize.define('BranchDailyClosure', {
+  id: { type: DataTypes.UUID, primaryKey: true, defaultValue: DataTypes.UUIDV4 },
+  branchId: { type: DataTypes.UUID, allowNull: false, field: 'branch_id' },
+  businessDate: { type: DataTypes.DATEONLY, allowNull: false, field: 'business_date' },
+  status: { type: DataTypes.STRING(12), allowNull: false, defaultValue: 'closed' },
+  summary: { type: DataTypes.JSONB, allowNull: false },
+  closingNote: { type: DataTypes.STRING(1000), allowNull: true, field: 'closing_note' },
+  closedBy: { type: DataTypes.UUID, allowNull: false, field: 'closed_by' },
+  closedAt: { type: DataTypes.DATE, allowNull: false, field: 'closed_at' }
+}, { tableName: 'branch_daily_closures', underscored: true, timestamps: true });
+
 export const MfaRecoveryCode = sequelize.define('MfaRecoveryCode', {
   id: { type: DataTypes.UUID, primaryKey: true, defaultValue: DataTypes.UUIDV4 },
   userId: { type: DataTypes.UUID, allowNull: false, field: 'user_id' },
@@ -118,6 +147,7 @@ export const Product = sequelize.define('Product', {
   brand: { type: DataTypes.STRING(100), allowNull: true },
   description: { type: DataTypes.TEXT, allowNull: true },
   warrantyDays: { type: DataTypes.INTEGER, allowNull: false, defaultValue: 0, field: 'warranty_days' },
+  shippingWeightKg: { type: DataTypes.DECIMAL(10, 3), allowNull: false, defaultValue: 0, field: 'shipping_weight_kg' },
   salePrice: { type: DataTypes.DECIMAL(10, 2), allowNull: false, field: 'sale_price' },
   costPrice: { type: DataTypes.DECIMAL(10, 2), allowNull: false, field: 'cost_price' },
   stock: { type: DataTypes.INTEGER, allowNull: false, defaultValue: 0 },
@@ -324,6 +354,7 @@ export const PurchaseOrderReceipt = sequelize.define('PurchaseOrderReceipt', {
   receivedDate: { type: DataTypes.DATEONLY, allowNull: false, field: 'received_date' },
   landedCostAmount: { type: DataTypes.DECIMAL(14, 2), allowNull: false, defaultValue: 0, field: 'landed_cost_amount' },
   landedCostBasis: { type: DataTypes.STRING(10), allowNull: false, defaultValue: 'value', field: 'landed_cost_basis' },
+  evidenceUrls: { type: DataTypes.JSONB, allowNull: false, defaultValue: [], field: 'evidence_urls' },
   notes: { type: DataTypes.STRING(1000), allowNull: true },
   receivedBy: { type: DataTypes.UUID, allowNull: true, field: 'received_by' }
 }, { tableName: 'purchase_order_receipts', underscored: true, timestamps: false });
@@ -343,6 +374,7 @@ export const PurchaseOrderReceiptLine = sequelize.define('PurchaseOrderReceiptLi
 
 export const SupplierReturn = sequelize.define('SupplierReturn', {
   id: { type: DataTypes.UUID, primaryKey: true, defaultValue: DataTypes.UUIDV4 },
+  branchId: { type: DataTypes.UUID, allowNull: true, field: 'branch_id' },
   vendorId: { type: DataTypes.UUID, allowNull: false, field: 'vendor_id' },
   status: { type: DataTypes.STRING(20), allowNull: false, defaultValue: 'draft' },
   supplierReference: { type: DataTypes.STRING(120), allowNull: true, field: 'supplier_reference' },
@@ -376,7 +408,8 @@ export const InventoryLoss = sequelize.define('InventoryLoss', {
   reason: { type: DataTypes.ENUM('expired', 'damaged'), allowNull: false },
   occurredAt: { type: DataTypes.DATEONLY, allowNull: false, field: 'occurred_at' },
   notes: { type: DataTypes.TEXT, allowNull: true },
-  actorId: { type: DataTypes.UUID, allowNull: false, field: 'actor_id' }
+  actorId: { type: DataTypes.UUID, allowNull: false, field: 'actor_id' },
+  locationId: { type: DataTypes.UUID, allowNull: true, field: 'location_id' }
 }, { tableName: 'inventory_losses', underscored: true, timestamps: true });
 
 export const Equipment = sequelize.define('Equipment', {
@@ -395,7 +428,8 @@ export const Equipment = sequelize.define('Equipment', {
   location: { type: DataTypes.STRING(160), allowNull: true },
   status: { type: DataTypes.ENUM('active', 'maintenance', 'disposed'), allowNull: false, defaultValue: 'active' },
   notes: { type: DataTypes.TEXT, allowNull: true },
-  active: { type: DataTypes.BOOLEAN, allowNull: false, defaultValue: true }
+  active: { type: DataTypes.BOOLEAN, allowNull: false, defaultValue: true },
+  branchId: { type: DataTypes.UUID, allowNull: false, defaultValue: 'e3600000-0000-4000-8000-000000000001', field: 'branch_id' }
 }, { tableName: 'equipment', underscored: true, timestamps: true });
 
 export const StoreCloseChecklist = sequelize.define('StoreCloseChecklist', {
@@ -422,6 +456,7 @@ export const StoreBranchTask = sequelize.define('StoreBranchTask', {
   status: { type: DataTypes.STRING(16), allowNull: false, defaultValue: 'open' },
   completionNote: { type: DataTypes.TEXT, allowNull: true, field: 'completion_note' },
   evidenceUrl: { type: DataTypes.STRING(1000), allowNull: true, field: 'evidence_url' },
+  lastReminderAt: { type: DataTypes.DATE, allowNull: true, field: 'last_reminder_at' },
   createdBy: { type: DataTypes.UUID, allowNull: true, field: 'created_by' },
   completedAt: { type: DataTypes.DATE, allowNull: true, field: 'completed_at' }
 }, { tableName: 'store_branch_tasks', underscored: true, timestamps: true });
@@ -468,6 +503,42 @@ export const StoreWasteEntry = sequelize.define('StoreWasteEntry', {
   createdBy: { type: DataTypes.UUID, allowNull: true, field: 'created_by' }
 }, { tableName: 'store_waste_entries', underscored: true, timestamps: true });
 
+export const StoreTemperatureLog = sequelize.define('StoreTemperatureLog', {
+  id: { type: DataTypes.UUID, primaryKey: true, defaultValue: DataTypes.UUIDV4 },
+  warehouseId: { type: DataTypes.UUID, allowNull: false, field: 'warehouse_id' },
+  area: { type: DataTypes.STRING(120), allowNull: false },
+  temperatureCelsius: { type: DataTypes.DECIMAL(5, 2), allowNull: false, field: 'temperature_celsius' },
+  minimumCelsius: { type: DataTypes.DECIMAL(5, 2), allowNull: false, field: 'minimum_celsius' },
+  maximumCelsius: { type: DataTypes.DECIMAL(5, 2), allowNull: false, field: 'maximum_celsius' },
+  withinRange: { type: DataTypes.BOOLEAN, allowNull: false, field: 'within_range' },
+  notes: { type: DataTypes.TEXT, allowNull: true },
+  checkedBy: { type: DataTypes.UUID, allowNull: true, field: 'checked_by' }
+}, { tableName: 'store_temperature_logs', underscored: true, timestamps: true });
+
+export const StoreCleanlinessLog = sequelize.define('StoreCleanlinessLog', {
+  id: { type: DataTypes.UUID, primaryKey: true, defaultValue: DataTypes.UUIDV4 },
+  warehouseId: { type: DataTypes.UUID, allowNull: false, field: 'warehouse_id' },
+  area: { type: DataTypes.STRING(120), allowNull: false },
+  condition: { type: DataTypes.STRING(20), allowNull: false },
+  notes: { type: DataTypes.TEXT, allowNull: true },
+  checkedBy: { type: DataTypes.UUID, allowNull: true, field: 'checked_by' }
+}, { tableName: 'store_cleanliness_logs', underscored: true, timestamps: true });
+
+export const StoreAssetHandover = sequelize.define('StoreAssetHandover', {
+  id: { type: DataTypes.UUID, primaryKey: true, defaultValue: DataTypes.UUIDV4 },
+  warehouseId: { type: DataTypes.UUID, allowNull: false, field: 'warehouse_id' },
+  assetType: { type: DataTypes.STRING(24), allowNull: false, field: 'asset_type' },
+  assetLabel: { type: DataTypes.STRING(160), allowNull: false, field: 'asset_label' },
+  handedTo: { type: DataTypes.UUID, allowNull: false, field: 'handed_to' },
+  handedBy: { type: DataTypes.UUID, allowNull: false, field: 'handed_by' },
+  handoverNote: { type: DataTypes.STRING(1000), allowNull: true, field: 'handover_note' },
+  status: { type: DataTypes.STRING(12), allowNull: false, defaultValue: 'out' },
+  receivedAt: { type: DataTypes.DATE, allowNull: false, field: 'received_at' },
+  returnedBy: { type: DataTypes.UUID, allowNull: true, field: 'returned_by' },
+  returnedAt: { type: DataTypes.DATE, allowNull: true, field: 'returned_at' },
+  returnNote: { type: DataTypes.STRING(1000), allowNull: true, field: 'return_note' }
+}, { tableName: 'store_asset_handovers', underscored: true, timestamps: true });
+
 export const ProductCategory = sequelize.define('ProductCategory', {
   id: { type: DataTypes.UUID, primaryKey: true, defaultValue: DataTypes.UUIDV4 },
   name: { type: DataTypes.STRING(100), allowNull: false, unique: true },
@@ -502,7 +573,12 @@ export const Sale = sequelize.define('Sale', {
   discountAmount: { type: DataTypes.DECIMAL(10, 2), allowNull: false, field: 'discount_amount' },
   taxRate: { type: DataTypes.DECIMAL(5, 2), allowNull: false, field: 'tax_rate' },
   taxAmount: { type: DataTypes.DECIMAL(10, 2), allowNull: false, field: 'tax_amount' },
+  tipAmount: { type: DataTypes.DECIMAL(10, 2), allowNull: false, defaultValue: 0, field: 'tip_amount' },
+  shippingAmount: { type: DataTypes.DECIMAL(10, 2), allowNull: false, defaultValue: 0, field: 'shipping_amount' },
   paymentMethod: { type: DataTypes.STRING(30), allowNull: false, defaultValue: 'cash', field: 'payment_method' },
+  paymentBreakdown: { type: DataTypes.JSONB, allowNull: false, defaultValue: [], field: 'payment_breakdown' },
+  splitBillGroupId: { type: DataTypes.UUID, allowNull: true, field: 'split_bill_group_id' },
+  splitBillLabel: { type: DataTypes.STRING(80), allowNull: true, field: 'split_bill_label' },
   total: { type: DataTypes.DECIMAL(10, 2), allowNull: false },
   amountPaid: { type: DataTypes.DECIMAL(10, 2), allowNull: false, field: 'amount_paid' },
   changeDue: { type: DataTypes.DECIMAL(10, 2), allowNull: false, field: 'change_due' },
@@ -511,8 +587,20 @@ export const Sale = sequelize.define('Sale', {
   customerWhatsappOptIn: { type: DataTypes.BOOLEAN, allowNull: false, defaultValue: false, field: 'customer_whatsapp_opt_in' },
   paymentUrl: { type: DataTypes.STRING(1000), allowNull: true, field: 'payment_url' },
   status: { type: DataTypes.ENUM('waiting', 'done', 'failed', 'voided'), allowNull: false, defaultValue: 'waiting' },
+  finishedAt: { type: DataTypes.DATE, allowNull: true, field: 'finished_at' },
   failureReason: { type: DataTypes.STRING(300), allowNull: true, field: 'failure_reason' }
 }, { tableName: 'sales', underscored: true, timestamps: true });
+
+export const StoreShippingZone = sequelize.define('StoreShippingZone', {
+  id: { type: DataTypes.UUID, primaryKey: true, defaultValue: DataTypes.UUIDV4 },
+  name: { type: DataTypes.STRING(120), allowNull: false },
+  postalPrefix: { type: DataTypes.STRING(12), allowNull: false, field: 'postal_prefix' },
+  baseFee: { type: DataTypes.DECIMAL(12, 2), allowNull: false, field: 'base_fee' },
+  perKgFee: { type: DataTypes.DECIMAL(12, 2), allowNull: false, field: 'per_kg_fee' },
+  etaMinDays: { type: DataTypes.INTEGER, allowNull: false, field: 'eta_min_days' },
+  etaMaxDays: { type: DataTypes.INTEGER, allowNull: false, field: 'eta_max_days' },
+  active: { type: DataTypes.BOOLEAN, allowNull: false, defaultValue: true }
+}, { tableName: 'store_shipping_zones', underscored: true, timestamps: true });
 
 export const FulfillmentOrder = sequelize.define('FulfillmentOrder', {
   id: { type: DataTypes.UUID, primaryKey: true, defaultValue: DataTypes.UUIDV4 },
@@ -568,6 +656,14 @@ export const CashierShift = sequelize.define('CashierShift', {
   openedAt: { type: DataTypes.DATE, allowNull: false, field: 'opened_at' },
   closedAt: { type: DataTypes.DATE, allowNull: true, field: 'closed_at' }
 }, { tableName: 'cashier_shifts', underscored: true, timestamps: true });
+
+export const PosShiftNote = sequelize.define('PosShiftNote', {
+  id: { type: DataTypes.UUID, primaryKey: true, defaultValue: DataTypes.UUIDV4 },
+  cashierShiftId: { type: DataTypes.UUID, allowNull: false, field: 'cashier_shift_id' },
+  userId: { type: DataTypes.UUID, allowNull: false, field: 'user_id' },
+  note: { type: DataTypes.STRING(1000), allowNull: false },
+  createdAt: { type: DataTypes.DATE, allowNull: false, field: 'created_at' }
+}, { tableName: 'pos_shift_notes', underscored: true, timestamps: false });
 
 export const PosPromotion = sequelize.define('PosPromotion', {
   id: { type: DataTypes.UUID, primaryKey: true, defaultValue: DataTypes.UUIDV4 },
@@ -787,6 +883,7 @@ export const AccountingAccount = sequelize.define('AccountingAccount', {
 
 export const AccountingJournal = sequelize.define('AccountingJournal', {
   id: { type: DataTypes.UUID, primaryKey: true, defaultValue: DataTypes.UUIDV4 },
+  branchId: { type: DataTypes.UUID, allowNull: true, field: 'branch_id' },
   entryDate: { type: DataTypes.DATEONLY, allowNull: false, field: 'entry_date' },
   description: { type: DataTypes.STRING(500), allowNull: false },
   sourceType: { type: DataTypes.STRING(40), allowNull: true, field: 'source_type' },
@@ -1064,6 +1161,7 @@ export const InventoryTransferOrder = sequelize.define('InventoryTransferOrder',
   requestedBy: { type: DataTypes.UUID, allowNull: false, field: 'requested_by' },
   decisionBy: { type: DataTypes.UUID, allowNull: true, field: 'decision_by' },
   notes: { type: DataTypes.STRING(500), allowNull: true },
+  scheduledDispatchAt: { type: DataTypes.DATE, allowNull: true, field: 'scheduled_dispatch_at' },
   decisionNote: { type: DataTypes.STRING(500), allowNull: true, field: 'decision_note' },
   dispatchedAt: { type: DataTypes.DATE, allowNull: true, field: 'dispatched_at' },
   receivedAt: { type: DataTypes.DATE, allowNull: true, field: 'received_at' }
@@ -1188,12 +1286,24 @@ export const InventoryApproval = sequelize.define('InventoryApproval', {
   payload: { type: DataTypes.JSONB, allowNull: false },
   branchId: { type: DataTypes.UUID, allowNull: true, field: 'branch_id' },
   status: { type: DataTypes.STRING(12), allowNull: false, defaultValue: 'pending' },
+  approvalStep: { type: DataTypes.SMALLINT, allowNull: false, defaultValue: 0, field: 'approval_step' },
+  firstApprovedBy: { type: DataTypes.UUID, allowNull: true, field: 'first_approved_by' },
+  firstApprovedAt: { type: DataTypes.DATE, allowNull: true, field: 'first_approved_at' },
   requestedBy: { type: DataTypes.UUID, allowNull: false, field: 'requested_by' },
   decisionBy: { type: DataTypes.UUID, allowNull: true, field: 'decision_by' },
   decisionAt: { type: DataTypes.DATE, allowNull: true, field: 'decision_at' },
   decisionNote: { type: DataTypes.STRING(500), allowNull: true, field: 'decision_note' },
   result: { type: DataTypes.JSONB, allowNull: true }
 }, { tableName: 'inventory_approvals', underscored: true, timestamps: true });
+
+export const InventoryApprovalStep = sequelize.define('InventoryApprovalStep', {
+  id: { type: DataTypes.UUID, primaryKey: true },
+  approvalId: { type: DataTypes.UUID, allowNull: false, field: 'approval_id' },
+  step: { type: DataTypes.SMALLINT, allowNull: false },
+  decision: { type: DataTypes.STRING(12), allowNull: false },
+  actorId: { type: DataTypes.UUID, allowNull: true, field: 'actor_id' },
+  note: { type: DataTypes.STRING(500), allowNull: true }
+}, { tableName: 'inventory_approval_steps', underscored: true, timestamps: true, updatedAt: false });
 
 export const InventoryRecallEvent = sequelize.define('InventoryRecallEvent', {
   id: { type: DataTypes.UUID, primaryKey: true, defaultValue: DataTypes.UUIDV4 },
@@ -1277,12 +1387,24 @@ export const SaleVoidRequest = sequelize.define('SaleVoidRequest', {
   saleId: { type: DataTypes.UUID, allowNull: false, field: 'sale_id' },
   reason: { type: DataTypes.STRING(500), allowNull: false },
   status: { type: DataTypes.STRING(12), allowNull: false, defaultValue: 'pending' },
+  approvalStep: { type: DataTypes.SMALLINT, allowNull: false, defaultValue: 0, field: 'approval_step' },
+  firstApprovedBy: { type: DataTypes.UUID, allowNull: true, field: 'first_approved_by' },
+  firstApprovedAt: { type: DataTypes.DATE, allowNull: true, field: 'first_approved_at' },
   requestedBy: { type: DataTypes.UUID, allowNull: true, field: 'requested_by' },
   decisionBy: { type: DataTypes.UUID, allowNull: true, field: 'decision_by' },
   decisionNote: { type: DataTypes.STRING(500), allowNull: true, field: 'decision_note' },
   decisionAt: { type: DataTypes.DATE, allowNull: true, field: 'decision_at' },
   saleReturnId: { type: DataTypes.UUID, allowNull: true, field: 'sale_return_id' }
 }, { tableName: 'sale_void_requests', underscored: true, timestamps: true });
+
+export const SaleVoidApprovalStep = sequelize.define('SaleVoidApprovalStep', {
+  id: { type: DataTypes.UUID, primaryKey: true },
+  requestId: { type: DataTypes.UUID, allowNull: false, field: 'request_id' },
+  step: { type: DataTypes.SMALLINT, allowNull: false },
+  decision: { type: DataTypes.STRING(12), allowNull: false },
+  actorId: { type: DataTypes.UUID, allowNull: true, field: 'actor_id' },
+  note: { type: DataTypes.STRING(500), allowNull: false }
+}, { tableName: 'sale_void_approval_steps', underscored: true, timestamps: true, updatedAt: false });
 
 export const PosTransactionReview = sequelize.define('PosTransactionReview', {
   id: { type: DataTypes.UUID, primaryKey: true },
@@ -1402,6 +1524,7 @@ export const DailyReportRun = sequelize.define('DailyReportRun', {
 
 export const ScheduledCustomReport = sequelize.define('ScheduledCustomReport', {
   id: { type: DataTypes.UUID, primaryKey: true, defaultValue: DataTypes.UUIDV4 },
+  branchId: { type: DataTypes.UUID, allowNull: true, field: 'branch_id' },
   name: { type: DataTypes.STRING(120), allowNull: false },
   createdBy: { type: DataTypes.UUID, allowNull: false, field: 'created_by' },
   recipientEmail: { type: DataTypes.STRING(254), allowNull: false, field: 'recipient_email' },
@@ -1431,6 +1554,7 @@ export const AuditLog = sequelize.define('AuditLog', {
   statusCode: { type: DataTypes.INTEGER, allowNull: false, field: 'status_code' },
   outcome: { type: DataTypes.STRING(10), allowNull: false },
   changedFields: { type: DataTypes.JSONB, allowNull: false, defaultValue: [], field: 'changed_fields' },
+  changeReason: { type: DataTypes.STRING(1000), allowNull: true, field: 'change_reason' },
   ipAddress: { type: DataTypes.STRING(64), allowNull: true, field: 'ip_address' },
   userAgent: { type: DataTypes.STRING(500), allowNull: true, field: 'user_agent' },
   requestId: { type: DataTypes.STRING(120), allowNull: true, field: 'request_id' }
@@ -1690,6 +1814,9 @@ CashierShift.belongsTo(User, { foreignKey: 'userId', as: 'cashier' });
 CashierShift.belongsTo(InventoryWarehouse, { foreignKey: 'warehouseId', as: 'warehouse' });
 CashierShift.hasMany(Sale, { foreignKey: 'cashierShiftId', as: 'sales' });
 Sale.belongsTo(CashierShift, { foreignKey: 'cashierShiftId', as: 'cashierShift' });
+CashierShift.hasMany(PosShiftNote, { foreignKey: 'cashierShiftId', as: 'notes', onDelete: 'CASCADE' });
+PosShiftNote.belongsTo(CashierShift, { foreignKey: 'cashierShiftId', as: 'shift' });
+PosShiftNote.belongsTo(User, { foreignKey: 'userId', as: 'createdByUser' });
 Sale.belongsTo(PosPromotion, { foreignKey: 'promotionId', as: 'promotion' });
 Sale.belongsTo(PosGiftCard, { foreignKey: 'giftCardId', as: 'giftCard' });
 PosGiftCard.hasMany(PosGiftCardTransaction, { foreignKey: 'giftCardId', as: 'transactions' });
@@ -1729,6 +1856,8 @@ User.belongsToMany(StoreBranch, {
   otherKey: 'branchId',
   as: 'branches'
 });
+UserBranchPermission.belongsTo(StoreBranch, { foreignKey: 'branchId', as: 'branch' });
+StoreBranch.hasMany(UserBranchPermission, { foreignKey: 'branchId', as: 'userPermissions' });
 StoreBranch.hasMany(InventoryWarehouse, { foreignKey: 'branchId', as: 'warehouses' });
 InventoryWarehouse.belongsTo(StoreBranch, { foreignKey: 'branchId', as: 'branch' });
 StoreBranch.hasMany(BranchOperatingExpense, { foreignKey: 'branchId', as: 'operatingExpenses' });
@@ -1746,6 +1875,9 @@ Sale.hasMany(SaleVoidRequest, { foreignKey: 'saleId', as: 'voidRequests' });
 SaleVoidRequest.belongsTo(Sale, { foreignKey: 'saleId', as: 'sale' });
 SaleVoidRequest.belongsTo(User, { foreignKey: 'requestedBy', as: 'requester' });
 SaleVoidRequest.belongsTo(User, { foreignKey: 'decisionBy', as: 'decider' });
+SaleVoidRequest.belongsTo(User, { foreignKey: 'firstApprovedBy', as: 'firstApprover' });
+SaleVoidRequest.hasMany(SaleVoidApprovalStep, { foreignKey: 'requestId', as: 'approvalSteps' });
+SaleVoidApprovalStep.belongsTo(User, { foreignKey: 'actorId', as: 'actor' });
 PosTransactionReview.belongsTo(User, { foreignKey: 'reviewedBy', as: 'reviewer' });
 PosTransactionReview.hasMany(PosTransactionReviewEvent, { foreignKey: 'reviewId', as: 'history', onDelete: 'CASCADE' });
 PosTransactionReviewEvent.belongsTo(PosTransactionReview, { foreignKey: 'reviewId', as: 'review' });
@@ -1762,6 +1894,8 @@ SaleReturnLine.belongsTo(SaleItem, { foreignKey: 'saleItemId', as: 'saleItem' })
 SaleReturnLine.belongsTo(InventoryMovement, { foreignKey: 'sourceMovementId', as: 'sourceMovement' });
 SaleReturnLine.belongsTo(InventorySerial, { foreignKey: 'serialId', as: 'serial' });
 AccountingJournal.hasMany(AccountingJournalLine, { foreignKey: 'journalId', as: 'lines', onDelete: 'CASCADE' });
+AccountingJournal.belongsTo(StoreBranch, { foreignKey: 'branchId', as: 'branch' });
+StoreBranch.hasMany(AccountingJournal, { foreignKey: 'branchId', as: 'journals' });
 AccountingJournalLine.belongsTo(AccountingAccount, { foreignKey: 'accountId', as: 'account' });
 AccountingOpenItem.belongsTo(Customer, { foreignKey: 'customerId', as: 'customer' });
 AccountingOpenItem.belongsTo(Vendor, { foreignKey: 'vendorId', as: 'vendor' });
@@ -1777,6 +1911,9 @@ StoreCloseChecklist.belongsTo(InventoryWarehouse, { foreignKey: 'warehouseId', a
 InventoryWarehouse.hasMany(StoreBranchTask, { foreignKey: 'warehouseId', as: 'branchTasks' });
 StoreBranchTask.belongsTo(InventoryWarehouse, { foreignKey: 'warehouseId', as: 'warehouse' });
 StoreBranchTask.belongsTo(User, { foreignKey: 'assignedTo', as: 'assignee' });
+StoreAssetHandover.belongsTo(User, { foreignKey: 'handedTo', as: 'recipient' });
+StoreAssetHandover.belongsTo(User, { foreignKey: 'handedBy', as: 'issuer' });
+StoreAssetHandover.belongsTo(User, { foreignKey: 'returnedBy', as: 'returner' });
 InventoryWarehouse.hasMany(StoreIncident, { foreignKey: 'warehouseId', as: 'incidents' });
 StoreIncident.belongsTo(InventoryWarehouse, { foreignKey: 'warehouseId', as: 'warehouse' });
 StoreIncident.belongsTo(User, { foreignKey: 'assignedTo', as: 'assignee' });
@@ -1812,6 +1949,9 @@ User.hasMany(InventoryApproval, { foreignKey: 'requestedBy', as: 'inventoryAppro
 User.hasMany(InventoryApproval, { foreignKey: 'decisionBy', as: 'inventoryApprovalDecisions' });
 InventoryApproval.belongsTo(User, { foreignKey: 'requestedBy', as: 'requester' });
 InventoryApproval.belongsTo(User, { foreignKey: 'decisionBy', as: 'decider' });
+InventoryApproval.belongsTo(User, { foreignKey: 'firstApprovedBy', as: 'firstApprover' });
+InventoryApproval.hasMany(InventoryApprovalStep, { foreignKey: 'approvalId', as: 'approvalSteps' });
+InventoryApprovalStep.belongsTo(User, { foreignKey: 'actorId', as: 'actor' });
 InventoryBalance.belongsTo(Product, { foreignKey: 'productId', as: 'product' });
 InventoryBalance.belongsTo(RawMaterial, { foreignKey: 'rawMaterialId', as: 'rawMaterial' });
 InventoryBalance.belongsTo(InventoryLocation, { foreignKey: 'locationId', as: 'location' });
@@ -1916,6 +2056,8 @@ Vendor.hasMany(PurchaseOrder, { foreignKey: 'vendorId', as: 'purchaseOrders' });
 SupplierReturn.hasMany(SupplierReturnLine, { foreignKey: 'supplierReturnId', as: 'items', onDelete: 'CASCADE' });
 SupplierReturnLine.belongsTo(SupplierReturn, { foreignKey: 'supplierReturnId', as: 'supplierReturn' });
 SupplierReturn.belongsTo(Vendor, { foreignKey: 'vendorId', as: 'vendor' });
+SupplierReturn.belongsTo(StoreBranch, { foreignKey: 'branchId', as: 'branch' });
+StoreBranch.hasMany(SupplierReturn, { foreignKey: 'branchId', as: 'supplierReturns' });
 SupplierReturnLine.belongsTo(Product, { foreignKey: 'productId', as: 'product' });
 SupplierReturnLine.belongsTo(RawMaterial, { foreignKey: 'rawMaterialId', as: 'rawMaterial' });
 User.hasMany(PushDevice, { foreignKey: 'userId', as: 'pushDevices', onDelete: 'CASCADE' });

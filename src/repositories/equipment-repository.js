@@ -1,10 +1,14 @@
+import { Op } from 'sequelize';
 import { Equipment } from '../config/models.js';
 import { pageOptions, pagedResult, searchWhere } from '../utils/resource-list-query.js';
 
 export class EquipmentRepository {
-  findPage(query) {
+  findPage(query, branchIds = null) {
     return Equipment.findAndCountAll({
-      where: searchWhere(query.search, ['name', 'category', 'serialNumber', 'assetTag', 'manufacturer', 'model', 'location', 'status']),
+      where: {
+        ...searchWhere(query.search, ['name', 'category', 'serialNumber', 'assetTag', 'manufacturer', 'model', 'location', 'status']),
+        ...(Array.isArray(branchIds) ? { branchId: { [Op.in]: branchIds } } : {})
+      },
       order: [[query.sortBy === 'purchaseCost' ? 'purchaseCost' : 'name', query.sortOrder.toUpperCase()]],
       ...pageOptions(query)
     }).then((result) => pagedResult(result, query));

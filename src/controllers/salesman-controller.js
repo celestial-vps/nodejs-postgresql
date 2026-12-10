@@ -5,7 +5,7 @@ import { successResponse } from '../utils/api-response.js';
 
 export const createSalesman = asyncHandler(async (request, response, next) => {
   try {
-    const user = await salesmanService.create(request.body);
+    const user = await salesmanService.create(request.body, request.user);
     response.status(201).json(successResponse(salesmanDto(user)));
   } catch (error) {
     next(error);
@@ -26,7 +26,7 @@ export const listSalesmen = asyncHandler(async (request, response, next) => {
 
 export const updateSalesman = asyncHandler(async (request, response, next) => {
   try {
-    const user = await salesmanService.update(request.params.id, request.body);
+    const user = await salesmanService.update(request.params.id, request.body, request.user);
     response.json(successResponse(salesmanDto(user)));
   } catch (error) {
     next(error);
@@ -35,7 +35,7 @@ export const updateSalesman = asyncHandler(async (request, response, next) => {
 
 export const deactivateSalesman = asyncHandler(async (request, response, next) => {
   try {
-    const user = await salesmanService.deactivate(request.params.id);
+    const user = await salesmanService.deactivate(request.params.id, request.user);
     response.json(successResponse(salesmanDto(user)));
   } catch (error) {
     next(error);

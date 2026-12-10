@@ -23,11 +23,11 @@ import {
   updateTicketStep
 } from '../controllers/pos-service-order-controller.js';
 import { posServiceOrderSchemas } from '../dto/pos-service-order-schemas.js';
-import { authenticate, authorize } from '../middleware/auth.js';
+import { attachBranchScope, authenticate, authorize } from '../middleware/auth.js';
 import { validate, validateQuery, validateUuidParam } from '../middleware/validate.js';
 
 const router = Router();
-router.use(authenticate);
+router.use(authenticate, attachBranchScope);
 const posStaff = authorize('admin', 'cashier', 'kasir', 'salesman');
 
 router.get('/tickets', posStaff, listTickets);

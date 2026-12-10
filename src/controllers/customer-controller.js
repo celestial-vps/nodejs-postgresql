@@ -42,6 +42,32 @@ export const getMyStoreCreditHistory = asyncHandler(async (request, response) =>
   }));
 });
 
+export const getMyMarketingPreferences = asyncHandler(async (request, response) => {
+  response.json(successResponse(await customerService.getMyMarketingPreferences(request.user.id)));
+});
+
+export const updateMyMarketingPreferences = asyncHandler(async (request, response) => {
+  response.json(successResponse(await customerService.updateMyMarketingPreferences(
+    request.user.id, request.body
+  )));
+});
+
+export const listMyAddresses = asyncHandler(async (request, response) => {
+  response.json(successResponse(await customerService.listMyAddresses(request.user.id)));
+});
+
+export const createMyAddress = asyncHandler(async (request, response) => {
+  response.status(201).json(successResponse(await customerService.createMyAddress(request.user.id, request.body)));
+});
+
+export const updateMyAddress = asyncHandler(async (request, response) => {
+  response.json(successResponse(await customerService.updateMyAddress(request.user.id, request.params.id, request.body)));
+});
+
+export const deleteMyAddress = asyncHandler(async (request, response) => {
+  response.json(successResponse(await customerService.deleteMyAddress(request.user.id, request.params.id)));
+});
+
 export const getMyLoyaltyHistory = asyncHandler(async (request, response) => {
   const history = await customerService.getMyLoyaltyHistory(request.user.id);
   response.json(successResponse({

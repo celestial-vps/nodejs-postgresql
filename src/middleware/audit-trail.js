@@ -72,6 +72,9 @@ export function createAuditTrailMiddleware({
         statusCode,
         outcome: statusCode < 400 ? 'success' : 'failure',
         changedFields,
+        changeReason: typeof request.body?.changeReason === 'string'
+          ? request.body.changeReason.trim().slice(0, 1000)
+          : null,
         ipAddress: request.ip?.slice(0, 64) ?? null,
         userAgent: request.get('user-agent')?.slice(0, 500) ?? null,
         requestId: request.id ? String(request.id).slice(0, 120) : null

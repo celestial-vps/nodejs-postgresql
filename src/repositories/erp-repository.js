@@ -1,4 +1,5 @@
-import { Op, literal } from 'sequelize';
+import { Op, QueryTypes, literal } from 'sequelize';
+import { sequelize } from '../config/database.js';
 import {
   Customer, Equipment, InventoryLoss, InventoryWarehouse, Product, Purchase, PurchaseItem, RawMaterial,
   Sale, SaleItem, Vendor
@@ -22,7 +23,7 @@ export class ErpRepository {
     });
   }
 
-  listPurchases(query) {
+  async listPurchases(query, branchIds = null) {
     const options = {
       include: [{ model: Vendor, attributes: ['name'] }, { model: PurchaseItem, as: 'items' }],
       order: [[
@@ -30,8 +31,21 @@ export class ErpRepository {
         (query?.sortOrder || 'desc').toUpperCase()
       ], ['createdAt', 'DESC']]
     };
-    if (!query) return Purchase.findAll(options);
-    const where = searchWhere(query.search, ['invoiceNumber', 'notes', '$Vendor.name$']);
+    if (Array.isArray(branchIds) && branchIds.length === 0) return query ? { data: [], pagination: { page: query.page, limit: query.limit, total: 0 } } : [];
+    const branchPurchaseIds = Array.isArray(branchIds) ? await sequelize.query(
+      `SELECT DISTINCT e.reference AS id
+       FROM inventory_events e JOIN inventory_movements m ON m.event_id = e.id
+       JOIN inventory_locations l ON l.id = m.location_id
+       JOIN inventory_warehouses w ON w.id = l.warehouse_id
+       WHERE e.event_type = 'receipt' AND e.reference IS NOT NULL AND w.branch_id IN (:branchIds)`,
+      { replacements: { branchIds }, type: QueryTypes.SELECT }
+    ) : null;
+    if (Array.isArray(branchIds) && !branchPurchaseIds.length) return query ? { data: [], pagination: { page: query.page, limit: query.limit, total: 0 } } : [];
+    const where = {
+      ...(query ? searchWhere(query.search, ['invoiceNumber', 'notes', '$Vendor.name$']) : {}),
+      ...(branchPurchaseIds ? { id: { [Op.in]: branchPurchaseIds.map(({ id }) => id) } } : {})
+    };
+    if (!query) return Purchase.findAll({ ...options, where });
     return Purchase.findAndCountAll({
       ...options,
       where,
@@ -41,7 +55,7 @@ export class ErpRepository {
     }).then((result) => pagedResult(result, query));
   }
 
-  listLosses(query) {
+  async listLosses(query, branchIds = null) {
     const options = {
       order: [[
         ['occurredAt', 'totalCost', 'quantity', 'itemName', 'reason'].includes(query?.sortBy)
@@ -50,10 +64,20 @@ export class ErpRepository {
         (query?.sortOrder || 'desc').toUpperCase()
       ], ['createdAt', 'DESC']]
     };
-    if (!query) return InventoryLoss.findAll(options);
+    if (Array.isArray(branchIds) && branchIds.length === 0) return query ? { data: [], pagination: { page: query.page, limit: query.limit, total: 0 } } : [];
+    const branchLocationIds = Array.isArray(branchIds) ? await sequelize.query(
+      `SELECT l.id FROM inventory_locations l JOIN inventory_warehouses w ON w.id = l.warehouse_id
+       WHERE w.branch_id IN (:branchIds)`,
+      { replacements: { branchIds }, type: QueryTypes.SELECT }
+    ) : null;
+    const where = {
+      ...(query ? searchWhere(query.search, ['itemName', 'inventoryType', 'reason', 'notes']) : {}),
+      ...(branchLocationIds ? { locationId: { [Op.in]: branchLocationIds.map(({ id }) => id) } } : {})
+    };
+    if (!query) return InventoryLoss.findAll({ ...options, where });
     return InventoryLoss.findAndCountAll({
       ...options,
-      where: searchWhere(query.search, ['itemName', 'inventoryType', 'reason', 'notes']),
+      where,
       limit: query.limit,
       offset: (query.page - 1) * query.limit
     }).then((result) => pagedResult(result, query));
@@ -98,27 +122,74 @@ export class ErpRepository {
     });
   }
 
-  listPurchasesBetween(start, end) {
+  async listPurchasesBetween(start, end, branchIds = null) {
+    if (Array.isArray(branchIds) && branchIds.length === 0) return [];
+    const branchPurchaseIds = Array.isArray(branchIds) ? await sequelize.query(
+      `SELECT DISTINCT e.reference AS id
+       FROM inventory_events e
+       JOIN inventory_movements m ON m.event_id = e.id
+       JOIN inventory_locations l ON l.id = m.location_id
+       JOIN inventory_warehouses w ON w.id = l.warehouse_id
+       WHERE e.event_type = 'receipt' AND e.reference IS NOT NULL AND w.branch_id IN (:branchIds)`,
+      { replacements: { branchIds }, type: QueryTypes.SELECT }
+    ) : null;
+    if (Array.isArray(branchIds) && !branchPurchaseIds.length) return [];
     return Purchase.findAll({
-      where: { purchaseDate: { [Op.gte]: start, [Op.lt]: end } },
+      where: {
+        purchaseDate: { [Op.gte]: start, [Op.lt]: end },
+        ...(branchPurchaseIds ? { id: { [Op.in]: branchPurchaseIds.map(({ id }) => id) } } : {})
+      },
       include: [{ model: Vendor, attributes: ['name'] }, { model: PurchaseItem, as: 'items' }],
       order: [['purchaseDate', 'ASC']]
     });
   }
 
-  listReportInventory() {
+  async listReportInventory(branchIds = null) {
+    if (Array.isArray(branchIds) && branchIds.length === 0) return [[], []];
+    if (Array.isArray(branchIds)) {
+      const materials = await sequelize.query(
+        `SELECT rm.id, rm.sku, rm.barcode, rm.name, rm.category, rm.unit,
+                rm.unit_cost AS "unitCost", rm.active, COALESCE(SUM(b.on_hand), 0) AS stock,
+                COALESCE(SUM(b.on_hand * b.average_cost), 0) AS "branchValue"
+         FROM raw_materials rm
+         JOIN inventory_balances b ON b.raw_material_id = rm.id AND b.item_type = 'raw-material'
+         JOIN inventory_locations l ON l.id = b.location_id
+         JOIN inventory_warehouses w ON w.id = l.warehouse_id
+         WHERE rm.active = true AND w.branch_id IN (:branchIds)
+         GROUP BY rm.id ORDER BY rm.name ASC`,
+        { replacements: { branchIds }, type: QueryTypes.SELECT }
+      );
+      const equipment = await Equipment.findAll({ where: { active: true, branchId: { [Op.in]: branchIds } }, order: [['name', 'ASC']] });
+      return [materials, equipment];
+    }
     return Promise.all([
       RawMaterial.findAll({ where: { active: true }, order: [['name', 'ASC']] }),
       Equipment.findAll({ where: { active: true }, order: [['name', 'ASC']] })
     ]);
   }
 
-  async profitLoss(start, end) {
+  async profitLoss(start, end, branchIds = null) {
+    if (Array.isArray(branchIds) && branchIds.length === 0) return { sales: [], losses: [] };
     const sales = await Sale.findAll({
       where: { status: 'done', createdAt: { [Op.gte]: start, [Op.lt]: end } },
-      include: [{ model: SaleItem, as: 'items' }]
+      include: [
+        { model: SaleItem, as: 'items' },
+        ...(Array.isArray(branchIds) ? [{ model: InventoryWarehouse, as: 'warehouse', attributes: [], required: true,
+          where: { branchId: { [Op.in]: branchIds } } }] : [])
+      ]
     });
-    const losses = await InventoryLoss.findAll({ where: { occurredAt: { [Op.gte]: start, [Op.lt]: end } } });
+    const lossIds = Array.isArray(branchIds) ? await sequelize.query(
+      `SELECT DISTINCT loss.id
+       FROM inventory_losses loss
+       JOIN inventory_locations l ON l.id = loss.location_id
+       JOIN inventory_warehouses w ON w.id = l.warehouse_id
+       WHERE w.branch_id IN (:branchIds)`,
+      { replacements: { branchIds }, type: QueryTypes.SELECT }
+    ) : null;
+    const losses = Array.isArray(branchIds) && !lossIds.length ? [] : await InventoryLoss.findAll({
+      where: { occurredAt: { [Op.gte]: start, [Op.lt]: end },
+        ...(Array.isArray(branchIds) ? { id: { [Op.in]: lossIds.map(({ id }) => id) } } : {}) }
+    });
     return { sales, losses };
   }
 

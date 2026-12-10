@@ -8,10 +8,12 @@ import {
   InventoryLocation,
   InventoryPutawayTask,
   InventoryReservation,
+  InventoryReorderSetting,
   InventorySerial,
   InventoryWarehouse,
   Product,
-  RawMaterial
+  RawMaterial,
+  Vendor
 } from '../config/models.js';
 import { AppError } from '../utils/errors.js';
 import { inventoryService } from './inventory-service.js';
@@ -30,15 +32,42 @@ export function createInventoryPlanningService({
     InventoryLocation,
     InventoryPutawayTask,
     InventoryReservation,
+    InventoryReorderSetting,
     InventorySerial,
     InventoryWarehouse,
     Product,
-    RawMaterial
+    RawMaterial,
+    Vendor
   },
   idGenerator = randomUUID,
   reservationTtlHours = config.inventoryReservationMaintenance.ttlHours,
   clock = () => new Date()
 } = {}) {
+  function assertBranchAccess(branchId, branchIds) {
+    if (Array.isArray(branchIds) && !branchIds.some((id) => String(id).toLowerCase() === String(branchId).toLowerCase())) {
+      throw new AppError(403, 'BRANCH_ACCESS_DENIED', 'Akun tidak memiliki akses ke cabang ini');
+    }
+  }
+
+  async function getLocationInScope(locationId, branchIds, transaction) {
+    const location = await models.InventoryLocation.findByPk(locationId, {
+      include: [{ model: models.InventoryWarehouse, as: 'warehouse' }], transaction
+    });
+    if (!location?.active || !location.warehouse?.active) throw new AppError(404, 'INVENTORY_LOCATION_NOT_FOUND', 'Lokasi gudang tidak ditemukan');
+    assertBranchAccess(location.warehouse.branchId, branchIds);
+    return location;
+  }
+
+  async function locationIdsInScope(branchIds) {
+    if (!Array.isArray(branchIds)) return null;
+    const rows = await models.InventoryLocation.findAll({
+      attributes: ['id'],
+      include: [{ model: models.InventoryWarehouse, as: 'warehouse', attributes: [], required: true,
+        where: { branchId: { [Op.in]: branchIds } } }]
+    });
+    return rows.map(({ id }) => id);
+  }
+
   const reservationIncludes = [
     { model: models.Product, as: 'product', attributes: ['id', 'sku', 'name', 'unit'], required: false },
     { model: models.RawMaterial, as: 'rawMaterial', attributes: ['id', 'sku', 'name', 'unit'], required: false },
@@ -102,8 +131,14 @@ export function createInventoryPlanningService({
   }
 
   return {
-    async forecast({ page = 1, limit = 20, search = '', warehouseId, periodDays = 90, leadTimeDays = 14, safetyDays = 7 }) {
-      const warehouseFilter = warehouseId ? 'AND w.id = :warehouseId' : '';
+    async forecast({ page = 1, limit = 20, search = '', warehouseId, periodDays = 90, leadTimeDays = 14, safetyDays = 7 }, branchIds = null) {
+      if (warehouseId && Array.isArray(branchIds)) {
+        const warehouse = await models.InventoryWarehouse.findByPk(warehouseId);
+        if (!warehouse) throw new AppError(404, 'WAREHOUSE_NOT_FOUND', 'Gudang tidak ditemukan');
+        assertBranchAccess(warehouse.branchId, branchIds);
+      }
+      if (Array.isArray(branchIds) && !branchIds.length) return { data: [], assumptions: { periodDays, leadTimeDays, safetyDays }, pagination: { page, limit, total: 0 } };
+      const warehouseFilter = `${warehouseId ? 'AND w.id = :warehouseId' : ''}${Array.isArray(branchIds) ? ' AND w.branch_id IN (:branchIds)' : ''}`;
       const searchFilter = search
         ? 'AND (item_name ILIKE :search OR sku ILIKE :search)'
         : '';
@@ -173,6 +208,7 @@ export function createInventoryPlanningService({
             leadTimeDays,
             safetyDays,
             ...(warehouseId ? { warehouseId } : {}),
+            ...(Array.isArray(branchIds) ? { branchIds } : {}),
             ...(search ? { search: `%${search.replace(/[\\%_]/g, '\\$&')}%` } : {})
           },
           type: QueryTypes.SELECT
@@ -202,7 +238,119 @@ export function createInventoryPlanningService({
       };
     },
 
-    async supplierScorecards({ days = 90, page = 1, limit = 20, search = '' } = {}) {
+    async createDraftPurchaseOrdersFromForecast({ warehouseId } = {}, actorId, branchIds = null) {
+      const warehouseWhere = { active: true, ...(warehouseId ? { id: warehouseId } : {}) };
+      if (Array.isArray(branchIds)) warehouseWhere.branchId = { [Op.in]: branchIds };
+      const warehouses = await models.InventoryWarehouse.findAll({
+        where: warehouseWhere,
+        attributes: ['id', 'branchId'],
+        order: [['id', 'ASC']]
+      });
+      const warehouseIds = warehouses.map((warehouse) => warehouse.id);
+      if (!warehouseIds.length) return { createdOrders: [], skippedItems: 0, reason: 'NO_ACCESSIBLE_WAREHOUSE' };
+      const settings = await models.InventoryReorderSetting.findAll({
+        where: { warehouseId: { [Op.in]: warehouseIds } },
+        order: [['warehouseId', 'ASC'], ['itemType', 'ASC']]
+      });
+      if (!settings.length) return { createdOrders: [], skippedItems: 0, reason: 'NO_REORDER_SETTINGS' };
+
+      const [stockRows, demandRows, incomingRows] = await Promise.all([
+        db.query(
+          `SELECT l.warehouse_id AS "warehouseId", b.item_type AS "itemType",
+                  COALESCE(b.product_id, b.raw_material_id) AS "itemId",
+                  SUM(b.on_hand - b.reserved)::numeric::text AS available
+           FROM inventory_balances b JOIN inventory_locations l ON l.id = b.location_id
+           WHERE l.warehouse_id IN (:warehouseIds)
+           GROUP BY l.warehouse_id, b.item_type, b.product_id, b.raw_material_id`,
+          { replacements: { warehouseIds }, type: QueryTypes.SELECT }
+        ),
+        db.query(
+          `SELECT l.warehouse_id AS "warehouseId", m.item_type AS "itemType",
+                  COALESCE(m.product_id, m.raw_material_id) AS "itemId",
+                  SUM(-m.quantity_delta)::numeric::text AS "soldQuantity"
+           FROM inventory_movements m JOIN inventory_events e ON e.id = m.event_id AND e.event_type = 'sale'
+           JOIN sales s ON s.id::text = e.reference AND s.status = 'done'
+           JOIN inventory_locations l ON l.id = m.location_id
+           WHERE l.warehouse_id IN (:warehouseIds)
+             AND e.occurred_at >= CURRENT_DATE - INTERVAL '90 days'
+             AND e.occurred_at < CURRENT_DATE + INTERVAL '1 day'
+           GROUP BY l.warehouse_id, m.item_type, m.product_id, m.raw_material_id`,
+          { replacements: { warehouseIds }, type: QueryTypes.SELECT }
+        ),
+        db.query(
+          `SELECT po.warehouse_id AS "warehouseId", pol.item_type AS "itemType",
+                  COALESCE(pol.product_id, pol.raw_material_id) AS "itemId",
+                  SUM(GREATEST(pol.ordered_quantity - pol.received_quantity, 0))::numeric::text AS incoming
+           FROM purchase_orders po JOIN purchase_order_lines pol ON pol.purchase_order_id = po.id
+           WHERE po.warehouse_id IN (:warehouseIds)
+             AND po.status IN ('draft', 'ordered', 'partially_received')
+           GROUP BY po.warehouse_id, pol.item_type, pol.product_id, pol.raw_material_id`,
+          { replacements: { warehouseIds }, type: QueryTypes.SELECT }
+        )
+      ]);
+      const rowKey = (warehouse, itemType, itemId) => `${warehouse}:${itemType}:${itemId}`;
+      const stockByItem = new Map(stockRows.map((row) => [rowKey(row.warehouseId, row.itemType, row.itemId), Number(row.available)]));
+      const demandByItem = new Map(demandRows.map((row) => [rowKey(row.warehouseId, row.itemType, row.itemId), Number(row.soldQuantity)]));
+      const incomingByItem = new Map(incomingRows.map((row) => [rowKey(row.warehouseId, row.itemType, row.itemId), Number(row.incoming)]));
+      const productIds = settings.filter((setting) => setting.itemType === 'product').map((setting) => setting.productId);
+      const rawMaterialIds = settings.filter((setting) => setting.itemType === 'raw-material').map((setting) => setting.rawMaterialId);
+      const [products, materials] = await Promise.all([
+        productIds.length ? models.Product.findAll({ where: { id: { [Op.in]: productIds }, active: true }, attributes: ['id', 'vendorId', 'costPrice'] }) : [],
+        rawMaterialIds.length ? models.RawMaterial.findAll({ where: { id: { [Op.in]: rawMaterialIds }, active: true }, attributes: ['id', 'preferredVendorId', 'unitCost'] }) : []
+      ]);
+      const productById = new Map(products.map((item) => [item.id, item]));
+      const materialById = new Map(materials.map((item) => [item.id, item]));
+      const vendorIds = [...new Set([
+        ...products.map((item) => item.vendorId),
+        ...materials.map((item) => item.preferredVendorId)
+      ].filter(Boolean))];
+      const vendors = vendorIds.length ? await models.Vendor.findAll({
+        where: { id: { [Op.in]: vendorIds }, active: true }, attributes: ['id']
+      }) : [];
+      const activeVendorIds = new Set(vendors.map((vendor) => vendor.id));
+      const groups = new Map();
+      let skippedItems = 0;
+      for (const setting of settings) {
+        const itemId = setting.itemType === 'product' ? setting.productId : setting.rawMaterialId;
+        const key = rowKey(setting.warehouseId, setting.itemType, itemId);
+        const available = stockByItem.get(key) ?? 0;
+        const incoming = incomingByItem.get(key) ?? 0;
+        const demand = demandByItem.get(key) ?? 0;
+        const targetStock = Math.max(Number(setting.reorderPoint), demand / 90 * 21);
+        if (available + incoming >= targetStock) continue;
+        const item = setting.itemType === 'product' ? productById.get(itemId) : materialById.get(itemId);
+        const vendorId = setting.itemType === 'product' ? item?.vendorId : item?.preferredVendorId;
+        if (!item || !vendorId || !activeVendorIds.has(vendorId)) {
+          skippedItems += 1;
+          continue;
+        }
+        const quantity = Math.max(Number(setting.reorderQuantity), targetStock - available - incoming);
+        if (quantity <= 0) continue;
+        const groupKey = `${setting.warehouseId}:${vendorId}`;
+        if (!groups.has(groupKey)) groups.set(groupKey, { warehouseId: setting.warehouseId, vendorId, items: [] });
+        const cost = setting.itemType === 'product' ? item.costPrice : item.unitCost;
+        groups.get(groupKey).items.push({
+          itemType: setting.itemType,
+          itemId,
+          orderedQuantity: quantity.toFixed(3),
+          unitCost: Number(cost ?? 0).toFixed(2)
+        });
+      }
+      const { inventoryWorkflowService } = await import('./inventory-workflow-service.js');
+      const createdOrders = [];
+      for (const group of groups.values()) {
+        const order = await inventoryWorkflowService.createPurchaseOrder({
+          ...group,
+          orderDate: clock().toISOString().slice(0, 10),
+          notes: 'Draft otomatis dari forecast dan aturan stok minimum cabang.'
+        }, actorId, branchIds);
+        createdOrders.push(order);
+      }
+      return { createdOrders, skippedItems, evaluatedItems: settings.length };
+    },
+
+    async supplierScorecards({ days = 90, page = 1, limit = 20, search = '' } = {}, branchIds = null) {
+      if (Array.isArray(branchIds) && !branchIds.length) return { data: [], periodDays: days, pagination: { page, limit, total: 0 } };
       const searchFilter = search ? 'AND v.name ILIKE :search' : '';
       const rows = await db.query(
         `WITH order_lines AS (
@@ -211,7 +359,9 @@ export function createInventoryPlanningService({
                   COALESCE(SUM(pol.received_quantity), 0)::numeric AS received_quantity
            FROM purchase_orders po
            LEFT JOIN purchase_order_lines pol ON pol.purchase_order_id = po.id
+           JOIN inventory_warehouses iw ON iw.id = po.warehouse_id
            WHERE po.order_date >= CURRENT_DATE - (:days * INTERVAL '1 day')
+             AND (:branchIds::uuid[] IS NULL OR iw.branch_id = ANY(:branchIds::uuid[]))
            GROUP BY po.id
          ), receipt_dates AS (
            SELECT r.purchase_order_id, MAX(r.received_date) AS last_received_date
@@ -224,6 +374,7 @@ export function createInventoryPlanningService({
            JOIN supplier_return_lines srl ON srl.supplier_return_id = sr.id
            WHERE sr.created_at >= CURRENT_DATE - (:days * INTERVAL '1 day')
              AND sr.status IN ('accepted', 'credited')
+             AND (:branchIds::uuid[] IS NULL OR sr.branch_id = ANY(:branchIds::uuid[]))
            GROUP BY sr.vendor_id
          ), supplier_orders AS (
            SELECT ol.vendor_id,
@@ -281,6 +432,7 @@ export function createInventoryPlanningService({
         {
           replacements: {
             days,
+            branchIds: Array.isArray(branchIds) ? branchIds : null,
             limit,
             offset: (page - 1) * limit,
             ...(search ? { search: `%${search.replace(/[\\%_]/g, '\\$&')}%` } : {})
@@ -308,7 +460,8 @@ export function createInventoryPlanningService({
       };
     },
 
-    async auditReport({ from, to, page = 1, limit = 20, eventType = 'all', search = '' }) {
+    async auditReport({ from, to, page = 1, limit = 20, eventType = 'all', search = '' }, branchIds = null) {
+      if (Array.isArray(branchIds) && !branchIds.length) return { from, to, summary: { eventCount: 0, absoluteQuantityDelta: 0, absoluteValueDelta: 0, stocktakeLineCount: 0, writeoffLineCount: 0 }, data: [], pagination: { page, limit, total: 0 } };
       const eventFilter = eventType === 'all' ? '' : 'AND e.event_type = :eventType';
       const searchFilter = search
         ? 'AND (COALESCE(p.name, rm.name) ILIKE :search OR COALESCE(p.sku, rm.sku) ILIKE :search)'
@@ -333,6 +486,7 @@ export function createInventoryPlanningService({
            WHERE e.occurred_at >= :fromDate::date
              AND e.occurred_at < (:toDate::date + INTERVAL '1 day')
              AND e.event_type IN ('adjustment', 'stocktake', 'writeoff', 'transfer', 'receipt')
+             AND (:branchIds::uuid[] IS NULL OR w.branch_id = ANY(:branchIds::uuid[]))
              ${eventFilter} ${searchFilter}
          ), totals AS (
            SELECT COUNT(*)::integer AS total,
@@ -353,6 +507,7 @@ export function createInventoryPlanningService({
           replacements: {
             fromDate: from,
             toDate: to,
+            branchIds: Array.isArray(branchIds) ? branchIds : null,
             limit,
             offset: (page - 1) * limit,
             ...(eventType !== 'all' ? { eventType } : {}),
@@ -395,10 +550,12 @@ export function createInventoryPlanningService({
       };
     },
 
-    async listReservations({ page = 1, limit = 20, status = 'all' } = {}) {
+    async listReservations({ page = 1, limit = 20, status = 'all' } = {}, branchIds = null) {
       const result = await models.InventoryReservation.findAndCountAll({
         where: status === 'all' ? {} : { status },
-        include: reservationIncludes,
+        include: reservationIncludes.map((include) => include.as === 'location' && Array.isArray(branchIds)
+          ? { ...include, required: true, include: [{ model: models.InventoryWarehouse, as: 'warehouse', attributes: ['id', 'code', 'name'], required: true, where: { branchId: { [Op.in]: branchIds } } }] }
+          : include),
         order: [['createdAt', 'DESC']],
         limit,
         offset: (page - 1) * limit,
@@ -407,7 +564,7 @@ export function createInventoryPlanningService({
       return { data: result.rows, pagination: { page, limit, total: result.count } };
     },
 
-    async createReservation(input, actorId) {
+    async createReservation(input, actorId, branchIds = null) {
       return db.transaction(async (transaction) => {
         const Item = input.itemType === 'product' ? models.Product : models.RawMaterial;
         const item = await Item.findByPk(input.itemId, { transaction, lock: transaction.LOCK.UPDATE });
@@ -420,6 +577,7 @@ export function createInventoryPlanningService({
         if (!location?.active || !location.warehouse?.active) {
           throw new AppError(404, 'INVENTORY_LOCATION_NOT_FOUND', 'Lokasi gudang tidak ditemukan atau nonaktif');
         }
+        assertBranchAccess(location.warehouse.branchId, branchIds);
         const quantity = Number(input.quantity);
         const balance = await getBalance(input.itemType, input.itemId, location.id, transaction, true);
         const available = Number(balance.onHand) - Number(balance.reserved);
@@ -499,13 +657,14 @@ export function createInventoryPlanningService({
       });
     },
 
-    async allocateReservation(id) {
+    async allocateReservation(id, branchIds = null) {
       return db.transaction(async (transaction) => {
         const reservation = await models.InventoryReservation.findByPk(id, {
           transaction,
           lock: transaction.LOCK.UPDATE
         });
         if (!reservation) throw new AppError(404, 'RESERVATION_NOT_FOUND', 'Reservasi tidak ditemukan');
+        await getLocationInScope(reservation.locationId, branchIds, transaction);
         if (reservation.status !== 'backordered') {
           throw new AppError(409, 'RESERVATION_NOT_BACKORDERED', 'Hanya backorder yang dapat dialokasikan');
         }
@@ -567,13 +726,14 @@ export function createInventoryPlanningService({
       });
     },
 
-    async releaseReservation(id) {
+    async releaseReservation(id, branchIds = null) {
       return db.transaction(async (transaction) => {
         const reservation = await models.InventoryReservation.findByPk(id, {
           transaction,
           lock: transaction.LOCK.UPDATE
         });
         if (!reservation) throw new AppError(404, 'RESERVATION_NOT_FOUND', 'Reservasi tidak ditemukan');
+        await getLocationInScope(reservation.locationId, branchIds, transaction);
         return transitionReservation(reservation, 'released', transaction);
       });
     },
@@ -644,11 +804,12 @@ export function createInventoryPlanningService({
       return { allocated, blockedByStock };
     },
 
-    async listBins({ page = 1, limit = 20, warehouseId } = {}) {
+    async listBins({ page = 1, limit = 20, warehouseId } = {}, branchIds = null) {
+      if (warehouseId && Array.isArray(branchIds)) assertBranchAccess((await models.InventoryWarehouse.findByPk(warehouseId))?.branchId, branchIds);
       const result = await models.InventoryLocation.findAndCountAll({
         where: { locationType: 'bin', active: true, ...(warehouseId ? { warehouseId } : {}) },
         include: [
-          { model: models.InventoryWarehouse, as: 'warehouse', attributes: ['id', 'code', 'name'] },
+          { model: models.InventoryWarehouse, as: 'warehouse', attributes: ['id', 'code', 'name'], ...(Array.isArray(branchIds) ? { required: true, where: { branchId: { [Op.in]: branchIds } } } : {}) },
           { model: models.InventoryLocation, as: 'parentLocation', attributes: ['id', 'code', 'name'], required: false }
         ],
         order: [['warehouseId', 'ASC'], ['code', 'ASC']],
@@ -659,7 +820,9 @@ export function createInventoryPlanningService({
       return { data: result.rows, pagination: { page, limit, total: result.count } };
     },
 
-    async capacityReport({ page = 1, limit = 50, warehouseId } = {}) {
+    async capacityReport({ page = 1, limit = 50, warehouseId } = {}, branchIds = null) {
+      if (warehouseId && Array.isArray(branchIds)) assertBranchAccess((await models.InventoryWarehouse.findByPk(warehouseId))?.branchId, branchIds);
+      if (Array.isArray(branchIds) && !branchIds.length) return { data: [], pagination: { page, limit, total: 0 } };
       const rows = await db.query(`
         WITH location_usage AS (
           SELECT location_id, COALESCE(SUM(on_hand), 0)::numeric AS used_quantity
@@ -674,6 +837,7 @@ export function createInventoryPlanningService({
           LEFT JOIN inventory_locations l ON l.warehouse_id = w.id AND l.active = true
           LEFT JOIN location_usage lu ON lu.location_id = l.id
           WHERE w.active = true AND (:warehouseId IS NULL OR w.id = :warehouseId)
+            AND (:branchIds::uuid[] IS NULL OR w.branch_id = ANY(:branchIds::uuid[]))
           GROUP BY w.id
           UNION ALL
           SELECT 'bin'::text, l.id, l.code, l.name, l.warehouse_id, w.branch_id,
@@ -684,6 +848,7 @@ export function createInventoryPlanningService({
           LEFT JOIN location_usage lu ON lu.location_id = l.id
           WHERE l.active = true AND l.location_type = 'bin'
             AND (:warehouseId IS NULL OR w.id = :warehouseId)
+            AND (:branchIds::uuid[] IS NULL OR w.branch_id = ANY(:branchIds::uuid[]))
         ), calculated AS (
           SELECT scope, resource_id, code, name, warehouse_id AS "warehouseId",
                  branch_id AS "branchId", capacity_quantity::text AS "capacityQuantity",
@@ -704,6 +869,7 @@ export function createInventoryPlanningService({
       `, {
         replacements: {
           warehouseId: warehouseId ?? null,
+          branchIds: Array.isArray(branchIds) ? branchIds : null,
           limit,
           offset: (page - 1) * limit
         },
@@ -728,9 +894,10 @@ export function createInventoryPlanningService({
       };
     },
 
-    async updateWarehouseCapacity(id, input) {
+    async updateWarehouseCapacity(id, input, branchIds = null) {
       const warehouse = await models.InventoryWarehouse.findByPk(id);
       if (!warehouse) throw new AppError(404, 'WAREHOUSE_NOT_FOUND', 'Gudang tidak ditemukan');
+      assertBranchAccess(warehouse.branchId, branchIds);
       await warehouse.update({
         ...(Object.hasOwn(input, 'capacityQuantity') ? { capacityQuantity: input.capacityQuantity } : {}),
         ...(input.capacityAlertThreshold !== undefined ? { capacityAlertThreshold: input.capacityAlertThreshold } : {})
@@ -738,11 +905,12 @@ export function createInventoryPlanningService({
       return warehouse;
     },
 
-    async updateBinCapacity(id, input) {
+    async updateBinCapacity(id, input, branchIds = null) {
       const location = await models.InventoryLocation.findByPk(id);
       if (!location?.active || location.locationType !== 'bin') {
         throw new AppError(404, 'INVENTORY_BIN_NOT_FOUND', 'Bin aktif tidak ditemukan');
       }
+      await getLocationInScope(location.id, branchIds);
       await location.update({
         ...(Object.hasOwn(input, 'capacityQuantity') ? { capacityQuantity: input.capacityQuantity } : {}),
         ...(input.capacityAlertThreshold !== undefined ? { capacityAlertThreshold: input.capacityAlertThreshold } : {})
@@ -750,7 +918,8 @@ export function createInventoryPlanningService({
       return location;
     },
 
-    async branchReplenishmentRecommendations({ page = 1, limit = 50, minimumQuantity = 0 } = {}) {
+    async branchReplenishmentRecommendations({ page = 1, limit = 50, minimumQuantity = 0 } = {}, branchIds = null) {
+      if (Array.isArray(branchIds) && !branchIds.length) return { data: [], pagination: { page, limit, total: 0 } };
       const rows = await db.query(`
         WITH stock AS (
           SELECT l.warehouse_id, b.item_type, b.product_id, b.raw_material_id,
@@ -806,13 +975,14 @@ export function createInventoryPlanningService({
         ), filtered AS (
           SELECT * FROM candidates
           WHERE "recommendedQuantity"::numeric > :minimumQuantity
+            AND (:branchIds::uuid[] IS NULL OR ("sourceBranchId" = ANY(:branchIds::uuid[]) AND "destinationBranchId" = ANY(:branchIds::uuid[])))
         )
         SELECT filtered.*, COUNT(*) OVER()::integer AS total
         FROM filtered
         ORDER BY "recommendedQuantity"::numeric DESC, "destinationBranchName", sku
         LIMIT :limit OFFSET :offset
       `, {
-        replacements: { minimumQuantity, limit, offset: (page - 1) * limit },
+        replacements: { minimumQuantity, branchIds: Array.isArray(branchIds) ? branchIds : null, limit, offset: (page - 1) * limit },
         type: QueryTypes.SELECT
       });
       return {
@@ -843,9 +1013,10 @@ export function createInventoryPlanningService({
       };
     },
 
-    async createBin(input) {
+    async createBin(input, branchIds = null) {
       const warehouse = await models.InventoryWarehouse.findByPk(input.warehouseId);
       if (!warehouse?.active) throw new AppError(404, 'WAREHOUSE_NOT_FOUND', 'Gudang aktif tidak ditemukan');
+      assertBranchAccess(warehouse.branchId, branchIds);
       if (input.parentLocationId) {
         const parent = await models.InventoryLocation.findByPk(input.parentLocationId);
         if (!parent?.active || parent.warehouseId !== warehouse.id || parent.locationType === 'bin') {
@@ -864,10 +1035,12 @@ export function createInventoryPlanningService({
       });
     },
 
-    async listPutawayTasks({ page = 1, limit = 20, status = 'all' } = {}) {
+    async listPutawayTasks({ page = 1, limit = 20, status = 'all' } = {}, branchIds = null) {
       const result = await models.InventoryPutawayTask.findAndCountAll({
         where: status === 'all' ? {} : { status },
-        include: putawayIncludes,
+        include: putawayIncludes.map((include) => ['sourceLocation', 'binLocation'].includes(include.as) && Array.isArray(branchIds)
+          ? { ...include, required: true, include: [{ model: models.InventoryWarehouse, as: 'warehouse', attributes: [], required: true, where: { branchId: { [Op.in]: branchIds } } }] }
+          : include),
         order: [['createdAt', 'DESC']],
         limit,
         offset: (page - 1) * limit,
@@ -876,7 +1049,7 @@ export function createInventoryPlanningService({
       return { data: result.rows, pagination: { page, limit, total: result.count } };
     },
 
-    async createPutawayTask(input, actorId) {
+    async createPutawayTask(input, actorId, branchIds = null) {
       const [source, bin] = await Promise.all([
         models.InventoryLocation.findByPk(input.fromLocationId, {
           include: [{ model: models.InventoryWarehouse, as: 'warehouse' }]
@@ -889,6 +1062,7 @@ export function createInventoryPlanningService({
           source.warehouseId !== bin.warehouseId || source.id === bin.id) {
         throw new AppError(400, 'INVALID_PUTAWAY_LOCATIONS', 'Lokasi asal dan bin tujuan harus aktif pada gudang yang sama');
       }
+      assertBranchAccess(source.warehouse?.branchId, branchIds);
       const Item = input.itemType === 'product' ? models.Product : models.RawMaterial;
       const item = await Item.findByPk(input.itemId);
       if (!item?.active) throw new AppError(404, 'INVENTORY_ITEM_NOT_FOUND', 'Barang tidak ditemukan atau nonaktif');
@@ -909,13 +1083,15 @@ export function createInventoryPlanningService({
       });
     },
 
-    async completePutawayTask(id, actorId) {
+    async completePutawayTask(id, actorId, branchIds = null) {
       return db.transaction(async (transaction) => {
         const task = await models.InventoryPutawayTask.findByPk(id, {
           transaction,
           lock: transaction.LOCK.UPDATE
         });
         if (!task) throw new AppError(404, 'PUTAWAY_TASK_NOT_FOUND', 'Tugas putaway tidak ditemukan');
+        await getLocationInScope(task.fromLocationId, branchIds, transaction);
+        await getLocationInScope(task.binLocationId, branchIds, transaction);
         if (task.status !== 'pending') throw new AppError(409, 'PUTAWAY_TASK_NOT_PENDING', 'Tugas putaway tidak lagi menunggu');
         await inventory.transfer({
           fromLocationId: task.fromLocationId,

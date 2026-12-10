@@ -4,14 +4,14 @@ import { successResponse } from '../utils/api-response.js';
 
 export const saveBranchBudget = asyncHandler(async (request, response) => {
   response.status(201).json(successResponse(
-    await branchBudgetService.save(request.body, request.user.id)
+    await branchBudgetService.save(request.body, request.user.id, request.branchIds)
   ));
 });
 
 export const listBranchBudgets = asyncHandler(async (request, response) => {
-  response.json(successResponse(await branchBudgetService.list(request.validatedQuery)));
+  response.json(successResponse(await branchBudgetService.list(request.validatedQuery, request.branchIds)));
 });
 
 export const reportBranchBudgets = asyncHandler(async (request, response) => {
-  response.json(successResponse(await branchBudgetService.report(request.validatedQuery)));
+  response.json(successResponse(await branchBudgetService.report(request.validatedQuery, request.branchIds)));
 });

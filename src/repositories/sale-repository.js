@@ -42,6 +42,44 @@ export class SaleRepository {
     };
   }
 
+  async searchTransactions({ query, limit, branchIds = null }) {
+    const digits = query.replace(/\D/g, '');
+    const ids = await sequelize.query(
+      `SELECT DISTINCT s.id, s.created_at
+       FROM sales s
+       LEFT JOIN customers c ON c.id = s.customer_id
+       LEFT JOIN sale_items si ON si.sale_id = s.id
+       LEFT JOIN products p ON p.id = si.product_id
+       LEFT JOIN product_barcode_aliases pba ON pba.product_id = p.id AND pba.active = true
+       LEFT JOIN inventory_warehouses w ON w.id = s.warehouse_id
+       WHERE (:branchScopeDisabled OR w.branch_id = ANY(CAST(:branchIds AS uuid[])))
+         AND (
+           s.id::text ILIKE '%' || :query || '%'
+           OR (:phoneDigits <> '' AND regexp_replace(COALESCE(s.customer_phone, c.phone, ''), '[^0-9]', '', 'g') LIKE '%' || :phoneDigits || '%')
+           OR si.sku = :query OR p.barcode = :query OR pba.barcode = :query
+         )
+       ORDER BY s.created_at DESC
+       LIMIT :limit`,
+      {
+        replacements: {
+          query,
+          phoneDigits: digits,
+          limit,
+          branchScopeDisabled: !Array.isArray(branchIds),
+          branchIds: Array.isArray(branchIds) ? branchIds : []
+        },
+        type: QueryTypes.SELECT
+      }
+    );
+    if (!ids.length) return [];
+    const found = await Sale.findAll({
+      where: { id: { [Op.in]: ids.map((row) => row.id) } },
+      include: [{ model: SaleItem, as: 'items' }]
+    });
+    const byId = new Map(found.map((sale) => [sale.id, sale]));
+    return ids.map((row) => byId.get(row.id)).filter(Boolean);
+  }
+
   async createWithOutbox({ sale, items, event }, transaction) {
     const created = await Sale.create(sale, { transaction });
     await SaleItem.bulkCreate(items.map((item) => ({ ...item, saleId: created.id })), { transaction });

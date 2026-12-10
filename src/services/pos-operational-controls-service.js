@@ -65,6 +65,22 @@ function parseBankCsv(csv) {
 }
 
 export function createPosOperationalControlsService({ db = sequelize } = {}) {
+  function assertBranchAccess(branchId, branchIds) {
+    if (Array.isArray(branchIds) && !branchIds.some((id) => String(id).toLowerCase() === String(branchId).toLowerCase())) {
+      throw new AppError(403, 'BRANCH_ACCESS_DENIED', 'Akun tidak memiliki akses ke cabang ini');
+    }
+  }
+
+  async function assertCashFundAccess(fundId, branchIds, transaction) {
+    if (!Array.isArray(branchIds)) return;
+    const [fund] = await db.query(
+      'SELECT branch_id AS "branchId" FROM pos_cash_funds WHERE id = :fundId',
+      { replacements: { fundId }, type: QueryTypes.SELECT, transaction }
+    );
+    if (!fund) throw new AppError(404, 'CASH_FUND_NOT_FOUND', 'Dana kas kecil tidak ditemukan');
+    assertBranchAccess(fund.branchId, branchIds);
+  }
+
   async function matchBankRow(row, transaction) {
     if (row.direction === 'credit') {
       const sales = await db.query(
@@ -126,7 +142,10 @@ export function createPosOperationalControlsService({ db = sequelize } = {}) {
   }
 
   return {
-    async createCashFund(input, actorId) {
+    async createCashFund(input, actorId, branchIds = null) {
+      const branchId = input.branchId ?? (Array.isArray(branchIds) && branchIds.length === 1 ? branchIds[0] : null);
+      if (Array.isArray(branchIds) && !branchId) throw new AppError(400, 'CASH_FUND_BRANCH_REQUIRED', 'Pilih cabang untuk dana kas kecil');
+      assertBranchAccess(branchId, branchIds);
       const [row] = await db.query(
         `INSERT INTO pos_cash_funds
           (id, branch_id, code, name, fixed_float, balance, custodian_id, created_by)
@@ -134,24 +153,26 @@ export function createPosOperationalControlsService({ db = sequelize } = {}) {
          RETURNING id, branch_id AS "branchId", code, name, fixed_float AS "fixedFloat",
                    balance, custodian_id AS "custodianId", active, created_at AS "createdAt"`,
         {
-          replacements: { id: randomUUID(), ...input, actorId },
+          replacements: { id: randomUUID(), ...input, branchId, actorId },
           type: QueryTypes.SELECT
         }
       );
       return row;
     },
 
-    async listCashFunds() {
+    async listCashFunds(branchIds = null) {
       return db.query(
         `SELECT id, branch_id AS "branchId", code, name, fixed_float AS "fixedFloat", balance,
                 custodian_id AS "custodianId", active, updated_at AS "updatedAt"
-         FROM pos_cash_funds ORDER BY branch_id NULLS FIRST, code`,
-        { type: QueryTypes.SELECT }
+         FROM pos_cash_funds WHERE (:branchIds::uuid[] IS NULL OR branch_id = ANY(:branchIds::uuid[]))
+         ORDER BY branch_id NULLS FIRST, code`,
+        { replacements: { branchIds: Array.isArray(branchIds) ? branchIds : null }, type: QueryTypes.SELECT }
       );
     },
 
-    async postCashFundTransaction(input, actorId) {
+    async postCashFundTransaction(input, actorId, branchIds = null) {
       return db.transaction(async (transaction) => {
+        await assertCashFundAccess(input.fundId, branchIds, transaction);
         const [fund] = await db.query(
           `SELECT id, fixed_float, balance, active FROM pos_cash_funds
            WHERE id = :fundId FOR UPDATE`,
@@ -192,7 +213,8 @@ export function createPosOperationalControlsService({ db = sequelize } = {}) {
       });
     },
 
-    async listCashFundTransactions(fundId, limit = 100) {
+    async listCashFundTransactions(fundId, limit = 100, branchIds = null) {
+      await assertCashFundAccess(fundId, branchIds);
       return db.query(
         `SELECT id, fund_id AS "fundId", transaction_type AS "transactionType", amount,
                 reference, description, receipt_reference AS "receiptReference",
@@ -203,35 +225,44 @@ export function createPosOperationalControlsService({ db = sequelize } = {}) {
       );
     },
 
-    async createCashHandoff(input, actorId) {
+    async createCashHandoff(input, actorId, branchIds = null) {
+      const branchId = input.branchId ?? (Array.isArray(branchIds) && branchIds.length === 1 ? branchIds[0] : null);
+      if (!branchId) throw new AppError(400, 'CASH_HANDOFF_BRANCH_REQUIRED', 'Pilih cabang untuk serah-terima kas');
+      assertBranchAccess(branchId, branchIds);
       if (input.toUserId === actorId) {
         throw new AppError(400, 'INVALID_CASH_HANDOFF', 'Uang tidak dapat diserahterimakan kepada diri sendiri');
       }
       const [handoff] = await db.query(
         `INSERT INTO pos_cash_handoffs
-          (id, from_user_id, to_user_id, safe_reference, amount, note)
-         VALUES (:id, :actorId, :toUserId, :safeReference, :amount, :note)
+          (id, branch_id, from_user_id, to_user_id, safe_reference, amount, note)
+         VALUES (:id, :branchId, :actorId, :toUserId, :safeReference, :amount, :note)
          RETURNING id, from_user_id AS "fromUserId", to_user_id AS "toUserId",
-                   safe_reference AS "safeReference", amount, status, note,
+                   branch_id AS "branchId", safe_reference AS "safeReference", amount, status, note,
                    created_at AS "createdAt"`,
-        { replacements: { id: randomUUID(), actorId, ...input }, type: QueryTypes.SELECT }
+        { replacements: { id: randomUUID(), actorId, branchId, ...input }, type: QueryTypes.SELECT }
       );
       return handoff;
     },
 
-    async listCashHandoffs({ status = 'pending', limit = 100 } = {}) {
+    async listCashHandoffs({ status = 'pending', limit = 100 } = {}, branchIds = null) {
       return db.query(
-        `SELECT id, from_user_id AS "fromUserId", to_user_id AS "toUserId",
+        `SELECT id, branch_id AS "branchId", from_user_id AS "fromUserId", to_user_id AS "toUserId",
                 safe_reference AS "safeReference", amount, status, note,
                 decision_note AS "decisionNote", decided_by AS "decidedBy",
                 decided_at AS "decidedAt", created_at AS "createdAt"
          FROM pos_cash_handoffs WHERE (:status = 'all' OR status = :status)
+           AND (:branchIds::uuid[] IS NULL OR branch_id = ANY(:branchIds::uuid[]))
          ORDER BY created_at DESC LIMIT :limit`,
-        { replacements: { status, limit }, type: QueryTypes.SELECT }
+        { replacements: { status, limit, branchIds: Array.isArray(branchIds) ? branchIds : null }, type: QueryTypes.SELECT }
       );
     },
 
-    async decideCashHandoff(id, { status, decisionNote, actorId }) {
+    async decideCashHandoff(id, { status, decisionNote, actorId, branchIds = null }) {
+      if (Array.isArray(branchIds)) {
+        const [current] = await db.query('SELECT branch_id AS "branchId" FROM pos_cash_handoffs WHERE id = :id', { replacements: { id }, type: QueryTypes.SELECT });
+        if (!current) throw new AppError(404, 'CASH_HANDOFF_NOT_FOUND', 'Serah-terima tidak ditemukan');
+        assertBranchAccess(current.branchId, branchIds);
+      }
       const [handoff] = await db.query(
         `UPDATE pos_cash_handoffs SET status = :status, decision_note = :decisionNote,
            decided_by = :actorId, decided_at = now(), updated_at = now()
@@ -318,7 +349,12 @@ export function createPosOperationalControlsService({ db = sequelize } = {}) {
       );
     },
 
-    async createPickupSlot(input, actorId) {
+    async createPickupSlot(input, actorId, branchIds = null) {
+      const [warehouse] = await db.query('SELECT branch_id AS "branchId" FROM inventory_warehouses WHERE id = :warehouseId AND active = true', {
+        replacements: { warehouseId: input.warehouseId }, type: QueryTypes.SELECT
+      });
+      if (!warehouse) throw new AppError(404, 'WAREHOUSE_NOT_FOUND', 'Gudang aktif tidak ditemukan');
+      assertBranchAccess(warehouse.branchId, branchIds);
       const [slot] = await db.query(
         `INSERT INTO fulfillment_pickup_slots
           (id, warehouse_id, starts_at, ends_at, capacity, created_by)
@@ -330,7 +366,12 @@ export function createPosOperationalControlsService({ db = sequelize } = {}) {
       return slot;
     },
 
-    async listPickupSlots({ warehouseId, from, to }) {
+    async listPickupSlots({ warehouseId, from, to }, branchIds = null) {
+      const [warehouse] = await db.query('SELECT branch_id AS "branchId" FROM inventory_warehouses WHERE id = :warehouseId AND active = true', {
+        replacements: { warehouseId }, type: QueryTypes.SELECT
+      });
+      if (!warehouse) throw new AppError(404, 'WAREHOUSE_NOT_FOUND', 'Gudang aktif tidak ditemukan');
+      assertBranchAccess(warehouse.branchId, branchIds);
       return db.query(
         `SELECT s.id, s.warehouse_id AS "warehouseId", s.starts_at AS "startsAt",
                 s.ends_at AS "endsAt", s.capacity, s.active,

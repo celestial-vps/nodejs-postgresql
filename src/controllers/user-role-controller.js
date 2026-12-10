@@ -9,11 +9,11 @@ export const list = asyncHandler(async (request, response) => {
 });
 
 export const create = asyncHandler(async (request, response) => {
-  const role = await roleService.createRole(request.body);
+  const role = await roleService.createRole(request.body, request.user);
   response.status(201).json(successResponse(userRoleDto(role)));
 });
 
 export const update = asyncHandler(async (request, response) => {
-  const role = await roleService.updateRole(request.params.id, request.body);
+  const role = await roleService.updateRole(request.params.id, request.body, request.user);
   response.json(successResponse(userRoleDto(role)));
 });

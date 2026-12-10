@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { QueryTypes } from 'sequelize';
+import { Op, QueryTypes } from 'sequelize';
 import { sequelize } from '../config/database.js';
 import { BranchBudget, BranchOperatingExpense, StoreBranch } from '../config/models.js';
 import { AppError } from '../utils/errors.js';
@@ -16,8 +16,13 @@ export function createBranchBudgetService({
   branchModel = StoreBranch,
   idGenerator = randomUUID
 } = {}) {
+  function assertBranch(branchId, branchIds) {
+    if (Array.isArray(branchIds) && !branchIds.some((id) => String(id).toLowerCase() === String(branchId).toLowerCase())) {
+      throw new AppError(403, 'BRANCH_ACCESS_DENIED', 'Akun tidak memiliki akses ke cabang ini');
+    }
+  }
   return {
-    async save(input, actorId) {
+    async save(input, actorId, branchIds = null) {
       if (!isMonth(input.month)) throw new AppError(400, 'INVALID_BUDGET_MONTH', 'Bulan anggaran harus berformat YYYY-MM');
       if (!categories.includes(input.category)) throw new AppError(400, 'INVALID_BUDGET_CATEGORY', 'Kategori anggaran tidak valid');
       const amount = Number(input.budgetAmount);
@@ -30,6 +35,7 @@ export function createBranchBudgetService({
           lock: transaction.LOCK.UPDATE
         });
         if (!branch?.active) throw new AppError(404, 'BRANCH_NOT_FOUND', 'Cabang aktif tidak ditemukan');
+        assertBranch(branch.id, branchIds);
         const budgetMonth = monthDate(input.month);
         const [budget, created] = await budgetModel.findOrCreate({
           where: { branchId: branch.id, budgetMonth, category: input.category },
@@ -56,15 +62,16 @@ export function createBranchBudgetService({
       });
     },
 
-    async report({ month, branchId } = {}) {
+    async report({ month, branchId } = {}, branchIds = null) {
       if (!isMonth(month)) throw new AppError(400, 'INVALID_BUDGET_MONTH', 'Bulan laporan harus berformat YYYY-MM');
+      if (branchId) assertBranch(branchId, branchIds);
       const start = monthDate(month);
       const nextMonth = new Date(`${start}T00:00:00.000Z`);
       nextMonth.setUTCMonth(nextMonth.getUTCMonth() + 1);
       const endExclusive = nextMonth.toISOString().slice(0, 10);
       const where = {
         budgetMonth: start,
-        ...(branchId ? { branchId } : {})
+        ...(branchId ? { branchId } : Array.isArray(branchIds) ? { branchId: { [Op.in]: branchIds } } : {})
       };
       const [budgets, actuals] = await Promise.all([
         budgetModel.findAll({
@@ -79,9 +86,10 @@ export function createBranchBudgetService({
           JOIN store_branches b ON b.id = e.branch_id
           WHERE e.expense_date >= $start AND e.expense_date < $endExclusive
             AND ($branchId::uuid IS NULL OR e.branch_id = $branchId)
+            AND ($branchIds::uuid[] IS NULL OR e.branch_id = ANY($branchIds::uuid[]))
           GROUP BY e.branch_id, b.code, b.name, e.category
         `, {
-          bind: { start, endExclusive, branchId: branchId ?? null },
+          bind: { start, endExclusive, branchId: branchId ?? null, branchIds: Array.isArray(branchIds) ? branchIds : null },
           type: QueryTypes.SELECT
         })
       ]);
@@ -134,12 +142,13 @@ export function createBranchBudgetService({
       );
     },
 
-    async list({ month, branchId } = {}) {
+    async list({ month, branchId } = {}, branchIds = null) {
       if (!isMonth(month)) throw new AppError(400, 'INVALID_BUDGET_MONTH', 'Bulan anggaran harus berformat YYYY-MM');
+      if (branchId) assertBranch(branchId, branchIds);
       const rows = await budgetModel.findAll({
         where: {
           budgetMonth: monthDate(month),
-          ...(branchId ? { branchId } : {})
+          ...(branchId ? { branchId } : Array.isArray(branchIds) ? { branchId: { [Op.in]: branchIds } } : {})
         },
         include: [{ model: branchModel, as: 'branch', attributes: ['id', 'code', 'name'] }],
         order: [['branchId', 'ASC'], ['category', 'ASC']]

@@ -215,15 +215,22 @@ export function createCustomerPrivacyService(db = sequelize) {
       );
       if (!request) throw new AppError(403, 'PRIVACY_EXPORT_NOT_APPROVED', 'Permintaan akses data belum disetujui');
       const [
-        profile, sales, saleItems, returns, loyalty, storeCredit, returnRequests, warrantyClaims,
+        profile, addresses, sales, saleItems, returns, loyalty, storeCredit, returnRequests, warrantyClaims,
         rewardRedemptions, giftCards, orderSchedules, orderDrafts, supportTickets,
-        supportMessages, privacyRequests
+        supportMessages, privacyRequests, marketingPreferences
       ] = await Promise.all([
         db.query(
           `SELECT id, name, phone, email, address, customer_code AS "customerCode",
                   customer_type AS "customerType", company_name AS "companyName",
                   created_at AS "createdAt", updated_at AS "updatedAt"
            FROM customers WHERE id = :customerId`,
+          { replacements: { customerId: customer.id }, type: QueryTypes.SELECT }
+        ),
+        db.query(
+          `SELECT label, recipient_name AS "recipientName", phone, address, city, province,
+                  postal_code AS "postalCode", notes, is_default AS "isDefault",
+                  created_at AS "createdAt"
+           FROM customer_addresses WHERE customer_id = :customerId ORDER BY created_at DESC`,
           { replacements: { customerId: customer.id }, type: QueryTypes.SELECT }
         ),
         db.query(
@@ -312,6 +319,17 @@ export function createCustomerPrivacyService(db = sequelize) {
                   completed_at AS "completedAt", created_at AS "createdAt"
            FROM customer_privacy_requests WHERE customer_id = :customerId ORDER BY created_at DESC`,
           { replacements: { customerId: customer.id }, type: QueryTypes.SELECT }
+        ),
+        db.query(
+          `SELECT p.channel, p.consent, p.source, p.changed_at AS "changedAt",
+                  e.previous_consent AS "previousConsent", e.new_consent AS "newConsent",
+                  e.created_at AS "consentChangedAt"
+           FROM customer_marketing_preferences p
+           LEFT JOIN customer_marketing_consent_events e
+             ON e.customer_id = p.customer_id AND e.channel = p.channel
+           WHERE p.customer_id = :customerId
+           ORDER BY e.created_at DESC NULLS LAST`,
+          { replacements: { customerId: customer.id }, type: QueryTypes.SELECT }
         )
       ]);
       await db.query(
@@ -322,6 +340,7 @@ export function createCustomerPrivacyService(db = sequelize) {
       return {
         exportedAt: new Date().toISOString(),
         profile: profile[0] ?? null,
+        addresses,
         sales,
         saleItems,
         returns,
@@ -336,6 +355,7 @@ export function createCustomerPrivacyService(db = sequelize) {
         supportTickets,
         supportMessages,
         privacyRequests,
+        marketingPreferences,
         notice: 'Dokumen akuntansi dan catatan audit dipertahankan sesuai kewajiban retensi.'
       };
     },

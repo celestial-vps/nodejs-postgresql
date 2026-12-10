@@ -5,14 +5,21 @@ import {
   createMaintenance,
   createTask,
   createWaste,
+  createTemperatureLog,
+  createCleanlinessLog,
+  createAssetHandover,
   getChecklist,
   listIncidents,
   listMaintenance,
   listTasks,
   listWarehouses,
   listWaste,
+  listTemperatureLogs,
+  listCleanlinessLogs,
+  listAssetHandovers,
   resolveIncident,
   saveChecklist,
+  returnAssetHandover,
   updateTask
 } from '../controllers/store-operations-controller.js';
 import {
@@ -26,12 +33,12 @@ import {
   saveBranchBudget
 } from '../controllers/branch-budget-controller.js';
 import { requestSchemas as schemas } from '../dto/request-schemas.js';
-import { authenticate, authorize } from '../middleware/auth.js';
+import { attachBranchScope, authenticate, authorize } from '../middleware/auth.js';
 import { validate, validateQuery, validateUuidParam } from '../middleware/validate.js';
 
 const router = Router();
 
-router.use(authenticate, authorize('admin'));
+router.use(authenticate, authorize('admin'), attachBranchScope);
 router.get('/warehouses', listWarehouses);
 router.get('/checklists', validateQuery(schemas.storeOperationsChecklistQuery), getChecklist);
 router.post('/checklists', validate(schemas.storeOperationsChecklistSave), saveChecklist);
@@ -46,6 +53,13 @@ router.get('/maintenance', validateQuery(schemas.storeOperationsList), listMaint
 router.post('/maintenance', validate(schemas.equipmentMaintenanceCreate), createMaintenance);
 router.get('/waste', validateQuery(schemas.storeOperationsList), listWaste);
 router.post('/waste', validate(schemas.storeWasteCreate), createWaste);
+router.get('/temperatures', validateQuery(schemas.storeOperationsList), listTemperatureLogs);
+router.post('/temperatures', validate(schemas.storeTemperatureLogCreate), createTemperatureLog);
+router.get('/cleanliness', validateQuery(schemas.storeOperationsList), listCleanlinessLogs);
+router.post('/cleanliness', validate(schemas.storeCleanlinessLogCreate), createCleanlinessLog);
+router.get('/asset-handovers', validateQuery(schemas.storeOperationsList), listAssetHandovers);
+router.post('/asset-handovers', validate(schemas.storeAssetHandoverCreate), createAssetHandover);
+router.post('/asset-handovers/:id/return', validateUuidParam, validate(schemas.storeAssetHandoverReturn), returnAssetHandover);
 router.get('/expenses', validateQuery(schemas.branchOperatingCostList), listBranchOperatingCosts);
 router.post('/expenses', validate(schemas.branchOperatingCostCreate), createBranchOperatingCost);
 router.get('/expenses/trends', validateQuery(schemas.branchOperatingCostTrends), getBranchOperatingCostTrends);

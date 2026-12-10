@@ -10,6 +10,25 @@ export const getCurrentShift = asyncHandler(async (request, response) => {
   response.json(successResponse(await pos.getCurrentShift(request.user.id)));
 });
 
+export const listShiftNotes = asyncHandler(async (request, response) => {
+  response.json(successResponse(await pos.listShiftNotes({
+    shiftId: request.params.id,
+    userId: request.user.id,
+    requester: { ...request.user, branchIds: request.branchIds },
+    branchIds: request.branchIds
+  })));
+});
+
+export const createShiftNote = asyncHandler(async (request, response) => {
+  response.status(201).json(successResponse(await pos.createShiftNote({
+    shiftId: request.params.id,
+    userId: request.user.id,
+    requester: { ...request.user, branchIds: request.branchIds },
+    branchIds: request.branchIds,
+    note: request.body.note
+  })));
+});
+
 export const openShift = asyncHandler(async (request, response) => {
   response.status(201).json(successResponse(await pos.openShift({
     userId: request.user.id,
@@ -21,13 +40,13 @@ export const closeShift = asyncHandler(async (request, response) => {
   response.json(successResponse(await pos.closeShift({
     id: request.params.id,
     userId: request.user.id,
-    requester: request.user,
+    requester: { ...request.user, branchIds: request.branchIds },
     ...request.body
   })));
 });
 
 export const listShifts = asyncHandler(async (request, response) => {
-  response.json(successResponse(await pos.listShifts(request.validatedQuery)));
+  response.json(successResponse(await pos.listShifts(request.validatedQuery, request.branchIds)));
 });
 
 export const listPromotions = asyncHandler(async (request, response) => {

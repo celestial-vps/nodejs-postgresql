@@ -73,11 +73,27 @@ export const updateAccount = asyncHandler(async (request, response) => {
 });
 
 export const listJournals = asyncHandler(async (request, response) => {
-  response.json(successResponse(await accountingService.listJournals(request.validatedQuery)));
+  response.json(successResponse(await accountingService.listJournals(request.validatedQuery, request.branchIds)));
 });
 
 export const createJournal = asyncHandler(async (request, response) => {
-  response.status(201).json(successResponse(await accountingService.createJournal(request.body, request.user.id)));
+  response.status(201).json(successResponse(await accountingService.createJournal(request.body, request.user.id, request.branchIds)));
+});
+
+export const listUnpostedJournalDrafts = asyncHandler(async (request, response) => {
+  response.json(successResponse(await accountingService.listUnpostedJournalDrafts(request.branchIds)));
+});
+
+export const createJournalDraft = asyncHandler(async (request, response) => {
+  response.status(201).json(successResponse(
+    await accountingService.createJournalDraft(request.body, request.user.id, request.branchIds)
+  ));
+});
+
+export const postJournalDraft = asyncHandler(async (request, response) => {
+  response.json(successResponse(
+    await accountingService.postJournalDraft(request.params.id, request.user.id, request.branchIds)
+  ));
 });
 
 export const listRecurringJournals = asyncHandler(async (_request, response) => {
@@ -105,19 +121,19 @@ export const processDueRecurringJournals = asyncHandler(async (request, response
 
 export const createOpeningBalance = asyncHandler(async (request, response) => {
   response.status(201).json(successResponse(
-    await accountingService.createOpeningBalance(request.body, request.user.id)
+    await accountingService.createOpeningBalance(request.body, request.user.id, request.branchIds)
   ));
 });
 
 export const createCashTransaction = asyncHandler(async (request, response) => {
   response.status(201).json(successResponse(
-    await accountingService.createCashTransaction(request.body, request.user.id)
+    await accountingService.createCashTransaction(request.body, request.user.id, request.branchIds)
   ));
 });
 
 export const createExpense = asyncHandler(async (request, response) => {
   response.status(201).json(successResponse(
-    await accountingService.createExpense(request.body, request.user.id)
+    await accountingService.createExpense(request.body, request.user.id, request.branchIds)
   ));
 });
 

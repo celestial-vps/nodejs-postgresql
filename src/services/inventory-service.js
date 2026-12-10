@@ -42,7 +42,7 @@ export function createInventoryService({
     return item;
   }
 
-  async function getLocation(locationId, transaction, lock = false) {
+  async function getLocation(locationId, transaction, lock = false, branchIds = null) {
     const location = await InventoryLocation.findByPk(locationId, {
       include: [{ model: InventoryWarehouse, as: 'warehouse' }],
       transaction,
@@ -51,20 +51,49 @@ export function createInventoryService({
     if (!location?.active || !location.warehouse?.active) {
       throw new AppError(404, 'INVENTORY_LOCATION_NOT_FOUND', 'Lokasi gudang tidak ditemukan atau nonaktif');
     }
+    assertBranchAccess(location.warehouse.branchId, branchIds);
     return location;
   }
 
-  async function defaultLocation(transaction, warehouseId) {
+  function assertBranchAccess(branchId, branchIds) {
+    if (Array.isArray(branchIds) && !branchIds.some((id) => String(id).toLowerCase() === String(branchId).toLowerCase())) {
+      throw new AppError(403, 'BRANCH_ACCESS_DENIED', 'Akun tidak memiliki akses ke cabang ini');
+    }
+  }
+
+  async function assertWarehouseAccess(warehouseId, branchIds, transaction) {
+    if (!Array.isArray(branchIds)) return;
+    const warehouse = await InventoryWarehouse.findByPk(warehouseId, { attributes: ['id', 'branchId'], transaction });
+    if (!warehouse) throw new AppError(404, 'WAREHOUSE_NOT_FOUND', 'Gudang tidak ditemukan');
+    assertBranchAccess(warehouse.branchId, branchIds);
+  }
+
+  async function branchLocationIds(branchIds) {
+    if (!Array.isArray(branchIds)) return null;
+    const locations = await InventoryLocation.findAll({
+      attributes: ['id'],
+      include: [{ model: InventoryWarehouse, as: 'warehouse', attributes: [], required: true,
+        where: { branchId: { [Op.in]: branchIds } } }]
+    });
+    return locations.map(({ id }) => id);
+  }
+
+  async function defaultLocation(transaction, warehouseId, branchIds = null) {
     const setting = warehouseId ? null : await InventorySetting.findByPk('default', { transaction });
     const warehouse = warehouseId
       ? await InventoryWarehouse.findByPk(warehouseId, { transaction })
+      : Array.isArray(branchIds)
+      ? await InventoryWarehouse.findOne({ where: { branchId: { [Op.in]: branchIds }, active: true }, order: [['isPosDefault', 'DESC'], ['name', 'ASC']], transaction })
       : setting
       ? await InventoryWarehouse.findByPk(setting.defaultWarehouseId, { transaction })
       : await InventoryWarehouse.findOne({ where: { isPosDefault: true, active: true }, transaction });
     if (warehouseId && !warehouse?.active) {
       throw new AppError(400, 'INVALID_POS_WAREHOUSE', 'Gudang POS yang dipilih tidak aktif atau tidak ditemukan');
     }
-    if (!warehouse?.active) throw new AppError(500, 'INVENTORY_CONFIGURATION_ERROR', 'Gudang POS default tidak tersedia');
+    if (!warehouse?.active) throw new AppError(Array.isArray(branchIds) ? 404 : 500,
+      Array.isArray(branchIds) ? 'WAREHOUSE_NOT_FOUND' : 'INVENTORY_CONFIGURATION_ERROR',
+      Array.isArray(branchIds) ? 'Tidak ada gudang aktif pada cabang akun' : 'Gudang POS default tidak tersedia');
+    assertBranchAccess(warehouse.branchId, branchIds);
     const location = await InventoryLocation.findOne({
       where: { warehouseId: warehouse.id, active: true, locationType: 'storage' },
       order: [['code', 'ASC']],
@@ -381,8 +410,9 @@ export function createInventoryService({
     return { balance, unitCost, value: Math.round(value * 100) / 100, allocations };
   }
 
-  async function listWarehouses() {
+  async function listWarehouses(branchIds = null) {
     return InventoryWarehouse.findAll({
+      ...(Array.isArray(branchIds) ? { where: { branchId: { [Op.in]: branchIds } } } : {}),
       include: [
         { model: StoreBranch, as: 'branch', attributes: ['id', 'code', 'name', 'active'] },
         { model: InventoryLocation, as: 'locations', where: { active: true }, required: false }
@@ -470,8 +500,10 @@ export function createInventoryService({
     return availability;
   }
 
-  async function reorderAlerts({ page = 1, limit = 20, search = '', warehouseId } = {}) {
-    const warehouseFilter = warehouseId ? 'AND w.id = :warehouseId' : '';
+  async function reorderAlerts({ page = 1, limit = 20, search = '', warehouseId } = {}, branchIds = null) {
+    if (Array.isArray(branchIds) && branchIds.length === 0) return { data: [], pagination: { page, limit, total: 0 } };
+    if (warehouseId) await assertWarehouseAccess(warehouseId, branchIds);
+    const warehouseFilter = `${warehouseId ? 'AND w.id = :warehouseId' : ''}${Array.isArray(branchIds) ? ' AND w.branch_id IN (:branchIds)' : ''}`;
     const settingJoin = warehouseId
       ? `LEFT JOIN inventory_reorder_settings rs
            ON rs.warehouse_id = :warehouseId
@@ -489,6 +521,7 @@ export function createInventoryService({
       limit,
       offset: (page - 1) * limit,
       ...(warehouseId ? { warehouseId } : {}),
+      ...(Array.isArray(branchIds) ? { branchIds } : {}),
       ...(search ? { search: `%${search.replace(/[\\%_]/g, '\\$&')}%` } : {})
     };
     const rows = await db.query(
@@ -553,9 +586,12 @@ export function createInventoryService({
     limit = 20,
     search = '',
     warehouseId,
+    branchIds = null,
     deadStockDays = 90
   }) {
-    const warehouseFilter = warehouseId ? 'AND w.id = :warehouseId' : '';
+    if (Array.isArray(branchIds) && branchIds.length === 0) return { from, to, summary: { totalItems: 0, totalValue: '0.00', totalCostOfGoodsSold: '0.00', averageInventoryValue: '0.00', inventoryTurnoverRatio: 0, deadStockValue: '0.00', deadStockItems: 0 }, data: [], pagination: { page, limit, total: 0 } };
+    if (warehouseId) await assertWarehouseAccess(warehouseId, branchIds);
+    const warehouseFilter = `${warehouseId ? 'AND w.id = :warehouseId' : ''}${Array.isArray(branchIds) ? ' AND w.branch_id IN (:branchIds)' : ''}`;
     const searchFilter = search
       ? 'AND (COALESCE(p.name, rm.name) ILIKE :search OR COALESCE(p.sku, rm.sku) ILIKE :search)'
       : '';
@@ -661,6 +697,7 @@ export function createInventoryService({
           limit,
           offset: (page - 1) * limit,
           ...(warehouseId ? { warehouseId } : {}),
+          ...(Array.isArray(branchIds) ? { branchIds } : {}),
           ...(search ? { search: `%${search.replace(/[\\%_]/g, '\\$&')}%` } : {})
         },
         type: QueryTypes.SELECT
@@ -714,19 +751,22 @@ export function createInventoryService({
     };
   }
 
-  async function getOperationsMetrics() {
+  async function getOperationsMetrics(branchIds = null) {
+    if (Array.isArray(branchIds) && branchIds.length === 0) return { pendingApprovals: 0, draftStocktakes: 0, expiredLots: 0, expiringLots: 0, inventoryValue: '0.00', measuredAt: new Date() };
     const [metrics] = await db.query(
       `SELECT
-         (SELECT COUNT(*) FROM inventory_approvals WHERE status = 'pending')::integer AS "pendingApprovals",
-         (SELECT COUNT(*) FROM inventory_stocktakes WHERE status = 'draft')::integer AS "draftStocktakes",
-         (SELECT COUNT(*) FROM inventory_lots
-           WHERE on_hand > 0 AND expiry_date < CURRENT_DATE)::integer AS "expiredLots",
-         (SELECT COUNT(*) FROM inventory_lots
-           WHERE on_hand > 0 AND expiry_date >= CURRENT_DATE
-             AND expiry_date < CURRENT_DATE + INTERVAL '30 days')::integer AS "expiringLots",
-         COALESCE((SELECT SUM(on_hand * average_cost) FROM inventory_balances), 0)::numeric AS "inventoryValue",
+         (SELECT COUNT(*) FROM inventory_approvals a WHERE a.status = 'pending' AND (:branchIds::uuid[] IS NULL OR a.branch_id = ANY(:branchIds::uuid[])))::integer AS "pendingApprovals",
+         (SELECT COUNT(*) FROM inventory_stocktakes st JOIN inventory_locations sl ON sl.id = st.location_id JOIN inventory_warehouses sw ON sw.id = sl.warehouse_id WHERE st.status = 'draft' AND (:branchIds::uuid[] IS NULL OR sw.branch_id = ANY(:branchIds::uuid[])))::integer AS "draftStocktakes",
+         (SELECT COUNT(*) FROM inventory_lots lot
+           JOIN inventory_locations ll ON ll.id = lot.location_id JOIN inventory_warehouses lw ON lw.id = ll.warehouse_id
+           WHERE lot.on_hand > 0 AND lot.expiry_date < CURRENT_DATE AND (:branchIds::uuid[] IS NULL OR lw.branch_id = ANY(:branchIds::uuid[])))::integer AS "expiredLots",
+         (SELECT COUNT(*) FROM inventory_lots lot
+           JOIN inventory_locations ll ON ll.id = lot.location_id JOIN inventory_warehouses lw ON lw.id = ll.warehouse_id
+           WHERE lot.on_hand > 0 AND lot.expiry_date >= CURRENT_DATE
+             AND lot.expiry_date < CURRENT_DATE + INTERVAL '30 days' AND (:branchIds::uuid[] IS NULL OR lw.branch_id = ANY(:branchIds::uuid[])))::integer AS "expiringLots",
+         COALESCE((SELECT SUM(b.on_hand * b.average_cost) FROM inventory_balances b JOIN inventory_locations bl ON bl.id = b.location_id JOIN inventory_warehouses bw ON bw.id = bl.warehouse_id WHERE (:branchIds::uuid[] IS NULL OR bw.branch_id = ANY(:branchIds::uuid[]))), 0)::numeric AS "inventoryValue",
          NOW() AS "measuredAt"`,
-      { type: QueryTypes.SELECT }
+      { replacements: { branchIds: Array.isArray(branchIds) ? branchIds : null }, type: QueryTypes.SELECT }
     );
     return {
       pendingApprovals: Number(metrics.pendingApprovals),
@@ -743,8 +783,8 @@ export function createInventoryService({
       return (await defaultLocation(transaction)).location;
     },
 
-    async listWarehouses() {
-      return listWarehouses();
+    async listWarehouses(branchIds = null) {
+      return listWarehouses(branchIds);
     },
 
     async listPosWarehouses(user) {
@@ -756,19 +796,20 @@ export function createInventoryService({
       return posAvailability(warehouseId, productIds);
     },
 
-    async listReorderAlerts(query) {
-      return reorderAlerts(query);
+    async listReorderAlerts(query, branchIds = null) {
+      return reorderAlerts(query, branchIds);
     },
 
-    async reportInventory(query) {
-      return reportInventory(query);
+    async reportInventory(query, branchIds = null) {
+      return reportInventory({ ...query, branchIds });
     },
 
-    async getOperationsMetrics() {
-      return getOperationsMetrics();
+    async getOperationsMetrics(branchIds = null) {
+      return getOperationsMetrics(branchIds);
     },
 
-    async getReorderSetting({ warehouseId, itemType, itemId }) {
+    async getReorderSetting({ warehouseId, itemType, itemId }, branchIds = null) {
+      await assertWarehouseAccess(warehouseId, branchIds);
       const Model = itemType === 'product' ? Product : RawMaterial;
       const item = await Model.findByPk(itemId);
       if (!item || !item.active) throw new AppError(404, 'INVENTORY_ITEM_NOT_FOUND', 'Barang tidak ditemukan atau nonaktif');
@@ -790,8 +831,9 @@ export function createInventoryService({
       };
     },
 
-    async saveReorderSetting(input) {
+    async saveReorderSetting(input, branchIds = null) {
       return db.transaction(async (transaction) => {
+        await assertWarehouseAccess(input.warehouseId, branchIds, transaction);
         const warehouse = await InventoryWarehouse.findByPk(input.warehouseId, {
           transaction,
           lock: transaction.LOCK.UPDATE
@@ -834,8 +876,12 @@ export function createInventoryService({
       });
     },
 
-    async createWarehouse(input) {
+    async createWarehouse(input, branchIds = null) {
       return db.transaction(async (transaction) => {
+        if (Array.isArray(branchIds) && !input.branchId && branchIds.length === 1) input.branchId = branchIds[0];
+        if (Array.isArray(branchIds) && (!input.branchId || !branchIds.some((id) => String(id).toLowerCase() === String(input.branchId).toLowerCase()))) {
+          throw new AppError(403, 'BRANCH_ACCESS_DENIED', 'Pilih cabang yang ditugaskan ke akun');
+        }
         const branch = input.branchId
           ? await StoreBranch.findOne({
               where: { id: input.branchId, active: true },
@@ -869,8 +915,9 @@ export function createInventoryService({
       });
     },
 
-    async setDefaultWarehouse(warehouseId) {
+    async setDefaultWarehouse(warehouseId, branchIds = null) {
       return db.transaction(async (transaction) => {
+        await assertWarehouseAccess(warehouseId, branchIds, transaction);
         const warehouse = await InventoryWarehouse.findByPk(warehouseId, { transaction, lock: transaction.LOCK.UPDATE });
         if (!warehouse?.active) throw new AppError(404, 'WAREHOUSE_NOT_FOUND', 'Gudang aktif tidak ditemukan');
         const location = await InventoryLocation.findOne({
@@ -890,16 +937,20 @@ export function createInventoryService({
       });
     },
 
-    async createLocation(warehouseId, input) {
+    async createLocation(warehouseId, input, branchIds = null) {
+      await assertWarehouseAccess(warehouseId, branchIds);
       const warehouse = await InventoryWarehouse.findByPk(warehouseId);
       if (!warehouse?.active) throw new AppError(404, 'WAREHOUSE_NOT_FOUND', 'Gudang aktif tidak ditemukan');
       return InventoryLocation.create({ warehouseId, ...input });
     },
 
-    async listBalances({ locationId, search = '', page = 1, limit = 20 } = {}) {
+    async listBalances({ locationId, search = '', page = 1, limit = 20 } = {}, branchIds = null) {
+      if (locationId) await getLocation(locationId, null, false, branchIds);
+      const locationIds = await branchLocationIds(branchIds);
+      if (locationIds && !locationIds.length) return { data: [], pagination: { page, limit, total: 0 } };
       const escaped = search.replace(/[\\%_]/g, '\\$&');
       const where = {
-        ...(locationId ? { locationId } : {}),
+        ...(locationId ? { locationId } : locationIds ? { locationId: { [Op.in]: locationIds } } : {}),
         ...(search ? {
           [Op.or]: [
             { '$product.sku$': { [Op.iLike]: `%${escaped}%` } },
@@ -943,10 +994,13 @@ export function createInventoryService({
       return { data, pagination: { page, limit, total: result.count } };
     },
 
-    async listMovements({ page = 1, limit = 20, itemId, locationId } = {}) {
+    async listMovements({ page = 1, limit = 20, itemId, locationId } = {}, branchIds = null) {
+      if (locationId) await getLocation(locationId, null, false, branchIds);
+      const locationIds = await branchLocationIds(branchIds);
+      if (locationIds && !locationIds.length) return { data: [], pagination: { page, limit, total: 0 } };
       const where = {
         ...(itemId ? { [Op.or]: [{ productId: itemId }, { rawMaterialId: itemId }] } : {}),
-        ...(locationId ? { locationId } : {})
+        ...(locationId ? { locationId } : locationIds ? { locationId: { [Op.in]: locationIds } } : {})
       };
       const result = await InventoryMovement.findAndCountAll({
         where,
@@ -964,11 +1018,13 @@ export function createInventoryService({
       return { data: result.rows, pagination: { page, limit, total: result.count } };
     },
 
-    async listExpiringLots({ days = 30, page = 1, limit = 20 } = {}) {
+    async listExpiringLots({ days = 30, page = 1, limit = 20 } = {}, branchIds = null) {
+      const locationIds = await branchLocationIds(branchIds);
+      if (locationIds && !locationIds.length) return { data: [], pagination: { page, limit, total: 0 } };
       const today = new Date();
       const to = new Date(today.getTime() + days * 86400000).toISOString().slice(0, 10);
       const result = await InventoryLot.findAndCountAll({
-        where: { expiryDate: { [Op.ne]: null, [Op.lte]: to }, onHand: { [Op.gt]: 0 } },
+        where: { expiryDate: { [Op.ne]: null, [Op.lte]: to }, onHand: { [Op.gt]: 0 }, ...(locationIds ? { locationId: { [Op.in]: locationIds } } : {}) },
         include: [
           { model: Product, as: 'product', attributes: ['name', 'sku'], required: false },
           { model: RawMaterial, as: 'rawMaterial', attributes: ['name', 'sku'], required: false },
@@ -982,11 +1038,11 @@ export function createInventoryService({
       return { data: result.rows, pagination: { page, limit, total: result.count } };
     },
 
-    async receive(input, actorId, existingTransaction) {
+    async receive(input, actorId, existingTransaction, branchIds = null) {
       const receiveInTransaction = async (transaction) => {
         const location = input.locationId
-          ? await getLocation(input.locationId, transaction)
-          : (await defaultLocation(transaction)).location;
+          ? await getLocation(input.locationId, transaction, false, branchIds)
+          : (await defaultLocation(transaction, null, branchIds)).location;
         const event = await createEvent({
           eventType: input.eventType ?? 'receipt',
           reference: input.reference,
@@ -1004,10 +1060,10 @@ export function createInventoryService({
       return existingTransaction ? receiveInTransaction(existingTransaction) : db.transaction(receiveInTransaction);
     },
 
-    async writeOff(input, actorId, transaction) {
+    async writeOff(input, actorId, transaction, branchIds = null) {
       const location = input.locationId
-        ? await getLocation(input.locationId, transaction)
-        : (await defaultLocation(transaction)).location;
+        ? await getLocation(input.locationId, transaction, false, branchIds)
+        : (await defaultLocation(transaction, null, branchIds)).location;
       const event = await createEvent({
         eventType: 'writeoff',
         reference: input.reference,
@@ -1025,14 +1081,15 @@ export function createInventoryService({
       }, event, transaction);
       return {
         eventId: event.id,
+        locationId: location.id,
         unitCost: result.unitCost.toFixed(2),
         totalCost: result.value.toFixed(2)
       };
     },
 
-    async adjust(input, actorId, existingTransaction) {
+    async adjust(input, actorId, existingTransaction, branchIds = null) {
       const adjustInTransaction = async (transaction) => {
-        const location = await getLocation(input.locationId, transaction);
+        const location = await getLocation(input.locationId, transaction, false, branchIds);
         const event = await createEvent({
           eventType: 'adjustment',
           reference: input.reference,
@@ -1060,9 +1117,9 @@ export function createInventoryService({
       return existingTransaction ? adjustInTransaction(existingTransaction) : db.transaction(adjustInTransaction);
     },
 
-    async adjustAtDefault(input, actorId, existingTransaction) {
+    async adjustAtDefault(input, actorId, existingTransaction, branchIds = null) {
       const adjustInTransaction = async (transaction) => {
-        const { location } = await defaultLocation(transaction);
+        const { location } = await defaultLocation(transaction, null, branchIds);
         const event = await createEvent({
           eventType: 'adjustment',
           reference: input.reference,
@@ -1101,11 +1158,11 @@ export function createInventoryService({
       return existingTransaction ? adjustInTransaction(existingTransaction) : db.transaction(adjustInTransaction);
     },
 
-    async transfer(input, actorId, existingTransaction) {
+    async transfer(input, actorId, existingTransaction, branchIds = null) {
       const transferInTransaction = async (transaction) => {
         if (input.fromLocationId === input.toLocationId) throw new AppError(400, 'INVALID_TRANSFER', 'Lokasi asal dan tujuan harus berbeda');
-        const from = await getLocation(input.fromLocationId, transaction);
-        const to = await getLocation(input.toLocationId, transaction);
+        const from = await getLocation(input.fromLocationId, transaction, false, branchIds);
+        const to = await getLocation(input.toLocationId, transaction, false, branchIds);
         if (from.locationType === 'quarantine' && !input.allowQuarantine) {
           throw new AppError(409, 'QUARANTINE_TRANSFER_REQUIRES_QC', 'Stok karantina hanya dapat dipindahkan setelah keputusan QC');
         }
@@ -1148,15 +1205,18 @@ export function createInventoryService({
       });
     },
 
-    async listSerials(itemType, itemId, locationId) {
+    async listSerials(itemType, itemId, locationId, branchIds = null) {
       await getItem(itemType, itemId);
+      if (locationId) await getLocation(locationId, null, false, branchIds);
+      const locationIds = await branchLocationIds(branchIds);
+      if (locationIds && !locationIds.length) return [];
       return InventorySerial.findAll({
-        where: { ...keyFor(itemType, itemId), ...(locationId ? { locationId } : {}), status: 'available' },
+        where: { ...keyFor(itemType, itemId), ...(locationId ? { locationId } : locationIds ? { locationId: { [Op.in]: locationIds } } : {}), status: 'available' },
         order: [['serialNumber', 'ASC']]
       });
     },
 
-    async createStocktake(input, actorId) {
+    async createStocktake(input, actorId, branchIds = null) {
       return db.transaction(async (transaction) => {
         const idempotency = await beginInventoryOperation(
           db,
@@ -1173,7 +1233,7 @@ export function createInventoryService({
           if (!previous) throw new AppError(409, 'IDEMPOTENT_OPERATION_RESULT_MISSING', 'Hasil stock opname terdahulu tidak ditemukan');
           return previous;
         }
-        const location = await getLocation(input.locationId, transaction);
+        const location = await getLocation(input.locationId, transaction, false, branchIds);
         let cycleCountTask = null;
         if (input.cycleCountTaskId) {
           cycleCountTask = await InventoryCycleCountTask.findByPk(input.cycleCountTaskId, {
@@ -1243,9 +1303,12 @@ export function createInventoryService({
       });
     },
 
-    async listStocktakes({ page = 1, limit = 20, locationId } = {}) {
+    async listStocktakes({ page = 1, limit = 20, locationId } = {}, branchIds = null) {
+      if (locationId) await getLocation(locationId, null, false, branchIds);
+      const locationIds = await branchLocationIds(branchIds);
+      if (locationIds && !locationIds.length) return { data: [], pagination: { page, limit, total: 0 } };
       const result = await InventoryStocktake.findAndCountAll({
-        where: locationId ? { locationId } : {},
+        where: locationId ? { locationId } : locationIds ? { locationId: { [Op.in]: locationIds } } : {},
         include: [
           { model: InventoryLocation, as: 'location', attributes: ['name', 'code'] },
           { model: InventoryStocktakeLine, as: 'lines' }

@@ -107,7 +107,7 @@ export function createInventoryWorkflowService({
 } = {}) {
   const orderIncludes = [
     { model: models.Vendor, as: 'vendor', attributes: ['id', 'name'] },
-    { model: models.InventoryWarehouse, as: 'warehouse', attributes: ['id', 'code', 'name'] },
+    { model: models.InventoryWarehouse, as: 'warehouse', attributes: ['id', 'code', 'name', 'branchId'] },
     {
       model: models.PurchaseOrderLine,
       as: 'items',
@@ -131,7 +131,7 @@ export function createInventoryWorkflowService({
     as: 'sale',
     include: [
       { model: models.SaleItem, as: 'items' },
-      { model: models.Customer, as: 'customer', attributes: ['id', 'name'], required: false }
+      { model: models.Customer, as: 'customer', attributes: ['id', 'name', 'phone'], required: false }
     ]
   }, ...(models.FulfillmentShipment ? [{
     model: models.FulfillmentShipment,
@@ -163,11 +163,36 @@ export function createInventoryWorkflowService({
     return totals;
   }
 
-  async function loadPurchaseOrder(id, transaction) {
-    return models.PurchaseOrder.findByPk(id, {
+  function assertBranchAccess(branchId, branchIds) {
+    if (Array.isArray(branchIds) && !branchIds.some((id) => String(id).toLowerCase() === String(branchId).toLowerCase())) {
+      throw new AppError(403, 'BRANCH_ACCESS_DENIED', 'Akun tidak memiliki akses ke cabang ini');
+    }
+  }
+
+  async function warehouseIdsForBranches(branchIds) {
+    if (!Array.isArray(branchIds)) return null;
+    if (!branchIds.length) return [];
+    const warehouses = await models.InventoryWarehouse.findAll({ where: { branchId: { [Op.in]: branchIds } }, attributes: ['id'] });
+    return warehouses.map((warehouse) => warehouse.id);
+  }
+
+  async function assertSaleBranchAccess(saleId, branchIds, transaction) {
+    const sale = await models.Sale.findByPk(saleId, {
+      include: [{ model: models.InventoryWarehouse, as: 'warehouse', attributes: ['id', 'branchId'], required: false }],
+      transaction
+    });
+    if (!sale) throw new AppError(404, 'FULFILLMENT_SALE_NOT_FOUND', 'Transaksi tidak ditemukan');
+    assertBranchAccess(sale.warehouse?.branchId, branchIds);
+    return sale;
+  }
+
+  async function loadPurchaseOrder(id, transaction, branchIds = null) {
+    const order = await models.PurchaseOrder.findByPk(id, {
       include: orderIncludes,
       transaction
     });
+    if (order) assertBranchAccess(order.warehouse?.branchId, branchIds);
+    return order;
   }
 
   async function validateSupplierReturnItems(items, transaction) {
@@ -230,10 +255,13 @@ export function createInventoryWorkflowService({
   }
 
   return {
-    async listPurchaseOrders({ page = 1, limit = 20, status = 'all' } = {}) {
+    async listPurchaseOrders({ page = 1, limit = 20, status = 'all' } = {}, branchIds = null) {
+      if (Array.isArray(branchIds) && !branchIds.length) return { data: [], pagination: { page, limit, total: 0 } };
       const result = await models.PurchaseOrder.findAndCountAll({
         where: status === 'all' ? {} : { status },
-        include: orderIncludes,
+        include: orderIncludes.map((include) => include.as === 'warehouse' && Array.isArray(branchIds)
+          ? { ...include, where: { branchId: { [Op.in]: branchIds } }, required: true }
+          : include),
         order: [['orderDate', 'DESC'], ['createdAt', 'DESC']],
         limit,
         offset: (page - 1) * limit,
@@ -245,12 +273,14 @@ export function createInventoryWorkflowService({
       };
     },
 
-    async getPurchasePriceVariance({ from, to, vendorId = null, page = 1, limit = 50 }) {
-      const replacements = { from, to, vendorId, limit, offset: (page - 1) * limit };
+    async getPurchasePriceVariance({ from, to, vendorId = null, page = 1, limit = 50 }, branchIds = null) {
+      if (Array.isArray(branchIds) && !branchIds.length) return { from, to, summary: { lineCount: 0, receivedQuantity: 0, purchaseOrderTotal: 0, invoiceTotal: 0, varianceTotal: 0 }, data: [], pagination: { page, limit, total: 0 } };
+      const replacements = { from, to, vendorId, limit, offset: (page - 1) * limit, branchIds: Array.isArray(branchIds) ? branchIds : null };
       const filter = `
         r.received_date >= :from
         AND r.received_date <= :to
         AND (:vendorId IS NULL OR po.vendor_id = :vendorId)
+        AND (:branchIds::uuid[] IS NULL OR w.branch_id = ANY(:branchIds::uuid[]))
       `;
       const [data, [summary]] = await Promise.all([
         db.query(`
@@ -274,6 +304,7 @@ export function createInventoryWorkflowService({
             END AS "variancePercent"
           FROM purchase_order_receipts r
           JOIN purchase_orders po ON po.id = r.purchase_order_id
+          JOIN inventory_warehouses w ON w.id = po.warehouse_id
           JOIN vendors v ON v.id = po.vendor_id
           JOIN purchase_order_receipt_lines rl ON rl.receipt_id = r.id
           JOIN purchase_order_lines pol ON pol.id = rl.purchase_order_line_id
@@ -292,6 +323,7 @@ export function createInventoryWorkflowService({
             COALESCE(SUM(rl.quantity * (rl.base_unit_cost - pol.unit_cost)), 0)::numeric(16, 2)::text AS "varianceTotal"
           FROM purchase_order_receipts r
           JOIN purchase_orders po ON po.id = r.purchase_order_id
+          JOIN inventory_warehouses w ON w.id = po.warehouse_id
           JOIN purchase_order_receipt_lines rl ON rl.receipt_id = r.id
           JOIN purchase_order_lines pol ON pol.id = rl.purchase_order_line_id
           WHERE ${filter}
@@ -320,7 +352,7 @@ export function createInventoryWorkflowService({
       };
     },
 
-    async createPurchaseOrder(input, actorId) {
+    async createPurchaseOrder(input, actorId, branchIds = null) {
       return db.transaction(async (transaction) => {
         const [vendor, warehouse] = await Promise.all([
           models.Vendor.findByPk(input.vendorId, { transaction, lock: transaction.LOCK.UPDATE }),
@@ -328,6 +360,7 @@ export function createInventoryWorkflowService({
         ]);
         if (!vendor?.active) throw new AppError(400, 'INVALID_VENDOR', 'Vendor tidak ditemukan atau nonaktif');
         if (!warehouse?.active) throw new AppError(400, 'INVALID_WAREHOUSE', 'Gudang tidak ditemukan atau nonaktif');
+        assertBranchAccess(warehouse.branchId, branchIds);
         const orderDate = input.orderDate ?? today();
         const contract = models.SupplierContract
           ? await models.SupplierContract.findOne({
@@ -389,24 +422,25 @@ export function createInventoryWorkflowService({
           receivedQuantity: '0.000',
           unitCost: Number(line.unitCost).toFixed(2)
         })), { transaction });
-        return asPlain(await loadPurchaseOrder(order.id, transaction));
+        return asPlain(await loadPurchaseOrder(order.id, transaction, branchIds));
       });
     },
 
-    async orderPurchaseOrder(id) {
+    async orderPurchaseOrder(id, branchIds = null) {
       return db.transaction(async (transaction) => {
         const order = await models.PurchaseOrder.findByPk(id, {
           transaction,
           lock: transaction.LOCK.UPDATE
         });
         if (!order) throw new AppError(404, 'PURCHASE_ORDER_NOT_FOUND', 'Purchase order tidak ditemukan');
+        await loadPurchaseOrder(id, transaction, branchIds);
         if (order.status !== 'draft') throw new AppError(409, 'PURCHASE_ORDER_INVALID_STATE', 'Hanya PO draft yang dapat dipesan');
         await order.update({ status: 'ordered' }, { transaction });
-        return asPlain(await loadPurchaseOrder(id, transaction));
+        return asPlain(await loadPurchaseOrder(id, transaction, branchIds));
       });
     },
 
-    async cancelPurchaseOrder(id) {
+    async cancelPurchaseOrder(id, branchIds = null) {
       return db.transaction(async (transaction) => {
         const order = await models.PurchaseOrder.findByPk(id, {
           include: [{ model: models.PurchaseOrderLine, as: 'items' }],
@@ -414,16 +448,17 @@ export function createInventoryWorkflowService({
           lock: transaction.LOCK.UPDATE
         });
         if (!order) throw new AppError(404, 'PURCHASE_ORDER_NOT_FOUND', 'Purchase order tidak ditemukan');
+        await loadPurchaseOrder(id, transaction, branchIds);
         if (!['draft', 'ordered'].includes(order.status) ||
             order.items.some((line) => Number(line.receivedQuantity) > 0)) {
           throw new AppError(409, 'PURCHASE_ORDER_INVALID_STATE', 'PO dengan penerimaan tidak dapat dibatalkan');
         }
         await order.update({ status: 'cancelled' }, { transaction });
-        return asPlain(await loadPurchaseOrder(id, transaction));
+        return asPlain(await loadPurchaseOrder(id, transaction, branchIds));
       });
     },
 
-    async receivePurchaseOrder(id, input, actorId) {
+    async receivePurchaseOrder(id, input, actorId, branchIds = null) {
       return db.transaction(async (transaction) => {
         const { idempotencyKey, ...requestPayload } = input;
         const idempotency = await beginInventoryOperation(
@@ -443,7 +478,7 @@ export function createInventoryWorkflowService({
           return {
             receipt: asPlain(receipt),
             inspection: asPlain(inspection),
-            order: asPlain(await loadPurchaseOrder(id, transaction))
+            order: asPlain(await loadPurchaseOrder(id, transaction, branchIds))
           };
         }
         const order = await models.PurchaseOrder.findByPk(id, {
@@ -452,6 +487,7 @@ export function createInventoryWorkflowService({
           lock: transaction.LOCK.UPDATE
         });
         if (!order) throw new AppError(404, 'PURCHASE_ORDER_NOT_FOUND', 'Purchase order tidak ditemukan');
+        assertBranchAccess(order.warehouseId ? (await models.InventoryWarehouse.findByPk(order.warehouseId, { transaction }))?.branchId : null, branchIds);
         if (!['ordered', 'partially_received'].includes(order.status)) {
           throw new AppError(409, 'PURCHASE_ORDER_NOT_RECEIVABLE', 'PO harus berstatus dipesan dan belum selesai');
         }
@@ -542,6 +578,7 @@ export function createInventoryWorkflowService({
           receivedDate: input.receivedDate ?? today(),
           landedCostAmount,
           landedCostBasis: 'value',
+          evidenceUrls: input.evidenceUrls ?? [],
           notes: input.notes ?? null,
           receivedBy: actorId
         }, { transaction });
@@ -597,14 +634,15 @@ export function createInventoryWorkflowService({
         return {
           receipt: asPlain(receipt),
           inspection: asPlain(inspection),
-          order: asPlain(await loadPurchaseOrder(order.id, transaction))
+          order: asPlain(await loadPurchaseOrder(order.id, transaction, branchIds))
         };
       });
     },
 
-    async listQualityInspections({ page = 1, limit = 20, status = 'all' } = {}) {
+    async listQualityInspections({ page = 1, limit = 20, status = 'all' } = {}, branchIds = null) {
+      if (Array.isArray(branchIds) && !branchIds.length) return { data: [], pagination: { page, limit, total: 0 } };
       const result = await models.InventoryQualityInspection.findAndCountAll({
-        where: status === 'all' ? {} : { status },
+        where: { ...(status === 'all' ? {} : { status }), ...(Array.isArray(branchIds) ? { warehouseId: { [Op.in]: await warehouseIdsForBranches(branchIds) } } : {}) },
         include: [
           { model: models.PurchaseOrderReceipt, as: 'receipt', include: [{ model: models.PurchaseOrder, as: 'purchaseOrder', include: [{ model: models.Vendor, as: 'vendor', attributes: ['id', 'name'] }] }] },
           {
@@ -624,7 +662,7 @@ export function createInventoryWorkflowService({
       return { data: result.rows.map(asPlain), pagination: { page, limit, total: result.count } };
     },
 
-    async decideQualityInspectionLine(id, status, decisionNote, actorId) {
+    async decideQualityInspectionLine(id, status, decisionNote, actorId, branchIds = null) {
       return db.transaction(async (transaction) => {
         const line = await models.InventoryQualityInspectionLine.findByPk(id, {
           include: [{ model: models.InventoryQualityInspection, as: 'inspection' }],
@@ -636,7 +674,11 @@ export function createInventoryWorkflowService({
           transaction,
           lock: transaction.LOCK.UPDATE
         });
-        if (!inspection || inspection.status !== 'pending' || line.status !== 'pending') {
+        if (!inspection) {
+          throw new AppError(409, 'QUALITY_INSPECTION_INVALID_STATE', 'Baris inspeksi QC tidak lagi menunggu keputusan');
+        }
+        assertBranchAccess((await models.InventoryWarehouse.findByPk(inspection.warehouseId, { transaction }))?.branchId, branchIds);
+        if (inspection.status !== 'pending' || line.status !== 'pending') {
           throw new AppError(409, 'QUALITY_INSPECTION_INVALID_STATE', 'Baris inspeksi QC tidak lagi menunggu keputusan');
         }
         if (status === 'rejected' && (!decisionNote || decisionNote.trim().length < 3)) {
@@ -691,9 +733,9 @@ export function createInventoryWorkflowService({
       });
     },
 
-    async listSupplierReturns({ page = 1, limit = 20, status = 'all' } = {}) {
+    async listSupplierReturns({ page = 1, limit = 20, status = 'all' } = {}, branchIds = null) {
       const result = await models.SupplierReturn.findAndCountAll({
-        where: status === 'all' ? {} : { status },
+        where: { ...(status === 'all' ? {} : { status }), ...(Array.isArray(branchIds) ? { branchId: { [Op.in]: branchIds } } : {}) },
         include: [
           { model: models.Vendor, as: 'vendor', attributes: ['id', 'name'] },
           {
@@ -713,13 +755,17 @@ export function createInventoryWorkflowService({
       return { data: result.rows.map(asPlain), pagination: { page, limit, total: result.count } };
     },
 
-    async createSupplierReturn(input, actorId) {
+    async createSupplierReturn(input, actorId, branchIds = null) {
       return db.transaction(async (transaction) => {
+        const branchId = input.branchId ?? (Array.isArray(branchIds) && branchIds.length === 1 ? branchIds[0] : null);
+        if (!branchId) throw new AppError(400, 'SUPPLIER_RETURN_BRANCH_REQUIRED', 'Pilih cabang untuk retur supplier');
+        assertBranchAccess(branchId, branchIds);
         const vendor = await models.Vendor.findByPk(input.vendorId, { transaction, lock: transaction.LOCK.UPDATE });
         if (!vendor?.active) throw new AppError(400, 'INVALID_VENDOR', 'Vendor tidak ditemukan atau nonaktif');
         await validateSupplierReturnItems(input.items, transaction);
         const record = await models.SupplierReturn.create({
           id: idGenerator(),
+          branchId,
           vendorId: vendor.id,
           status: 'draft',
           supplierReference: input.supplierReference ?? null,
@@ -753,13 +799,15 @@ export function createInventoryWorkflowService({
       });
     },
 
-    async transitionSupplierReturn(id, status, resolutionNote) {
+    async transitionSupplierReturn(id, status, resolutionNote, branchIds = null) {
       return db.transaction(async (transaction) => {
         const record = await models.SupplierReturn.findByPk(id, {
           transaction,
           lock: transaction.LOCK.UPDATE
         });
         if (!record) throw new AppError(404, 'SUPPLIER_RETURN_NOT_FOUND', 'Retur supplier tidak ditemukan');
+        if (Array.isArray(branchIds) && !record.branchId) throw new AppError(404, 'SUPPLIER_RETURN_NOT_FOUND', 'Retur supplier tidak ditemukan');
+        assertBranchAccess(record.branchId, branchIds);
         const allowed = {
           draft: ['submitted', 'cancelled'],
           submitted: ['shipped', 'cancelled'],
@@ -787,10 +835,10 @@ export function createInventoryWorkflowService({
       });
     },
 
-    async listCycleCountSchedules({ page = 1, limit = 20 } = {}) {
+    async listCycleCountSchedules({ page = 1, limit = 20 } = {}, branchIds = null) {
       const result = await models.InventoryCycleCountSchedule.findAndCountAll({
         include: [
-          { model: models.InventoryLocation, as: 'location', attributes: ['id', 'code', 'name', 'warehouseId'] },
+          { model: models.InventoryLocation, as: 'location', attributes: ['id', 'code', 'name', 'warehouseId'], ...(Array.isArray(branchIds) ? { required: true, include: [{ model: models.InventoryWarehouse, as: 'warehouse', attributes: [], required: true, where: { branchId: { [Op.in]: branchIds } } }] } : {}) },
           { model: models.InventoryCycleCountTask, as: 'tasks', where: { status: { [Op.in]: ['due', 'in_progress'] } }, required: false }
         ],
         order: [['nextDueDate', 'ASC'], ['name', 'ASC']],
@@ -801,13 +849,14 @@ export function createInventoryWorkflowService({
       return { data: result.rows.map(asPlain), pagination: { page, limit, total: result.count } };
     },
 
-    async createCycleCountSchedule(input, actorId) {
+    async createCycleCountSchedule(input, actorId, branchIds = null) {
       const location = await models.InventoryLocation.findByPk(input.locationId, {
         include: [{ model: models.InventoryWarehouse, as: 'warehouse' }]
       });
       if (!location?.active || !location.warehouse?.active) {
         throw new AppError(404, 'INVENTORY_LOCATION_NOT_FOUND', 'Lokasi aktif tidak ditemukan');
       }
+      assertBranchAccess(location.warehouse.branchId, branchIds);
       return asPlain(await models.InventoryCycleCountSchedule.create({
         id: idGenerator(),
         locationId: location.id,
@@ -819,14 +868,15 @@ export function createInventoryWorkflowService({
       }));
     },
 
-    async setCycleCountScheduleActive(id, active) {
+    async setCycleCountScheduleActive(id, active, branchIds = null) {
       const schedule = await models.InventoryCycleCountSchedule.findByPk(id);
       if (!schedule) throw new AppError(404, 'CYCLE_COUNT_SCHEDULE_NOT_FOUND', 'Jadwal cycle count tidak ditemukan');
+      assertBranchAccess((await models.InventoryLocation.findByPk(schedule.locationId, { include: [{ model: models.InventoryWarehouse, as: 'warehouse' }] }))?.warehouse?.branchId, branchIds);
       await schedule.update({ active });
       return asPlain(schedule);
     },
 
-    async generateCycleCountTask(id) {
+    async generateCycleCountTask(id, branchIds = null) {
       return db.transaction(async (transaction) => {
         const schedule = await models.InventoryCycleCountSchedule.findByPk(id, {
           transaction,
@@ -843,6 +893,7 @@ export function createInventoryWorkflowService({
         if (!location?.active || !location.warehouse?.active) {
           throw new AppError(409, 'INVENTORY_LOCATION_NOT_FOUND', 'Lokasi jadwal cycle count tidak aktif');
         }
+        assertBranchAccess(location.warehouse.branchId, branchIds);
         const risk = await cycleCountRisk(location.id, transaction);
         const task = await models.InventoryCycleCountTask.create({
           id: idGenerator(),
@@ -858,12 +909,12 @@ export function createInventoryWorkflowService({
       });
     },
 
-    async listCycleCountTasks({ page = 1, limit = 20, status = 'all' } = {}) {
+    async listCycleCountTasks({ page = 1, limit = 20, status = 'all' } = {}, branchIds = null) {
       const result = await models.InventoryCycleCountTask.findAndCountAll({
         where: status === 'all' ? {} : { status },
         include: [
           { model: models.InventoryCycleCountSchedule, as: 'schedule', attributes: ['id', 'name', 'frequencyDays'] },
-          { model: models.InventoryLocation, as: 'location', attributes: ['id', 'code', 'name', 'warehouseId'] },
+          { model: models.InventoryLocation, as: 'location', attributes: ['id', 'code', 'name', 'warehouseId'], ...(Array.isArray(branchIds) ? { required: true, include: [{ model: models.InventoryWarehouse, as: 'warehouse', attributes: [], required: true, where: { branchId: { [Op.in]: branchIds } } }] } : {}) },
           { model: models.InventoryStocktake, as: 'stocktake', attributes: ['id', 'status', 'countDate'], required: false }
         ],
         order: [['riskScore', 'DESC'], ['dueDate', 'ASC'], ['createdAt', 'DESC']],
@@ -874,21 +925,25 @@ export function createInventoryWorkflowService({
       return { data: result.rows.map(asPlain), pagination: { page, limit, total: result.count } };
     },
 
-    async startCycleCountTask(id) {
+    async startCycleCountTask(id, branchIds = null) {
       return db.transaction(async (transaction) => {
         const task = await models.InventoryCycleCountTask.findByPk(id, {
           transaction,
           lock: transaction.LOCK.UPDATE
         });
         if (!task) throw new AppError(404, 'CYCLE_COUNT_TASK_NOT_FOUND', 'Tugas cycle count tidak ditemukan');
+        const location = await models.InventoryLocation.findByPk(task.locationId, { include: [{ model: models.InventoryWarehouse, as: 'warehouse' }], transaction });
+        assertBranchAccess(location?.warehouse?.branchId, branchIds);
         if (task.status !== 'due') throw new AppError(409, 'CYCLE_COUNT_TASK_INVALID_STATE', 'Tugas cycle count bukan status jatuh tempo');
         await task.update({ status: 'in_progress' }, { transaction });
         return asPlain(task);
       });
     },
 
-    async listRecallTargets({ page = 1, limit = 20, search = '', type = 'all' } = {}) {
+    async listRecallTargets({ page = 1, limit = 20, search = '', type = 'all' } = {}, branchIds = null) {
+      if (Array.isArray(branchIds) && !branchIds.length) return { data: [], pagination: { page, limit, total: 0 } };
       const typeFilter = type === 'all' ? '' : 'AND target_type = :type';
+      const branchFilter = Array.isArray(branchIds) ? 'AND branch_id = ANY(:branchIds::uuid[])' : '';
       const rows = await db.query(
         `WITH targets AS (
            SELECT 'lot'::text AS target_type, l.id AS target_id, l.item_type,
@@ -896,7 +951,7 @@ export function createInventoryWorkflowService({
                   COALESCE(p.sku, rm.sku) AS sku, l.lot_number AS identifier,
                   l.expiry_date, l.on_hand AS quantity, l.is_on_hold, l.is_on_hold AS is_directly_held,
                   loc.name AS location_name,
-                  w.name AS warehouse_name, l.received_at AS received_at
+                  w.name AS warehouse_name, l.received_at AS received_at, w.branch_id
            FROM inventory_lots l
            LEFT JOIN products p ON l.product_id = p.id
            LEFT JOIN raw_materials rm ON l.raw_material_id = rm.id
@@ -906,7 +961,7 @@ export function createInventoryWorkflowService({
            UNION ALL
            SELECT 'serial', s.id, s.item_type, COALESCE(p.id, rm.id), COALESCE(p.name, rm.name),
                   COALESCE(p.sku, rm.sku), s.serial_number, l.expiry_date, 1::numeric,
-                  (s.is_on_hold OR COALESCE(l.is_on_hold, false)), s.is_on_hold, loc.name, w.name, l.received_at
+                  (s.is_on_hold OR COALESCE(l.is_on_hold, false)), s.is_on_hold, loc.name, w.name, l.received_at, w.branch_id
            FROM inventory_serials s
            LEFT JOIN products p ON s.product_id = p.id
            LEFT JOIN raw_materials rm ON s.raw_material_id = rm.id
@@ -918,6 +973,7 @@ export function createInventoryWorkflowService({
          SELECT *, COUNT(*) OVER()::integer AS total_count
          FROM targets
          WHERE (item_name ILIKE :search OR sku ILIKE :search OR identifier ILIKE :search)
+           ${branchFilter}
            ${typeFilter}
          ORDER BY is_on_hold DESC, received_at ASC, item_name, identifier
          LIMIT :limit OFFSET :offset`,
@@ -925,6 +981,7 @@ export function createInventoryWorkflowService({
           replacements: {
             search: `%${search.replace(/[\\%_]/g, '\\$&')}%`,
             ...(type === 'all' ? {} : { type }),
+            ...(Array.isArray(branchIds) ? { branchIds } : {}),
             limit,
             offset: (page - 1) * limit
           },
@@ -952,11 +1009,14 @@ export function createInventoryWorkflowService({
       };
     },
 
-    async setRecallHold(targetType, id, action, reason, actorId) {
+    async setRecallHold(targetType, id, action, reason, actorId, branchIds = null) {
       return db.transaction(async (transaction) => {
         const Model = targetType === 'lot' ? models.InventoryLot : models.InventorySerial;
         const item = await Model.findByPk(id, { transaction, lock: transaction.LOCK.UPDATE });
         if (!item) throw new AppError(404, 'RECALL_TARGET_NOT_FOUND', 'Lot atau serial tidak ditemukan');
+        const location = await models.InventoryLocation.findByPk(item.locationId, { include: [{ model: models.InventoryWarehouse, as: 'warehouse' }], transaction });
+        if (!location?.warehouse) throw new AppError(404, 'RECALL_TARGET_NOT_FOUND', 'Lot atau serial tidak ditemukan');
+        assertBranchAccess(location.warehouse.branchId, branchIds);
         if ((targetType === 'lot' && Number(item.onHand) <= 0) ||
             (targetType === 'serial' && item.status !== 'available')) {
           throw new AppError(409, 'RECALL_TARGET_UNAVAILABLE', 'Recall hanya dapat diterapkan pada lot atau serial yang tersedia');
@@ -978,7 +1038,7 @@ export function createInventoryWorkflowService({
       });
     },
 
-    async traceLot(id) {
+    async traceLot(id, branchIds = null) {
       const lot = await models.InventoryLot.findByPk(id, {
         include: [
           { model: models.Product, as: 'product', attributes: ['id', 'name', 'sku'], required: false },
@@ -988,6 +1048,9 @@ export function createInventoryWorkflowService({
         ]
       });
       if (!lot) throw new AppError(404, 'RECALL_TARGET_NOT_FOUND', 'Lot tidak ditemukan');
+      const location = await models.InventoryLocation.findByPk(lot.locationId, { include: [{ model: models.InventoryWarehouse, as: 'warehouse' }] });
+      if (!location?.warehouse) throw new AppError(404, 'RECALL_TARGET_NOT_FOUND', 'Lot tidak ditemukan');
+      assertBranchAccess(location.warehouse.branchId, branchIds);
       const siblingLots = await models.InventoryLot.findAll({
         where: {
           itemType: lot.itemType,
@@ -1009,7 +1072,7 @@ export function createInventoryWorkflowService({
       return { lot: asPlain(lot), movements: movements.map(asPlain) };
     },
 
-    async traceSerial(id) {
+    async traceSerial(id, branchIds = null) {
       const serial = await models.InventorySerial.findByPk(id, {
         include: [
           { model: models.Product, as: 'product', attributes: ['id', 'name', 'sku'], required: false },
@@ -1018,6 +1081,9 @@ export function createInventoryWorkflowService({
         ]
       });
       if (!serial) throw new AppError(404, 'RECALL_TARGET_NOT_FOUND', 'Serial tidak ditemukan');
+      const location = await models.InventoryLocation.findByPk(serial.locationId, { include: [{ model: models.InventoryWarehouse, as: 'warehouse' }] });
+      if (!location?.warehouse) throw new AppError(404, 'RECALL_TARGET_NOT_FOUND', 'Serial tidak ditemukan');
+      assertBranchAccess(location.warehouse.branchId, branchIds);
       const movements = await models.InventoryMovement.findAll({
         where: { serialId: id },
         include: [
@@ -1029,27 +1095,33 @@ export function createInventoryWorkflowService({
       return { serial: asPlain(serial), movements: movements.map(asPlain) };
     },
 
-    async eligibleFulfillmentSales({ page = 1, limit = 20 } = {}) {
+    async eligibleFulfillmentSales({ page = 1, limit = 20 } = {}, branchIds = null) {
+      if (Array.isArray(branchIds) && !branchIds.length) return { data: [], pagination: { page, limit, total: 0 } };
+      const branchFilter = Array.isArray(branchIds) ? 'AND w.branch_id = ANY(:branchIds::uuid[])' : '';
       const [ids, countRows] = await Promise.all([
         db.query(
           `SELECT s.id
            FROM sales s
+           JOIN inventory_warehouses w ON w.id = s.warehouse_id
            WHERE s.status = 'done'
+             ${branchFilter}
              AND NOT EXISTS (
                SELECT 1 FROM fulfillment_orders f WHERE f.sale_id = s.id
              )
            ORDER BY s.created_at DESC
            LIMIT :limit OFFSET :offset`,
-          { replacements: { limit, offset: (page - 1) * limit }, type: QueryTypes.SELECT }
+          { replacements: { limit, offset: (page - 1) * limit, ...(Array.isArray(branchIds) ? { branchIds } : {}) }, type: QueryTypes.SELECT }
         ),
         db.query(
           `SELECT COUNT(*)::integer AS total
            FROM sales s
+           JOIN inventory_warehouses w ON w.id = s.warehouse_id
            WHERE s.status = 'done'
+             ${branchFilter}
              AND NOT EXISTS (
                SELECT 1 FROM fulfillment_orders f WHERE f.sale_id = s.id
              )`,
-          { type: QueryTypes.SELECT }
+          { replacements: Array.isArray(branchIds) ? { branchIds } : {}, type: QueryTypes.SELECT }
         )
       ]);
       const orderedIds = ids.map((row) => row.id);
@@ -1067,19 +1139,70 @@ export function createInventoryWorkflowService({
       };
     },
 
-    async listFulfillmentOrders({ page = 1, limit = 20, status = 'all' } = {}) {
+    async listFulfillmentOrders({ page = 1, limit = 20, status = 'all' } = {}, branchIds = null) {
+      const scopedWarehouseIds = await warehouseIdsForBranches(branchIds);
       const result = await models.FulfillmentOrder.findAndCountAll({
         where: status === 'all' ? {} : { status },
-        include: fulfillmentIncludes,
+        include: fulfillmentIncludes.map((include) => include.as === 'sale' && Array.isArray(branchIds)
+          ? { ...include, required: true, where: { warehouseId: { [Op.in]: scopedWarehouseIds } } }
+          : include),
         order: [['createdAt', 'DESC']],
         limit,
         offset: (page - 1) * limit,
         distinct: true
       });
-      return { data: result.rows.map(asPlain), pagination: { page, limit, total: result.count } };
+      const rows = result.rows.map(asPlain);
+      const saleIds = rows.filter((order) => ['pending', 'picking'].includes(order.status)).map((order) => order.saleId);
+      const pickingRows = saleIds.length ? await db.query(
+        `SELECT e.reference AS "saleId", m.product_id AS "productId",
+                l.code AS "locationCode", l.name AS "locationName",
+                ABS(SUM(m.quantity_delta))::numeric(14,3)::text AS quantity
+         FROM inventory_events e
+         JOIN inventory_movements m ON m.event_id = e.id
+         JOIN inventory_locations l ON l.id = m.location_id
+         WHERE e.event_type = 'sale' AND e.reference IN (:saleIds)
+           AND m.item_type = 'product' AND m.product_id IS NOT NULL AND m.quantity_delta < 0
+         GROUP BY e.reference, m.product_id, l.code, l.name
+         ORDER BY l.code, l.name, m.product_id`,
+        { replacements: { saleIds }, type: QueryTypes.SELECT }
+      ) : [];
+      const pickingBySaleId = new Map();
+      for (const item of pickingRows) {
+        if (!pickingBySaleId.has(item.saleId)) pickingBySaleId.set(item.saleId, []);
+        const saleItem = rows.find((order) => order.saleId === item.saleId)
+          ?.sale?.items?.find((saleLine) => saleLine.productId === item.productId);
+        pickingBySaleId.get(item.saleId).push({
+          ...item,
+          productName: saleItem?.name ?? saleItem?.productName ?? 'Produk',
+          sku: saleItem?.sku ?? ''
+        });
+      }
+      for (const [saleId, guide] of pickingBySaleId) {
+        guide.sort((left, right) =>
+          String(left.locationCode).localeCompare(String(right.locationCode), 'id', { numeric: true, sensitivity: 'base' }) ||
+          String(left.locationName).localeCompare(String(right.locationName), 'id', { numeric: true, sensitivity: 'base' }) ||
+          String(left.sku).localeCompare(String(right.sku), 'id', { numeric: true, sensitivity: 'base' })
+        );
+        let lastLocation = '';
+        let stopNumber = 0;
+        for (const line of guide) {
+          const locationKey = `${line.locationCode}\u0000${line.locationName}`;
+          if (locationKey !== lastLocation) {
+            stopNumber += 1;
+            lastLocation = locationKey;
+          }
+          line.stopNumber = stopNumber;
+        }
+        pickingBySaleId.set(saleId, guide);
+      }
+      const data = rows.map((order) => ({
+        ...order,
+        pickingGuide: pickingBySaleId.get(order.saleId) ?? []
+      }));
+      return { data, pagination: { page, limit, total: result.count } };
     },
 
-    async createFulfillmentOrder(input, actorId) {
+    async createFulfillmentOrder(input, actorId, branchIds = null) {
       return db.transaction(async (transaction) => {
         const sale = await models.Sale.findByPk(input.saleId, {
           transaction,
@@ -1088,6 +1211,7 @@ export function createInventoryWorkflowService({
         if (!sale || sale.status !== 'done') {
           throw new AppError(404, 'FULFILLMENT_SALE_NOT_FOUND', 'Transaksi selesai tidak ditemukan');
         }
+        await assertSaleBranchAccess(sale.id, branchIds, transaction);
         let pickupSlot = null;
         if (input.fulfillmentType === 'pickup') {
           const [slot] = await db.query(
@@ -1142,13 +1266,14 @@ export function createInventoryWorkflowService({
       });
     },
 
-    async transitionFulfillmentOrder(id, input) {
+    async transitionFulfillmentOrder(id, input, branchIds = null) {
       return db.transaction(async (transaction) => {
         const order = await models.FulfillmentOrder.findByPk(id, {
           transaction,
           lock: transaction.LOCK.UPDATE
         });
         if (!order) throw new AppError(404, 'FULFILLMENT_NOT_FOUND', 'Pesanan fulfillment tidak ditemukan');
+        await assertSaleBranchAccess(order.saleId, branchIds, transaction);
         const allowed = order.fulfillmentType === 'pickup'
           ? {
               pending: ['picking', 'cancelled'],
@@ -1200,13 +1325,14 @@ export function createInventoryWorkflowService({
       });
     },
 
-    async createFulfillmentShipment(orderId, input, actorId) {
+    async createFulfillmentShipment(orderId, input, actorId, branchIds = null) {
       return db.transaction(async (transaction) => {
         const order = await models.FulfillmentOrder.findByPk(orderId, {
           transaction,
           lock: transaction.LOCK.UPDATE
         });
         if (!order) throw new AppError(404, 'FULFILLMENT_NOT_FOUND', 'Pesanan fulfillment tidak ditemukan');
+        await assertSaleBranchAccess(order.saleId, branchIds, transaction);
         if (order.fulfillmentType !== 'delivery' || !['packed', 'partially_shipped'].includes(order.status)) {
           throw new AppError(409, 'FULFILLMENT_NOT_SHIPPABLE', 'Hanya pesanan delivery yang sudah packed atau terkirim sebagian dapat dikirim');
         }
@@ -1268,7 +1394,7 @@ export function createInventoryWorkflowService({
       });
     },
 
-    async deliverFulfillmentShipment(shipmentId) {
+    async deliverFulfillmentShipment(shipmentId, branchIds = null) {
       return db.transaction(async (transaction) => {
         const shipment = await models.FulfillmentShipment.findByPk(shipmentId, {
           transaction,
@@ -1282,6 +1408,8 @@ export function createInventoryWorkflowService({
           transaction,
           lock: transaction.LOCK.UPDATE
         });
+        if (!order) throw new AppError(404, 'FULFILLMENT_NOT_FOUND', 'Pesanan fulfillment tidak ditemukan');
+        await assertSaleBranchAccess(order.saleId, branchIds, transaction);
         const deliveredAt = new Date();
         await shipment.update({ status: 'delivered', deliveredAt }, { transaction });
         const shipments = await models.FulfillmentShipment.findAll({

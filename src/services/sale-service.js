@@ -16,7 +16,8 @@ import {
   PosPromotion,
   PosGiftCard,
   PosGiftCardTransaction,
-  UserNotification
+  UserNotification,
+  User
 } from '../config/models.js';
 import { getPosAccountingSettings } from './accounting-service.js';
 import { assertCustomerCreditAvailable } from './customer-credit-service.js';
@@ -26,6 +27,7 @@ import { posMerchandisingService as defaultPosMerchandisingService } from './pos
 import { loyaltyPointsService as defaultLoyaltyPointsService } from './loyalty-points-service.js';
 import { inventoryService as defaultInventoryService } from './inventory-service.js';
 import { inventoryAlertService as defaultInventoryAlertService } from './inventory-alert-service.js';
+import { storeShippingService as defaultStoreShippingService } from './store-shipping-service.js';
 import { fromCents, percentageBasisPoints, toCents } from '../utils/money.js';
 import { Op } from 'sequelize';
 
@@ -133,11 +135,12 @@ export function createSaleService({
   loyaltyPoints = defaultLoyaltyPointsService,
   inventory = defaultInventoryService,
   inventoryAlerts = defaultInventoryAlertService,
+  shipping = defaultStoreShippingService,
   merchandising = defaultPosMerchandisingService,
   userNotificationModel = UserNotification,
   models = {
     CashierShift, Customer, CustomerStoreCreditTransaction, PosPriceRule, PosPromotion,
-    PosGiftCard, PosGiftCardTransaction
+    PosGiftCard, PosGiftCardTransaction, User
   }
 } = {}) {
   return {
@@ -317,6 +320,14 @@ export function createSaleService({
             salePrice: effectivePrices.get(item.productId) ?? basePrices.get(item.productId)
           }));
           const { taxRate } = await taxRateProvider(transaction);
+          const shippingQuote = input.channel === 'online' && input.fulfillment?.type === 'delivery'
+            ? await shipping.quote({ postalCode: input.fulfillment.postalCode, items: input.items }, transaction)
+            : null;
+          if (input.channel === 'online' && shippingQuote &&
+              (input.fulfillment.shippingZoneId !== shippingQuote.zoneId ||
+               toCents(String(input.fulfillment.quotedShippingAmount)) !== toCents(shippingQuote.amount))) {
+            throw new AppError(409, 'SHIPPING_QUOTE_CHANGED', 'Tarif berubah; hitung ulang ongkir sebelum checkout');
+          }
           const effectiveSubtotalCents = calculationItems.reduce(
             (sum, item) => sum + toCents(String(item.salePrice)) * item.quantity, 0
           );
@@ -347,12 +358,23 @@ export function createSaleService({
           const saleCalculation = {
             items: calculationItems,
             discount: { type: 'amount', value: fromCents(discountCents) },
-            taxRate
+            taxRate,
+            tipAmount: input.tipAmount ?? '0',
+            shippingAmount: shippingQuote?.amount ?? '0'
           };
           let giftCardAmountCents = 0;
           let storeCreditAmountCents = 0;
           let totals;
-          if (giftCard || input.paymentMethod === 'store_credit' ||
+          if (input.paymentMethod === 'mixed') {
+            const preview = calculateSale({ ...saleCalculation, amountPaid: '0', allowUnpaid: true });
+            const splitPaidCents = input.paymentTenders.reduce((sum, tender) =>
+              sum + toCents(String(tender.amount)), 0);
+            if (splitPaidCents !== toCents(preview.total) ||
+                toCents(String(input.amountPaid)) !== splitPaidCents) {
+              throw new AppError(409, 'SPLIT_TENDER_TOTAL_MISMATCH', 'Jumlah pembayaran campuran harus sama persis dengan total transaksi');
+            }
+            totals = calculateSale({ ...saleCalculation, amountPaid: fromCents(splitPaidCents) });
+          } else if (giftCard || input.paymentMethod === 'store_credit' ||
               input.storeCreditLimit !== undefined ||
               toCents(String(input.storeCreditAmount ?? '0')) > 0) {
             const preview = calculateSale({
@@ -419,6 +441,16 @@ export function createSaleService({
           totals.subtotal = fromCents(grossSubtotalCents);
           totals.discountAmount = fromCents(toCents(totals.discountAmount) + offerSavingsCents);
 
+          const transactionLimitUser = await models.User?.findByPk(userId, {
+            attributes: ['maxTransactionAmount'], transaction
+          });
+          const transactionLimit = transactionLimitUser?.maxTransactionAmount;
+          if (transactionLimit !== null && transactionLimit !== undefined &&
+              toCents(totals.total) > toCents(transactionLimit)) {
+            throw new AppError(403, 'POS_TRANSACTION_LIMIT_EXCEEDED',
+              `Total transaksi melampaui batas pengguna ${fromCents(toCents(transactionLimit))}. Minta admin mengubah batas sebelum checkout.`);
+          }
+
           const saleId = randomUUID();
           const inventoryResult = await inventory.reservePosSale({
             saleId,
@@ -439,6 +471,7 @@ export function createSaleService({
           const records = saleCreateMapper({
             input: {
               ...input,
+              shippingQuote,
               taxRate,
               cashierShiftId: cashierShift?.id,
               promotionId: selectedCoupon?.id ?? selectedBundle?.id ??
@@ -562,10 +595,57 @@ export function createSaleService({
 
     async listMySales(userId, query) {
       return saleRepository.findMine(userId, query);
+    },
+
+    async searchSales(query, branchIds = null) {
+      return saleRepository.searchTransactions({ ...query, branchIds });
     }
   };
 }
 
 const defaultSaleService = createSaleService();
 export const createSale = (...args) => defaultSaleService.createSale(...args);
+export async function createSplitBill({ input, userId, requester, idempotencyKey }) {
+  if (!idempotencyKey) throw new AppError(400, 'IDEMPOTENCY_KEY_REQUIRED', 'Split bill requires an idempotency key');
+  if (input.bills.length < 2 || input.bills.length > 8) throw new AppError(400, 'INVALID_SPLIT_BILL', 'Split bill must contain 2 to 8 bills');
+  if (input.bills.some((bill) => bill.paymentTenders?.length && bill.paymentMethod !== 'mixed')) {
+    throw new AppError(400, 'INVALID_SPLIT_BILL', 'Tender breakdown is only valid for mixed payment');
+  }
+
+  return sequelize.transaction(async (transaction) => {
+    const splitKey = (index) => createHash('sha256').update(`${idempotencyKey}:bill:${index + 1}`).digest('hex');
+    const firstKey = splitKey(0);
+    const priorFirstSale = await sales.findByIdempotencyKey(firstKey);
+    const splitBillGroupId = priorFirstSale?.splitBillGroupId ?? randomUUID();
+    const createdSales = [];
+    for (const [index, bill] of input.bills.entries()) {
+      const saleInput = {
+        warehouseId: input.warehouseId,
+        cashierShiftId: input.cashierShiftId,
+        taxRate: input.taxRate,
+        channel: 'in_store',
+        applyOffers: false,
+        discount: { type: 'amount', value: '0' },
+        customerId: bill.customerId,
+        items: bill.items,
+        paymentMethod: bill.paymentMethod,
+        amountPaid: bill.amountPaid,
+        ...(bill.paymentTenders ? { paymentTenders: bill.paymentTenders } : {}),
+        splitBillGroupId,
+        splitBillLabel: bill.label
+      };
+      const sale = await defaultSaleService.createSale({
+        input: saleInput,
+        userId,
+        requester,
+        idempotencyKey: splitKey(index),
+        transaction
+      });
+      createdSales.push(sale);
+    }
+    return { splitBillGroupId, sales: createdSales };
+  });
+}
 export const getSale = (...args) => defaultSaleService.getSale(...args);
+export const listMySales = (...args) => defaultSaleService.listMySales(...args);
+export const searchSales = (...args) => defaultSaleService.searchSales(...args);

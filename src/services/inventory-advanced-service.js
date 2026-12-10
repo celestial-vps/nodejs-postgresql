@@ -3,6 +3,7 @@ import { Op, QueryTypes } from 'sequelize';
 import { sequelize } from '../config/database.js';
 import * as defaultModels from '../config/models.js';
 import { AppError } from '../utils/errors.js';
+import { config } from '../config/env.js';
 import { inventoryService } from './inventory-service.js';
 
 const asPlain = (value) => value?.get ? value.get({ plain: true }) : value;
@@ -14,6 +15,8 @@ export function createInventoryAdvancedService({
   db = sequelize,
   inventory = inventoryService,
   idGenerator = randomUUID,
+  reservationTtlHours = config.inventoryReservationMaintenance.ttlHours,
+  clock = () => new Date(),
   models: modelOverrides = {}
 } = {}) {
   const {
@@ -108,7 +111,7 @@ export function createInventoryAdvancedService({
         where: {
           requestedBy: actorId,
           itemType: 'product',
-          status: 'reserved'
+          status: { [Op.in]: ['reserved', 'backordered'] }
         },
         include: [
           { model: Product, as: 'product', attributes: ['id', 'sku', 'name', 'unit'], required: true },
@@ -142,11 +145,13 @@ export function createInventoryAdvancedService({
         await balance.reload({ transaction, lock: transaction.LOCK.UPDATE });
         const qty = Number(quantity);
         const available = Number(balance.onHand) - Number(balance.reserved);
-        if (available < qty) throw new AppError(409, 'INSUFFICIENT_AVAILABLE_STOCK', 'Stok tersedia tidak cukup untuk membuat reservasi POS');
+        const allocated = available >= qty;
         let serialRows = [];
         if (item.trackingMode === 'serial_number') {
           if (!Number.isInteger(qty)) throw new AppError(400, 'SERIAL_QUANTITY_INVALID', 'Barang serial harus menggunakan jumlah bulat');
-          const candidates = serialNumbers.length
+          const candidates = !allocated
+            ? []
+            : serialNumbers.length
             ? serialNumbers
             : (await InventorySerial.findAll({
                 where: {
@@ -160,10 +165,10 @@ export function createInventoryAdvancedService({
                 transaction,
                 lock: transaction.LOCK.UPDATE
               })).map((serial) => serial.serialNumber);
-          if (candidates.length !== qty) {
+          if (allocated && candidates.length !== qty) {
             throw new AppError(409, 'RESERVATION_SERIAL_UNAVAILABLE', 'Pilih satu nomor seri yang tersedia untuk setiap unit');
           }
-          serialRows = await InventorySerial.findAll({
+          serialRows = allocated ? await InventorySerial.findAll({
             where: {
               ...itemKey('product', productId),
               locationId: location.id,
@@ -173,9 +178,9 @@ export function createInventoryAdvancedService({
             },
             transaction,
             lock: transaction.LOCK.UPDATE
-          });
-          if (serialRows.length !== qty) throw new AppError(409, 'RESERVATION_SERIAL_UNAVAILABLE', 'Satu atau lebih nomor seri tidak tersedia');
-          if (await InventoryLot.findOne({
+          }) : [];
+          if (allocated && serialRows.length !== qty) throw new AppError(409, 'RESERVATION_SERIAL_UNAVAILABLE', 'Satu atau lebih nomor seri tidak tersedia');
+          if (allocated && await InventoryLot.findOne({
             where: {
               id: { [Op.in]: serialRows.map((serial) => serial.lotId).filter(Boolean) },
               isOnHold: true
@@ -185,22 +190,23 @@ export function createInventoryAdvancedService({
           })) {
             throw new AppError(409, 'RECALLED_STOCK_BLOCKED', 'Nomor seri dari lot yang ditahan tidak dapat direservasi');
           }
-          for (const serial of serialRows) await serial.update({ status: 'reserved' }, { transaction });
-          serialNumbers = candidates;
+          if (allocated) for (const serial of serialRows) await serial.update({ status: 'reserved' }, { transaction });
+          serialNumbers = allocated ? candidates : [];
         } else if (serialNumbers.length) {
           throw new AppError(400, 'SERIALS_NOT_ALLOWED', 'Nomor seri hanya dapat dimasukkan untuk barang serial');
         }
-        await balance.update({ reserved: (Number(balance.reserved) + qty).toFixed(3) }, { transaction });
+        if (allocated) await balance.update({ reserved: (Number(balance.reserved) + qty).toFixed(3) }, { transaction });
         return InventoryReservation.create({
           id: idGenerator(),
           ...itemKey('product', productId),
           locationId: location.id,
           quantity: qty.toFixed(3),
           serialNumbers,
-          status: 'reserved',
+          status: allocated ? 'reserved' : 'backordered',
           reference: 'POS',
           requestedBy: actorId,
-          allocatedAt: new Date()
+          allocatedAt: allocated ? clock() : null,
+          expiresAt: new Date(clock().getTime() + reservationTtlHours * 60 * 60 * 1000)
         }, { transaction });
       });
     },
@@ -244,7 +250,8 @@ export function createInventoryAdvancedService({
           destinationLocationId: destination.id,
           status: 'pending_approval',
           requestedBy: actorId,
-          notes: input.notes ?? null
+          notes: input.notes ?? null,
+          scheduledDispatchAt: input.scheduledDispatchAt ?? null
         }, { transaction });
         await InventoryTransferOrderLine.bulkCreate(input.items.map((line) => ({
           id: idGenerator(),
@@ -288,6 +295,9 @@ export function createInventoryAdvancedService({
         });
         if (!order) throw new AppError(404, 'TRANSFER_ORDER_NOT_FOUND', 'Transfer order tidak ditemukan');
         if (order.status !== 'approved') throw new AppError(409, 'TRANSFER_ORDER_INVALID_STATE', 'Transfer order harus disetujui sebelum dikirim');
+        if (order.scheduledDispatchAt && new Date(order.scheduledDispatchAt).getTime() > Date.now()) {
+          throw new AppError(409, 'TRANSFER_NOT_DUE', `Transfer baru dapat dikirim pada ${new Date(order.scheduledDispatchAt).toISOString()}`);
+        }
         const source = await getActiveLocation(order.sourceLocationId, transaction);
         const destination = await getActiveLocation(order.destinationLocationId, transaction);
         let transit = await InventoryLocation.findOne({

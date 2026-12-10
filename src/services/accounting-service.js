@@ -38,6 +38,7 @@ const DEFAULT_MAPPINGS = {
   retainedEarnings: '3100',
   giftCardsLiability: '2200',
   customerStoreCreditLiability: '2210',
+  staffTipsLiability: '2220',
   taxRate: '0',
   paymentMethods: { cash: '1000', bank_transfer: '1010', card: '1010', qris: '1010', edc: '1010' }
 };
@@ -73,6 +74,7 @@ function mapEntry(entry) {
     description: row.description,
     sourceType: row.sourceType,
     sourceId: row.sourceId,
+    branchId: row.branchId ?? null,
     currencyCode: row.currencyCode ?? 'IDR',
     exchangeRate: row.exchangeRate ?? '1.00000000',
     createdAt: row.createdAt,
@@ -171,17 +173,46 @@ export function createAccountingService({
     }
   }
 
+  function resolveJournalBranchId(requestedBranchId, branchIds) {
+    const branchId = requestedBranchId ?? (Array.isArray(branchIds) && branchIds.length === 1 ? branchIds[0] : null);
+    if (Array.isArray(branchIds) && !branchId) {
+      throw new AppError(400, 'JOURNAL_BRANCH_REQUIRED', 'Pilih cabang untuk jurnal operasional');
+    }
+    if (branchId && Array.isArray(branchIds) && !branchIds.some((id) => String(id).toLowerCase() === String(branchId).toLowerCase())) {
+      throw new AppError(403, 'BRANCH_ACCESS_DENIED', 'Akun tidak memiliki akses ke cabang ini');
+    }
+    return branchId;
+  }
+
+  async function inferJournalBranchId(sourceType, sourceId, transaction) {
+    if (!sourceType || !sourceId) return null;
+    const sourceQueries = {
+      pos_sale: `SELECT w.branch_id AS "branchId" FROM sales s JOIN inventory_warehouses w ON w.id = s.warehouse_id WHERE s.id = :sourceId`,
+      pos_sale_return: `SELECT w.branch_id AS "branchId" FROM sale_returns r JOIN sales s ON s.id = r.sale_id JOIN inventory_warehouses w ON w.id = s.warehouse_id WHERE r.id = :sourceId`,
+      po_receipt: `SELECT w.branch_id AS "branchId" FROM purchase_order_receipts r JOIN purchase_orders po ON po.id = r.purchase_order_id JOIN inventory_warehouses w ON w.id = po.warehouse_id WHERE r.id = :sourceId`,
+      inventory_loss: `SELECT w.branch_id AS "branchId" FROM inventory_losses x JOIN inventory_locations l ON l.id = x.location_id JOIN inventory_warehouses w ON w.id = l.warehouse_id WHERE x.id = :sourceId`,
+      fixed_asset_acquisition: `SELECT branch_id AS "branchId" FROM equipment WHERE id = :sourceId`,
+      asset_depreciation: `SELECT e.branch_id AS "branchId" FROM accounting_asset_depreciations d JOIN accounting_asset_schedules s ON s.id = d.schedule_id JOIN equipment e ON e.id = s.equipment_id WHERE d.id = :sourceId`
+    };
+    const query = sourceQueries[sourceType];
+    if (!query) return null;
+    const [row] = await db.query(query, { replacements: { sourceId }, type: QueryTypes.SELECT, transaction });
+    return row?.branchId ?? null;
+  }
+
   async function createEntry({
     entryDate,
     description,
     sourceType = null,
     sourceId = null,
+    branchId = null,
     createdBy = null,
     currencyCode,
     exchangeRate,
     lines
   }, transaction) {
     await ensureOpenPeriod(entryDate, transaction);
+    const journalBranchId = branchId ?? await inferJournalBranchId(sourceType, sourceId, transaction);
     const functionalCurrency = (await getMappings(transaction)).functionalCurrency;
     const normalizedCurrency = String(currencyCode ?? functionalCurrency).toUpperCase();
     let resolvedRate = exchangeRate;
@@ -239,6 +270,7 @@ export function createAccountingService({
       description,
       sourceType,
       sourceId,
+      branchId: journalBranchId,
       currencyCode: normalizedCurrency,
       exchangeRate: rate.toFixed(8),
       createdBy
@@ -354,9 +386,13 @@ export function createAccountingService({
       });
     },
 
-    async listJournals({ from, to }) {
+    async listJournals({ from, to }, branchIds = null) {
+      if (Array.isArray(branchIds) && !branchIds.length) return [];
       const entries = await AccountingJournal.findAll({
-        where: { entryDate: rangeWhere(from, to) },
+        where: {
+          entryDate: rangeWhere(from, to),
+          ...(Array.isArray(branchIds) ? { branchId: { [Op.in]: branchIds } } : {})
+        },
         include: [{
           model: AccountingJournalLine,
           as: 'lines',
@@ -367,9 +403,10 @@ export function createAccountingService({
       return entries.map(mapEntry);
     },
 
-    async createJournal(input, userId) {
+    async createJournal(input, userId, branchIds = null) {
+      const branchId = resolveJournalBranchId(input.branchId, branchIds);
       return db.transaction(async (transaction) => {
-        const id = await createEntry({ ...input, createdBy: userId }, transaction);
+        const id = await createEntry({ ...input, branchId, createdBy: userId }, transaction);
         const entry = await AccountingJournal.findByPk(id, {
           transaction,
           include: [{
@@ -379,6 +416,118 @@ export function createAccountingService({
           }]
         });
         return mapEntry(entry);
+      });
+    },
+
+    async listUnpostedJournalDrafts(branchIds = null) {
+      if (Array.isArray(branchIds) && !branchIds.length) return [];
+      const branchClause = Array.isArray(branchIds) ? 'AND d.branch_id IN (:branchIds)' : '';
+      const drafts = await db.query(
+        `SELECT d.id, d.branch_id AS "branchId", d.entry_date AS "entryDate", d.description,
+                d.currency_code AS "currencyCode", d.exchange_rate AS "exchangeRate",
+                d.created_by AS "createdBy", d.created_at AS "createdAt"
+         FROM accounting_journal_drafts d
+         WHERE d.status = 'draft' ${branchClause}
+         ORDER BY d.entry_date DESC, d.created_at DESC`,
+        { replacements: Array.isArray(branchIds) ? { branchIds } : {}, type: QueryTypes.SELECT }
+      );
+      if (!drafts.length) return [];
+      const lines = await db.query(
+        `SELECT l.draft_id AS "draftId", l.id, l.account_id AS "accountId", a.code AS "accountCode",
+                a.name AS "accountName", l.description, l.debit, l.credit
+         FROM accounting_journal_draft_lines l
+         JOIN accounting_accounts a ON a.id = l.account_id
+         WHERE l.draft_id IN (:draftIds)
+         ORDER BY l.position`,
+        { replacements: { draftIds: drafts.map((draft) => draft.id) }, type: QueryTypes.SELECT }
+      );
+      const linesByDraft = new Map();
+      for (const line of lines) {
+        const group = linesByDraft.get(line.draftId) ?? [];
+        group.push(line);
+        linesByDraft.set(line.draftId, group);
+      }
+      return drafts.map((draft) => ({ ...draft, status: 'draft', lines: linesByDraft.get(draft.id) ?? [] }));
+    },
+
+    async createJournalDraft(input, userId, branchIds = null) {
+      const branchId = resolveJournalBranchId(input.branchId, branchIds);
+      const debitTotal = input.lines.reduce((sum, line) => sum + toCents(line.debit), 0);
+      const creditTotal = input.lines.reduce((sum, line) => sum + toCents(line.credit), 0);
+      if (!debitTotal || debitTotal !== creditTotal || input.lines.some((line) =>
+        (toCents(line.debit) > 0) === (toCents(line.credit) > 0))) {
+        throw new AppError(400, 'UNBALANCED_JOURNAL', 'Draft jurnal harus memiliki baris debit/kredit yang seimbang');
+      }
+      return db.transaction(async (transaction) => {
+        const accountIds = [...new Set(input.lines.map((line) => line.accountId))];
+        const accounts = await AccountingAccount.findAll({
+          where: { id: { [Op.in]: accountIds }, active: true }, transaction
+        });
+        if (accounts.length !== accountIds.length) {
+          throw new AppError(400, 'INVALID_ACCOUNT', 'Satu atau lebih akun tidak ditemukan atau tidak aktif');
+        }
+        const [draft] = await db.query(
+          `INSERT INTO accounting_journal_drafts
+            (branch_id, entry_date, description, currency_code, exchange_rate, created_by)
+           VALUES (:branchId, :entryDate, :description, :currencyCode, :exchangeRate, :createdBy)
+           RETURNING id`,
+          { replacements: {
+            branchId, entryDate: input.entryDate, description: input.description,
+            currencyCode: String(input.currencyCode ?? 'IDR').toUpperCase(),
+            exchangeRate: input.exchangeRate ?? null, createdBy: userId
+          }, type: QueryTypes.SELECT, transaction }
+        );
+        await db.query(
+          `INSERT INTO accounting_journal_draft_lines(draft_id, account_id, description, debit, credit, position)
+           SELECT :draftId, line.account_id, line.description, line.debit, line.credit, line.position
+           FROM jsonb_to_recordset(CAST(:lines AS jsonb)) AS line(account_id uuid, description text, debit numeric, credit numeric, position integer)`,
+          { replacements: { draftId: draft.id, lines: JSON.stringify(input.lines.map((line, position) => ({
+            account_id: line.accountId, description: line.description ?? null,
+            debit: line.debit, credit: line.credit, position
+          }))) }, type: QueryTypes.INSERT, transaction }
+        );
+        return {
+          id: draft.id, branchId, entryDate: input.entryDate, description: input.description,
+          currencyCode: String(input.currencyCode ?? 'IDR').toUpperCase(),
+          exchangeRate: input.exchangeRate ?? null, status: 'draft', createdBy: userId,
+          lines: input.lines
+        };
+      });
+    },
+
+    async postJournalDraft(draftId, userId, branchIds = null) {
+      return db.transaction(async (transaction) => {
+        const [draft] = await db.query(
+          `SELECT * FROM accounting_journal_drafts WHERE id = :draftId FOR UPDATE`,
+          { replacements: { draftId }, type: QueryTypes.SELECT, transaction }
+        );
+        if (!draft || (Array.isArray(branchIds) && !branchIds.some((id) =>
+          String(id).toLowerCase() === String(draft.branch_id ?? '').toLowerCase()))) {
+          throw new AppError(404, 'JOURNAL_DRAFT_NOT_FOUND', 'Draft jurnal tidak ditemukan');
+        }
+        if (draft.status !== 'draft') throw new AppError(409, 'JOURNAL_DRAFT_ALREADY_POSTED', 'Draft jurnal sudah diposting');
+        const lines = await db.query(
+          `SELECT account_id AS "accountId", description, debit, credit
+           FROM accounting_journal_draft_lines WHERE draft_id = :draftId ORDER BY position`,
+          { replacements: { draftId }, type: QueryTypes.SELECT, transaction }
+        );
+        const journalId = await createEntry({
+          entryDate: draft.entry_date,
+          description: draft.description,
+          sourceType: 'manual',
+          branchId: draft.branch_id,
+          createdBy: userId,
+          currencyCode: draft.currency_code,
+          exchangeRate: draft.exchange_rate === null ? undefined : Number(draft.exchange_rate),
+          lines
+        }, transaction);
+        await db.query(
+          `UPDATE accounting_journal_drafts
+           SET status = 'posted', posted_journal_id = :journalId, posted_at = now()
+           WHERE id = :draftId AND status = 'draft'`,
+          { replacements: { journalId, draftId }, type: QueryTypes.UPDATE, transaction }
+        );
+        return findJournal(journalId, transaction);
       });
     },
 
@@ -619,6 +768,7 @@ export function createAccountingService({
         next.retainedEarnings,
         next.giftCardsLiability,
         next.customerStoreCreditLiability,
+        next.staffTipsLiability,
         ...Object.values(next.paymentMethods)
       ])];
       const accounts = await AccountingAccount.findAll({ where: { code: { [Op.in]: codes }, active: true } });
@@ -640,7 +790,8 @@ export function createAccountingService({
         accumulatedDepreciation: 'asset',
         retainedEarnings: 'equity',
         giftCardsLiability: 'liability',
-        customerStoreCreditLiability: 'liability'
+        customerStoreCreditLiability: 'liability',
+        staffTipsLiability: 'liability'
       };
       for (const [key, expected] of Object.entries(expectedTypes)) {
         if (byCode.get(next[key]).type !== expected) {
@@ -663,7 +814,8 @@ export function createAccountingService({
       return next;
     },
 
-    async createOpeningBalance(input, userId) {
+    async createOpeningBalance(input, userId, branchIds = null) {
+      const branchId = resolveJournalBranchId(input.branchId, branchIds);
       return db.transaction(async (transaction) => {
         const duplicate = await AccountingJournal.findOne({
           where: { sourceType: 'opening_balance', entryDate: input.entryDate },
@@ -687,6 +839,7 @@ export function createAccountingService({
           entryDate: input.entryDate,
           description: input.description,
           sourceType: 'opening_balance',
+          branchId,
           createdBy: userId,
           lines
         }, transaction);
@@ -694,7 +847,8 @@ export function createAccountingService({
       });
     },
 
-    async createCashTransaction(input, userId) {
+    async createCashTransaction(input, userId, branchIds = null) {
+      const branchId = resolveJournalBranchId(input.branchId, branchIds);
       return db.transaction(async (transaction) => {
         const mappings = await getMappings(transaction);
         const paymentCode = mappings.paymentMethods[input.paymentMethod];
@@ -721,6 +875,7 @@ export function createAccountingService({
           entryDate: input.entryDate,
           description: input.description,
           sourceType: 'cash_transaction',
+          branchId,
           createdBy: userId,
           lines
         }, transaction);
@@ -728,7 +883,8 @@ export function createAccountingService({
       });
     },
 
-    async createExpense(input, userId) {
+    async createExpense(input, userId, branchIds = null) {
+      const branchId = resolveJournalBranchId(input.branchId, branchIds);
       return db.transaction(async (transaction) => {
         const mappings = await getMappings(transaction);
         const expenseAccount = input.accountId
@@ -743,6 +899,7 @@ export function createAccountingService({
           entryDate: input.entryDate,
           description: input.description,
           sourceType: 'operating_expense',
+          branchId,
           createdBy: userId,
           lines: [
             { accountId: expenseAccount.id, debit: amount, credit: '0.00' },
@@ -1290,10 +1447,29 @@ export function createAccountingService({
         throw new AppError(409, 'INVALID_CUSTOMER_CREDIT_TENDER', 'Gift card and store credit cannot exceed sale total');
       }
       const externalTender = total - giftCardAmount - storeCreditAmount;
+      const mixedTenderAccounts = new Map();
+      if (sale.paymentMethod === 'mixed') {
+        if (!Array.isArray(sale.paymentBreakdown) || sale.paymentBreakdown.length < 2) {
+          throw new AppError(409, 'INVALID_SPLIT_TENDERS', 'Detail pembayaran campuran tidak valid');
+        }
+        let mixedTenderTotal = 0;
+        for (const tender of sale.paymentBreakdown) {
+          const amount = toCents(String(tender.amount));
+          const code = mappings.paymentMethods[tender.method];
+          if (!Number.isSafeInteger(amount) || amount <= 0 || !code || !['cash', 'qris', 'edc'].includes(tender.method)) {
+            throw new AppError(409, 'INVALID_SPLIT_TENDERS', 'Metode atau nominal pembayaran campuran tidak valid');
+          }
+          mixedTenderTotal += amount;
+          mixedTenderAccounts.set(code, (mixedTenderAccounts.get(code) ?? 0) + amount);
+        }
+        if (mixedTenderTotal !== externalTender) {
+          throw new AppError(409, 'SPLIT_TENDER_TOTAL_MISMATCH', 'Detail pembayaran campuran tidak sama dengan total transaksi');
+        }
+      }
       const paymentAccount = onAccount || ['gift_card', 'store_credit'].includes(sale.paymentMethod)
-        ? null
+        || sale.paymentMethod === 'mixed' ? null
         : mappings.paymentMethods[sale.paymentMethod ?? 'cash'];
-      if (externalTender > 0 && !paymentAccount && !onAccount) {
+      if (externalTender > 0 && !paymentAccount && !onAccount && sale.paymentMethod !== 'mixed') {
         throw new AppError(409, 'UNMAPPED_PAYMENT_METHOD', 'Metode pembayaran belum dipetakan ke akun kas atau bank');
       }
       let customer;
@@ -1318,9 +1494,11 @@ export function createAccountingService({
         where: {
           code: { [Op.in]: [...new Set([
             ...(paymentAccount ? [paymentAccount] : []),
+            ...mixedTenderAccounts.keys(),
             ...(onAccount ? [mappings.receivables] : []),
             ...(giftCardAmount > 0 ? [mappings.giftCardsLiability] : []),
             ...(storeCreditAmount > 0 ? [mappings.customerStoreCreditLiability] : []),
+            ...(toCents(sale.tipAmount ?? 0) > 0 ? [mappings.staffTipsLiability] : []),
             mappings.salesRevenue, mappings.taxPayable, mappings.cogs, mappings.inventory
           ])] },
           active: true
@@ -1335,14 +1513,19 @@ export function createAccountingService({
       };
       const entryDate = new Date(sale.createdAt ?? Date.now()).toISOString().slice(0, 10);
       await ensureOpenPeriod(entryDate, transaction);
-      const revenue = toCents(sale.subtotal) - toCents(sale.discountAmount);
+      const revenue = toCents(sale.subtotal) - toCents(sale.discountAmount) + toCents(sale.shippingAmount ?? 0);
       const tax = toCents(sale.taxAmount);
+      const tip = toCents(sale.tipAmount ?? 0);
       const cogs = (sale.items ?? []).reduce(
         (sum, item) => sum + amountForQuantity(item.costPrice, item.quantity),
         0
       );
       const lines = [
-        ...(externalTender > 0 ? [{
+        ...(sale.paymentMethod === 'mixed'
+          ? [...mixedTenderAccounts].map(([code, amount]) => ({
+              accountId: accountId(code), debit: fromCents(amount), credit: '0.00'
+            }))
+          : externalTender > 0 ? [{
           accountId: onAccount ? accountId(mappings.receivables) : accountId(paymentAccount),
           debit: fromCents(externalTender),
           credit: '0.00'
@@ -1359,6 +1542,7 @@ export function createAccountingService({
         }] : []),
         ...(revenue ? [{ accountId: accountId(mappings.salesRevenue), debit: '0.00', credit: fromCents(revenue) }] : []),
         ...(tax ? [{ accountId: accountId(mappings.taxPayable), debit: '0.00', credit: fromCents(tax) }] : []),
+        ...(tip ? [{ accountId: accountId(mappings.staffTipsLiability), debit: '0.00', credit: fromCents(tip) }] : []),
         ...(cogs ? [
           { accountId: accountId(mappings.cogs), debit: fromCents(cogs), credit: '0.00' },
           { accountId: accountId(mappings.inventory), debit: '0.00', credit: fromCents(cogs) }
