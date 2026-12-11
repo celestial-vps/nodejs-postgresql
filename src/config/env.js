@@ -18,6 +18,11 @@ const schema = Joi.object({
   DB_PASSWORD: Joi.string().allow('').optional(),
   DATABASE: Joi.string().optional(),
   DB_DIALECT: Joi.string().valid('postgres').optional(),
+  DB_POOL_MAX: Joi.number().integer().min(1).max(100).default(10),
+  DB_POOL_MIN: Joi.number().integer().min(0).max(20).default(0),
+  DB_POOL_ACQUIRE_MS: Joi.number().integer().min(1000).max(120000).default(30000),
+  DB_POOL_IDLE_MS: Joi.number().integer().min(1000).max(120000).default(10000),
+  DB_STATEMENT_TIMEOUT_MS: Joi.number().integer().min(0).max(300000).default(30000),
   REDIS_URL: Joi.string().uri({ scheme: ['redis', 'rediss'] }).optional(),
   REDIS_HOST: Joi.alternatives().try(
     Joi.string().hostname(),
@@ -57,18 +62,42 @@ const schema = Joi.object({
     });
     return valid ? value : helpers.error('string.corsOrigins');
   }).messages({ 'string.corsOrigins': '"CORS_ORIGINS" must contain comma-separated HTTP origins' }),
+  SSO_FRONTEND_CALLBACK_URL: Joi.string().uri({ scheme: ['https','http'] }).allow('').default(''),
+  SSO_PROVIDERS_JSON: Joi.string().allow('').default('').custom((value, helpers) => {
+    if (!value) return value;
+    try {
+      const parsed = JSON.parse(value);
+      if (!parsed || Array.isArray(parsed) || typeof parsed !== 'object') return helpers.error('string.ssoProviders');
+      for (const [key, provider] of Object.entries(parsed)) {
+        if (!/^[a-z0-9_-]{2,40}$/.test(key) || !provider?.issuer || !provider?.authorizationUrl || !provider?.tokenUrl || !provider?.jwksUrl || !provider?.clientId || !provider?.clientSecret || !provider?.redirectUri) return helpers.error('string.ssoProviders');
+      }
+      return value;
+    } catch { return helpers.error('string.ssoProviders'); }
+  }).messages({ 'string.ssoProviders': 'SSO_PROVIDERS_JSON harus berisi konfigurasi OIDC provider valid' }),
   PAYMENT_PROVIDER: Joi.string().valid('mock', 'custom', 'xendit').default('mock'),
   PAYMENT_ADAPTER_MODULE: Joi.string().allow('').default(''),
   XENDIT_SECRET_KEY: Joi.string().min(1).optional(),
   XENDIT_CALLBACK_TOKEN: Joi.string().min(20).optional(),
-  MARKETPLACE_PROVIDER: Joi.string().valid('disabled', 'custom').default('disabled'),
+  GOOGLE_VISION_API_KEY: Joi.string().min(10).allow('').default(''),
+  MARKETPLACE_PROVIDER: Joi.string().valid('disabled', 'custom', 'official').default('disabled'),
   MARKETPLACE_ENABLED: Joi.boolean().default(false),
   MARKETPLACE_ADAPTER_MODULE: Joi.string().allow('').default(''),
   MARKETPLACE_API_BASE_URL: Joi.string().uri({ scheme: ['https'] }).allow('').default(''),
   MARKETPLACE_API_KEY: Joi.string().allow('').default(''),
   MARKETPLACE_API_SECRET: Joi.string().allow('').default(''),
   MARKETPLACE_WEBHOOK_SECRET: Joi.string().allow('').default(''),
-  COURIER_PROVIDER: Joi.string().valid('disabled', 'custom').default('disabled'),
+  MARKETPLACE_TOKEN_ENCRYPTION_KEY: Joi.string().allow('').default(''),
+  MARKETPLACE_APPLICATIONS_JSON: Joi.string().allow('').default('').custom((value, helpers) => {
+    if (!value) return value;
+    try {
+      const parsed = JSON.parse(value);
+      return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? value : helpers.error('string.marketplaceApplications');
+    } catch { return helpers.error('string.marketplaceApplications'); }
+  }).messages({ 'string.marketplaceApplications': 'MARKETPLACE_APPLICATIONS_JSON harus berupa objek JSON valid' }),
+  MARKETPLACE_TIMEOUT_MS: Joi.number().integer().min(1000).max(120000).default(15000),
+  MARKETPLACE_RETRY_ATTEMPTS: Joi.number().integer().min(1).max(5).default(3),
+  MARKETPLACE_API_VERSION: Joi.string().trim().max(40).allow('').default(''),
+  COURIER_PROVIDER: Joi.string().valid('disabled', 'custom', 'biteship').default('disabled'),
   COURIER_ENABLED: Joi.boolean().default(false),
   COURIER_ADAPTER_MODULE: Joi.string().allow('').default(''),
   COURIER_API_BASE_URL: Joi.string().uri({ scheme: ['https'] }).allow('').default(''),
@@ -76,6 +105,14 @@ const schema = Joi.object({
   COURIER_API_SECRET: Joi.string().allow('').default(''),
   COURIER_ACCOUNT_ID: Joi.string().allow('').default(''),
   COURIER_WEBHOOK_SECRET: Joi.string().allow('').default(''),
+  COURIER_ORIGIN_POSTAL_CODE: Joi.string().trim().pattern(/^\d{5,10}$/).allow('').default(''),
+  COURIER_ORIGIN_CONTACT_NAME: Joi.string().trim().max(120).allow('').default(''),
+  COURIER_ORIGIN_CONTACT_PHONE: Joi.string().trim().max(32).allow('').default(''),
+  COURIER_ORIGIN_ADDRESS: Joi.string().trim().max(600).allow('').default(''),
+  COURIER_COMPANIES: Joi.string().trim().allow('').default('jne,jnt,sicepat,anteraja'),
+  COURIER_TIMEOUT_MS: Joi.number().integer().min(1000).max(120000).default(15000),
+  COURIER_RETRY_ATTEMPTS: Joi.number().integer().min(1).max(5).default(3),
+  COURIER_API_VERSION: Joi.string().trim().max(40).allow('').default(''),
   OUTBOX_POLL_INTERVAL_MS: Joi.number().integer().min(100).default(1000),
   DAILY_REPORT_CRON: Joi.string().default('0 21 * * *').custom((value, helpers) => (
     validateCronExpression(value) ? value : helpers.error('string.cron')
@@ -202,6 +239,10 @@ const databaseFields = ['DB_HOST', 'DB_PORT', 'DB_USERNAME', 'DB_PASSWORD', 'DAT
 const hasDatabaseFields = databaseFields.some((field) => environment[field] !== undefined);
 const configurationErrors = [];
 
+if (environment.DB_POOL_MIN > environment.DB_POOL_MAX) {
+  configurationErrors.push('DB_POOL_MIN: must be less than or equal to DB_POOL_MAX');
+}
+
 if (environment.NODE_ENV === 'production' && environment.PAYMENT_PROVIDER === 'mock') {
   configurationErrors.push('PAYMENT_PROVIDER: mock payments are forbidden in production; configure a real payment gateway');
 }
@@ -217,14 +258,17 @@ if (environment.PAYMENT_PROVIDER === 'xendit' && !environment.XENDIT_CALLBACK_TO
 if (environment.MARKETPLACE_ENABLED && environment.MARKETPLACE_PROVIDER === 'disabled') {
   configurationErrors.push('MARKETPLACE_PROVIDER: select a provider when MARKETPLACE_ENABLED=true');
 }
-if (environment.MARKETPLACE_ENABLED && !environment.MARKETPLACE_ADAPTER_MODULE) {
+if (environment.MARKETPLACE_ENABLED && environment.MARKETPLACE_PROVIDER === 'custom' && !environment.MARKETPLACE_ADAPTER_MODULE) {
   configurationErrors.push('MARKETPLACE_ADAPTER_MODULE: required when MARKETPLACE_ENABLED=true');
 }
 if (environment.COURIER_ENABLED && environment.COURIER_PROVIDER === 'disabled') {
   configurationErrors.push('COURIER_PROVIDER: select a provider when COURIER_ENABLED=true');
 }
-if (environment.COURIER_ENABLED && !environment.COURIER_ADAPTER_MODULE) {
+if (environment.COURIER_ENABLED && environment.COURIER_PROVIDER === 'custom' && !environment.COURIER_ADAPTER_MODULE) {
   configurationErrors.push('COURIER_ADAPTER_MODULE: required when COURIER_ENABLED=true');
+}
+if (environment.COURIER_ENABLED && environment.COURIER_PROVIDER === 'biteship' && !environment.COURIER_API_KEY) {
+  configurationErrors.push('COURIER_API_KEY: required when COURIER_PROVIDER=biteship');
 }
 if (hasDatabaseFields) {
   for (const field of ['DB_HOST', 'DB_USERNAME', 'DATABASE']) {
@@ -294,6 +338,10 @@ export const config = {
         ...(environment.REDIS_PASSWORD ? { password: environment.REDIS_PASSWORD } : {})
       },
   corsOrigins: environment.CORS_ORIGINS.split(',').map((origin) => origin.trim()).filter(Boolean),
+  sso: {
+    frontendCallbackUrl: environment.SSO_FRONTEND_CALLBACK_URL,
+    providers: environment.SSO_PROVIDERS_JSON ? JSON.parse(environment.SSO_PROVIDERS_JSON) : {}
+  },
   kafkaBrokers: environment.KAFKA_BROKERS.split(',').map((broker) => broker.trim()).filter(Boolean),
   paymentProvider: environment.PAYMENT_PROVIDER,
   paymentAdapterModule: environment.PAYMENT_ADAPTER_MODULE,
@@ -304,7 +352,12 @@ export const config = {
     apiBaseUrl: environment.MARKETPLACE_API_BASE_URL,
     apiKey: environment.MARKETPLACE_API_KEY,
     apiSecret: environment.MARKETPLACE_API_SECRET,
-    webhookSecret: environment.MARKETPLACE_WEBHOOK_SECRET
+    webhookSecret: environment.MARKETPLACE_WEBHOOK_SECRET,
+    timeoutMs: environment.MARKETPLACE_TIMEOUT_MS,
+    retryAttempts: environment.MARKETPLACE_RETRY_ATTEMPTS,
+    apiVersion: environment.MARKETPLACE_API_VERSION,
+    tokenEncryptionKey: environment.MARKETPLACE_TOKEN_ENCRYPTION_KEY,
+    applications: environment.MARKETPLACE_APPLICATIONS_JSON ? JSON.parse(environment.MARKETPLACE_APPLICATIONS_JSON) : {}
   },
   courier: {
     enabled: environment.COURIER_ENABLED,
@@ -314,7 +367,15 @@ export const config = {
     apiKey: environment.COURIER_API_KEY,
     apiSecret: environment.COURIER_API_SECRET,
     accountId: environment.COURIER_ACCOUNT_ID,
-    webhookSecret: environment.COURIER_WEBHOOK_SECRET
+    webhookSecret: environment.COURIER_WEBHOOK_SECRET,
+    originPostalCode: environment.COURIER_ORIGIN_POSTAL_CODE,
+    originContactName: environment.COURIER_ORIGIN_CONTACT_NAME,
+    originContactPhone: environment.COURIER_ORIGIN_CONTACT_PHONE,
+    originAddress: environment.COURIER_ORIGIN_ADDRESS,
+    companies: environment.COURIER_COMPANIES.split(',').map((company) => company.trim()).filter(Boolean),
+    timeoutMs: environment.COURIER_TIMEOUT_MS,
+    retryAttempts: environment.COURIER_RETRY_ATTEMPTS,
+    apiVersion: environment.COURIER_API_VERSION
   },
   mockPaymentFailureRate: environment.MOCK_PAYMENT_FAILURE_RATE,
   uploadsDir: resolve(environment.UPLOADS_DIR),
@@ -342,6 +403,7 @@ export const config = {
       }
       : null,
   xenditCallbackToken: environment.XENDIT_CALLBACK_TOKEN,
+  googleVisionApiKey: environment.GOOGLE_VISION_API_KEY,
   xenditSecretKey: environment.XENDIT_SECRET_KEY,
   mfaEncryptionKey: environment.MFA_ENCRYPTION_KEY,
   dailyReport: environment.DAILY_REPORT_RECIPIENT

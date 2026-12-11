@@ -175,7 +175,8 @@ export function createHrisGovernanceService({ db = sequelize, idGenerator = rand
       rows("SELECT stage,count(*)::int count FROM hr_candidates GROUP BY stage ORDER BY stage"),
       rows("SELECT COALESCE(source_detail,source,'unknown') source,count(*)::int candidates,count(*) FILTER(WHERE stage='hired')::int hired FROM hr_candidates GROUP BY 1 ORDER BY candidates DESC"),
       rows("SELECT closure_reason,count(*)::int count FROM hr_candidates WHERE stage='rejected' GROUP BY closure_reason ORDER BY count DESC"),
-      rows(`SELECT round(avg((hired_at-applied_at)/interval '1 day')::numeric,1) avg_days_to_hire,count(*)::int hires FROM hr_candidates WHERE hired_at IS NOT NULL`)
+      rows(`SELECT round(avg(EXTRACT(EPOCH FROM (hired_at - applied_at)) / 86400.0)::numeric,1) avg_days_to_hire,
+        count(*)::int hires FROM hr_candidates WHERE hired_at IS NOT NULL`)
     ]);return {stages,sources,closureReasons:closures,timeToHire:cycle[0]}; },
     async saveOfferTemplate(input,actorId) { const [row]=await rows(`INSERT INTO hr_recruitment_offer_templates(id,code,name,body,fields,created_by) VALUES(:id,:code,:name,:body,:fields::jsonb,:actorId)
       ON CONFLICT(code) DO UPDATE SET name=EXCLUDED.name,body=EXCLUDED.body,fields=EXCLUDED.fields,active=true,updated_at=now() RETURNING *`,{id:idGenerator(),code:input.code,name:input.name,body:input.body,fields:JSON.stringify(input.fields||[]),actorId});return row; },
@@ -202,7 +203,13 @@ export function createHrisGovernanceService({ db = sequelize, idGenerator = rand
       VALUES(:id,:cycleId,:department,:employeeId,:originalScore,:calibratedScore,:reason,:actorId) RETURNING *`,{id:idGenerator(),...input,actorId});return row; },
     async createSurvey(input,actorId) { if(!Array.isArray(input.questions))throw new AppError(400,'HRIS_SURVEY_QUESTIONS_INVALID','Daftar pertanyaan harus berupa array');const [row]=await rows(`INSERT INTO hr_survey_definitions(id,code,title,questions,anonymous,recurrence,starts_at,ends_at,status,created_by)
       VALUES(:id,:code,:title,:questions::jsonb,:anonymous,:recurrence,:startsAt,:endsAt,'draft',:actorId) RETURNING *`,{id:idGenerator(),code:input.code,title:input.title,questions:JSON.stringify(input.questions||[]),anonymous:input.anonymous!==false,recurrence:input.recurrence||'once',startsAt:input.startsAt||null,endsAt:input.endsAt||null,actorId});return row; },
-    async listSurveys(openOnly=false) { return rows(`SELECT id,code,title,questions,anonymous,recurrence,starts_at,ends_at,status,created_at FROM hr_survey_definitions WHERE (:openOnly=false OR (status='open' AND (starts_at IS NULL OR starts_at<=now()) AND (ends_at IS NULL OR ends_at>now()))) ORDER BY created_at DESC`,{openOnly}); },
+    async listSurveys(openOnly=false) {
+      const visibilityFilter = openOnly
+        ? "WHERE status='open' AND (starts_at IS NULL OR starts_at<=now()) AND (ends_at IS NULL OR ends_at>now())"
+        : '';
+      return rows(`SELECT id,code,title,questions,anonymous,recurrence,starts_at,ends_at,status,created_at
+        FROM hr_survey_definitions ${visibilityFilter} ORDER BY created_at DESC`);
+    },
     async setSurveyStatus(id,status,actorId) { if(!['open','closed','archived'].includes(status))throw new AppError(400,'HRIS_SURVEY_STATUS_INVALID','Status survei tidak valid');
       const [row]=await rows('UPDATE hr_survey_definitions SET status=:status WHERE id=:id RETURNING id,code,title,status,starts_at,ends_at',{id,status});if(!row)throw new AppError(404,'HRIS_SURVEY_NOT_FOUND','Survei tidak ditemukan');await audit(actorId,'status_change','survey',id,null,row);return row; },
     async submitSurveyResponse(surveyId,answers,userId) { if(!answers||typeof answers!=='object'||Array.isArray(answers))throw new AppError(400,'HRIS_SURVEY_ANSWERS_INVALID','Jawaban survei harus berupa objek JSON');const [survey]=await rows("SELECT * FROM hr_survey_definitions WHERE id=:surveyId AND status='open' AND (starts_at IS NULL OR starts_at<=now()) AND (ends_at IS NULL OR ends_at>now())",{surveyId});if(!survey)throw new AppError(404,'HRIS_SURVEY_CLOSED','Survei tidak ditemukan atau belum/sudah ditutup');
@@ -215,7 +222,12 @@ export function createHrisGovernanceService({ db = sequelize, idGenerator = rand
     async reportSafetyIncident(input,actorId,selfService=false) { if(!['low','moderate','serious','critical'].includes(input.severity))throw new AppError(400,'HRIS_INCIDENT_SEVERITY_INVALID','Tingkat keparahan insiden tidak valid');const employeeId=selfService?await employeeForUser(actorId):(input.employeeId||null);const [row]=await rows(`INSERT INTO hr_safety_incidents(id,employee_id,branch_id,occurred_at,incident_type,severity,description,reported_by)
       VALUES(:id,:employeeId,:branchId,:occurredAt,:incidentType,:severity,:description,:actorId) RETURNING *`,{id:idGenerator(),employeeId,branchId:selfService?null:(input.branchId||null),occurredAt:input.occurredAt,incidentType:input.incidentType,severity:input.severity,description:input.description,actorId});
       await audit(actorId,'report','safety_incident',row.id,null,row);return row; },
-    async safetyIncidents(status='all') { return rows(`SELECT i.*,e.employee_code,e.full_name FROM hr_safety_incidents i LEFT JOIN hr_employees e ON e.id=i.employee_id WHERE (:status='all' OR i.status=:status) ORDER BY i.occurred_at DESC`,{status}); },
+    async safetyIncidents(status='all') {
+      const statusFilter = status === 'all' ? '' : 'WHERE i.status=:status';
+      return rows(`SELECT i.*,e.employee_code,e.full_name FROM hr_safety_incidents i
+        LEFT JOIN hr_employees e ON e.id=i.employee_id ${statusFilter} ORDER BY i.occurred_at DESC`,
+      status === 'all' ? {} : { status });
+    },
     async updateSafetyIncident(id,input,actorId) { const [row]=await rows(`UPDATE hr_safety_incidents SET status=COALESCE(:status,status),investigator_id=COALESCE(:investigatorId,investigator_id),
       corrective_actions=COALESCE(:actions::jsonb,corrective_actions) WHERE id=:id RETURNING *`,{id,status:input.status||null,investigatorId:input.investigatorId||null,actions:input.correctiveActions?JSON.stringify(input.correctiveActions):null});
       if(!row)throw new AppError(404,'HRIS_INCIDENT_NOT_FOUND','Insiden tidak ditemukan');await audit(actorId,'investigation_update','safety_incident',id,null,row);return row; },

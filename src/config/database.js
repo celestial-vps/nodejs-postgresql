@@ -3,8 +3,18 @@ import { config } from './env.js';
 import { logger } from './logger.js';
 
 const options = {
-  logging: (message) => logger.debug({ sql: message }, 'database query'),
-  pool: { max: 10, min: 0, acquire: 30000, idle: 10000 },
+  logging: config.NODE_ENV === 'production'
+    ? false
+    : (message) => logger.debug({ sql: message }, 'database query'),
+  pool: {
+    max: config.DB_POOL_MAX,
+    min: config.DB_POOL_MIN,
+    acquire: config.DB_POOL_ACQUIRE_MS,
+    idle: config.DB_POOL_IDLE_MS
+  },
+  dialectOptions: config.DB_STATEMENT_TIMEOUT_MS > 0
+    ? { statement_timeout: config.DB_STATEMENT_TIMEOUT_MS }
+    : {},
   retry: { max: 2 }
 };
 

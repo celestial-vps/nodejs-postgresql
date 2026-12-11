@@ -132,19 +132,17 @@ export class SaleRepository {
   }
 
   getReport({ start, end, topLimit, branchIds = null }) {
-    const branchFilter = Array.isArray(branchIds)
-      ? { '$warehouse.branchId$': { [Op.in]: branchIds } }
-      : {};
+    const include = Array.isArray(branchIds)
+      ? [{ association: 'warehouse', attributes: [], required: true, where: { branchId: { [Op.in]: branchIds } } }]
+      : [];
     return Promise.all([
       Sale.findOne({
         attributes: [
           [sequelize.fn('COALESCE', sequelize.fn('SUM', sequelize.col('total')), '0.00'), 'revenue'],
-          [sequelize.fn('COUNT', sequelize.col('id')), 'transactionCount']
+          [sequelize.fn('COUNT', sequelize.col('Sale.id')), 'transactionCount']
         ],
-        where: { status: 'done', createdAt: { [Op.gte]: start, [Op.lt]: end }, ...branchFilter },
-        include: Array.isArray(branchIds)
-          ? [{ association: 'warehouse', attributes: [], required: true }]
-          : [],
+        where: { status: 'done', createdAt: { [Op.gte]: start, [Op.lt]: end } },
+        include,
         raw: true
       }),
       sequelize.query(
@@ -152,16 +150,16 @@ export class SaleRepository {
                 SUM(si.line_total)::numeric(10,2) AS revenue
          FROM sale_items si
          INNER JOIN sales s ON s.id = si.sale_id
-         WHERE s.status = 'done' AND s.created_at >= :start AND s.created_at < :end
-           AND (:branchScopeDisabled OR EXISTS (
+         WHERE s.status = 'done' AND s.created_at >= $start AND s.created_at < $end
+           AND ($branchScopeDisabled OR EXISTS (
              SELECT 1 FROM inventory_warehouses w
-             WHERE w.id = s.warehouse_id AND w.branch_id = ANY(CAST(:branchIds AS uuid[]))
+             WHERE w.id = s.warehouse_id AND w.branch_id = ANY(CAST($branchIds AS uuid[]))
            ))
          GROUP BY si.product_name, si.sku
          ORDER BY SUM(si.quantity) DESC, SUM(si.line_total) DESC
-         LIMIT :topLimit`,
+         LIMIT $topLimit`,
         {
-          replacements: {
+          bind: {
             start,
             end,
             topLimit,

@@ -3,11 +3,19 @@ import { QueryTypes } from 'sequelize';
 import { sequelize } from '../config/database.js';
 import { AppError } from '../utils/errors.js';
 
-const select = (db, sql, replacements = {}, transaction) =>
-  db.query(sql, { replacements, type: QueryTypes.SELECT, ...(transaction ? { transaction } : {}) });
+const select = (db, sql, replacements = {}, transaction) => {
+  const normalizedReplacements = Array.isArray(replacements.branchIds)
+    ? { ...replacements, branchIds: `{${replacements.branchIds.join(',')}}` }
+    : replacements;
+  return db.query(sql, {
+    replacements: normalizedReplacements,
+    type: QueryTypes.SELECT,
+    ...(transaction ? { transaction } : {})
+  });
+};
 
 function assertBranchAccess(branchId, branchIds) {
-  if (Array.isArray(branchIds) && !branchIds.includes(branchId)) {
+  if (branchId && Array.isArray(branchIds) && !branchIds.includes(branchId)) {
     throw new AppError(403, 'BRANCH_ACCESS_DENIED', 'Akun tidak memiliki akses ke cabang ini');
   }
 }

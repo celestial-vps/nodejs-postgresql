@@ -4,11 +4,11 @@ import { sequelize } from '../config/database.js';
 import { AppError } from '../utils/errors.js';
 
 export function createHrWorkforcePlanningService(db = sequelize) {
-  async function employeeForUser(userId, transaction) {
+  async function employeeForUser(userId, transaction, { required = true } = {}) {
     const [employee] = await db.query(`SELECT id, full_name AS "fullName" FROM hr_employees WHERE user_id = :userId AND status = 'active'`, {
       replacements: { userId }, type: QueryTypes.SELECT, transaction
     });
-    if (!employee) throw new AppError(404, 'HR_EMPLOYEE_PROFILE_NOT_FOUND', 'Profil karyawan aktif tidak ditemukan');
+    if (!employee && required) throw new AppError(404, 'HR_EMPLOYEE_PROFILE_NOT_FOUND', 'Profil karyawan aktif tidak ditemukan');
     return employee;
   }
 
@@ -94,7 +94,8 @@ export function createHrWorkforcePlanningService(db = sequelize) {
   }
 
   async function listMySchedule(userId, { from, to }) {
-    const employee = await employeeForUser(userId);
+    const employee = await employeeForUser(userId, undefined, { required: false });
+    if (!employee) return [];
     return db.query(`SELECT a.id, a.work_date AS "workDate", a.branch_id AS "branchId",
       b.code AS "branchCode", b.name AS "branchName", s.id AS "shiftId", s.name AS "shiftName",
       s.start_time AS "startTime", s.end_time AS "endTime"
@@ -107,7 +108,8 @@ export function createHrWorkforcePlanningService(db = sequelize) {
   }
 
   async function listSwapOptions(userId, { from, to }) {
-    const employee = await employeeForUser(userId);
+    const employee = await employeeForUser(userId, undefined, { required: false });
+    if (!employee) return [];
     return db.query(`SELECT own.id AS "requesterAssignmentId", own.work_date AS "workDate",
       own.branch_id AS "branchId", branch.code AS "branchCode", ownShift.name AS "requesterShift",
       target.id AS "targetAssignmentId", targetEmployee.full_name AS "targetName",

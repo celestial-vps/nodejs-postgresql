@@ -351,7 +351,7 @@ export function createInventoryPlanningService({
 
     async supplierScorecards({ days = 90, page = 1, limit = 20, search = '' } = {}, branchIds = null) {
       if (Array.isArray(branchIds) && !branchIds.length) return { data: [], periodDays: days, pagination: { page, limit, total: 0 } };
-      const searchFilter = search ? 'AND v.name ILIKE :search' : '';
+      const searchFilter = search ? 'AND v.name ILIKE $search' : '';
       const rows = await db.query(
         `WITH order_lines AS (
            SELECT po.id, po.vendor_id, po.order_date, po.expected_date, po.status,
@@ -360,8 +360,8 @@ export function createInventoryPlanningService({
            FROM purchase_orders po
            LEFT JOIN purchase_order_lines pol ON pol.purchase_order_id = po.id
            JOIN inventory_warehouses iw ON iw.id = po.warehouse_id
-           WHERE po.order_date >= CURRENT_DATE - (:days * INTERVAL '1 day')
-             AND (:branchIds::uuid[] IS NULL OR iw.branch_id = ANY(:branchIds::uuid[]))
+           WHERE po.order_date >= CURRENT_DATE - ($days * INTERVAL '1 day')
+             AND (CAST($branchIds AS uuid[]) IS NULL OR iw.branch_id = ANY(CAST($branchIds AS uuid[])))
            GROUP BY po.id
          ), receipt_dates AS (
            SELECT r.purchase_order_id, MAX(r.received_date) AS last_received_date
@@ -372,9 +372,9 @@ export function createInventoryPlanningService({
                   COUNT(DISTINCT sr.id)::integer AS return_count
            FROM supplier_returns sr
            JOIN supplier_return_lines srl ON srl.supplier_return_id = sr.id
-           WHERE sr.created_at >= CURRENT_DATE - (:days * INTERVAL '1 day')
+           WHERE sr.created_at >= CURRENT_DATE - ($days * INTERVAL '1 day')
              AND sr.status IN ('accepted', 'credited')
-             AND (:branchIds::uuid[] IS NULL OR sr.branch_id = ANY(:branchIds::uuid[]))
+             AND (CAST($branchIds AS uuid[]) IS NULL OR sr.branch_id = ANY(CAST($branchIds AS uuid[])))
            GROUP BY sr.vendor_id
          ), supplier_orders AS (
            SELECT ol.vendor_id,
@@ -425,14 +425,14 @@ export function createInventoryPlanningService({
          ), totals AS (SELECT COUNT(*)::integer AS total FROM filtered),
          page_rows AS (
            SELECT * FROM filtered ORDER BY score DESC, \"vendorName\"
-           LIMIT :limit OFFSET :offset
+           LIMIT $limit OFFSET $offset
          )
          SELECT totals.total, page_rows.* FROM totals
          LEFT JOIN page_rows ON true ORDER BY page_rows.score DESC, page_rows.\"vendorName\"`,
         {
-          replacements: {
+          bind: {
             days,
-            branchIds: Array.isArray(branchIds) ? branchIds : null,
+            branchIds: branchIds === null ? null : (Array.isArray(branchIds) ? branchIds : [branchIds]),
             limit,
             offset: (page - 1) * limit,
             ...(search ? { search: `%${search.replace(/[\\%_]/g, '\\$&')}%` } : {})
@@ -460,11 +460,74 @@ export function createInventoryPlanningService({
       };
     },
 
+    async stockAgeing({ search = '', warehouseId = null } = {}, branchIds = null) {
+      if (Array.isArray(branchIds) && !branchIds.length) return { summary: [], data: [] };
+      if (warehouseId) {
+        const warehouse = await models.InventoryWarehouse.findByPk(warehouseId);
+        if (!warehouse) throw new AppError(404, 'WAREHOUSE_NOT_FOUND', 'Gudang tidak ditemukan');
+        assertBranchAccess(warehouse.branchId, branchIds);
+      }
+      const rows = await db.query(`WITH balances AS (
+          SELECT b.item_type,b.product_id,b.raw_material_id,b.location_id,b.on_hand,b.average_cost,b.updated_at,
+            COALESCE(p.sku,rm.sku) AS sku,COALESCE(p.name,rm.name) AS item_name,
+            loc.code AS location_code,loc.name AS location_name,w.id AS warehouse_id,w.name AS warehouse_name,w.branch_id
+          FROM inventory_balances b JOIN inventory_locations loc ON loc.id=b.location_id
+          JOIN inventory_warehouses w ON w.id=loc.warehouse_id
+          LEFT JOIN products p ON p.id=b.product_id LEFT JOIN raw_materials rm ON rm.id=b.raw_material_id
+          WHERE b.on_hand>0 AND (CAST($branchIds AS uuid[]) IS NULL OR w.branch_id=ANY(CAST($branchIds AS uuid[])))
+            AND (CAST($warehouseId AS uuid) IS NULL OR w.id=CAST($warehouseId AS uuid))
+            AND ($search='' OR COALESCE(p.sku,rm.sku) ILIKE $term OR COALESCE(p.name,rm.name) ILIKE $term)
+        ), lot_totals AS (
+          SELECT item_type,product_id,raw_material_id,location_id,SUM(on_hand) AS lot_quantity
+          FROM inventory_lots WHERE on_hand>0 GROUP BY item_type,product_id,raw_material_id,location_id
+        ), lot_rows AS (
+          SELECT b.item_type,b.product_id,b.raw_material_id,b.location_id,b.sku,b.item_name,b.location_code,b.location_name,
+            b.warehouse_id,b.warehouse_name,
+            l.on_hand * LEAST(1,b.on_hand/NULLIF(t.lot_quantity,0)) AS quantity,
+            l.unit_cost AS unit_cost,GREATEST(0,current_date-l.received_at::date)::integer AS age_days
+          FROM inventory_lots l JOIN balances b ON b.item_type=l.item_type AND b.location_id=l.location_id
+            AND b.product_id IS NOT DISTINCT FROM l.product_id AND b.raw_material_id IS NOT DISTINCT FROM l.raw_material_id
+          JOIN lot_totals t ON t.item_type=l.item_type AND t.location_id=l.location_id
+            AND t.product_id IS NOT DISTINCT FROM l.product_id AND t.raw_material_id IS NOT DISTINCT FROM l.raw_material_id
+          WHERE l.on_hand>0
+        ), residual_rows AS (
+          SELECT b.item_type,b.product_id,b.raw_material_id,b.location_id,b.sku,b.item_name,b.location_code,b.location_name,
+            b.warehouse_id,b.warehouse_name,GREATEST(0,b.on_hand-COALESCE(t.lot_quantity,0)) AS quantity,
+            b.average_cost AS unit_cost,GREATEST(0,current_date-b.updated_at::date)::integer AS age_days
+          FROM balances b LEFT JOIN lot_totals t ON t.item_type=b.item_type AND t.location_id=b.location_id
+            AND t.product_id IS NOT DISTINCT FROM b.product_id AND t.raw_material_id IS NOT DISTINCT FROM b.raw_material_id
+          WHERE b.on_hand>COALESCE(t.lot_quantity,0)
+        ), all_rows AS (
+          SELECT * FROM lot_rows UNION ALL SELECT * FROM residual_rows
+        ), aged AS (
+          SELECT *,CASE WHEN age_days<=30 THEN '0-30' WHEN age_days<=60 THEN '31-60'
+            WHEN age_days<=90 THEN '61-90' ELSE '90+' END AS age_bucket FROM all_rows WHERE quantity>0
+        ) SELECT item_type AS "itemType",COALESCE(product_id,raw_material_id) AS "itemId",sku,
+          item_name AS "itemName",warehouse_id AS "warehouseId",warehouse_name AS "warehouseName",
+          location_id AS "locationId",location_code AS "locationCode",location_name AS "locationName",
+          age_bucket AS "ageBucket",SUM(quantity)::numeric(14,3) AS quantity,
+          SUM(quantity*unit_cost)::numeric(16,2) AS "inventoryValue",MIN(age_days)::integer AS "youngestDays",
+          MAX(age_days)::integer AS "oldestDays"
+          FROM aged GROUP BY item_type,product_id,raw_material_id,sku,item_name,warehouse_id,warehouse_name,
+            location_id,location_code,location_name,age_bucket
+          ORDER BY MAX(age_days) DESC,item_name,location_name LIMIT 1000`, {
+        bind: { branchIds: branchIds === null ? null : (Array.isArray(branchIds) ? branchIds : [branchIds]), warehouseId, search, term: `%${search.replace(/[\\%_]/g, '\\$&')}%` },
+        type: QueryTypes.SELECT
+      });
+      const summaryMap = new Map();
+      for (const row of rows) {
+        const current = summaryMap.get(row.ageBucket) ?? { ageBucket: row.ageBucket, quantity: 0, inventoryValue: 0, lineCount: 0 };
+        current.quantity += Number(row.quantity); current.inventoryValue += Number(row.inventoryValue); current.lineCount += 1;
+        summaryMap.set(row.ageBucket, current);
+      }
+      return { summary: [...summaryMap.values()].map((row) => ({ ...row, quantity: Number(row.quantity.toFixed(3)), inventoryValue: Number(row.inventoryValue.toFixed(2)) })), data: rows };
+    },
+
     async auditReport({ from, to, page = 1, limit = 20, eventType = 'all', search = '' }, branchIds = null) {
       if (Array.isArray(branchIds) && !branchIds.length) return { from, to, summary: { eventCount: 0, absoluteQuantityDelta: 0, absoluteValueDelta: 0, stocktakeLineCount: 0, writeoffLineCount: 0 }, data: [], pagination: { page, limit, total: 0 } };
-      const eventFilter = eventType === 'all' ? '' : 'AND e.event_type = :eventType';
+      const eventFilter = eventType === 'all' ? '' : 'AND e.event_type = $eventType';
       const searchFilter = search
-        ? 'AND (COALESCE(p.name, rm.name) ILIKE :search OR COALESCE(p.sku, rm.sku) ILIKE :search)'
+        ? 'AND (COALESCE(p.name, rm.name) ILIKE $search OR COALESCE(p.sku, rm.sku) ILIKE $search)'
         : '';
       const rows = await db.query(
         `WITH audit_rows AS (
@@ -483,10 +546,10 @@ export function createInventoryPlanningService({
            LEFT JOIN products p ON m.item_type = 'product' AND p.id = m.product_id
            LEFT JOIN raw_materials rm ON m.item_type = 'raw-material' AND rm.id = m.raw_material_id
            LEFT JOIN users u ON u.id = e.actor_id
-           WHERE e.occurred_at >= :fromDate::date
-             AND e.occurred_at < (:toDate::date + INTERVAL '1 day')
+           WHERE e.occurred_at >= CAST($fromDate AS date)
+             AND e.occurred_at < (CAST($toDate AS date) + INTERVAL '1 day')
              AND e.event_type IN ('adjustment', 'stocktake', 'writeoff', 'transfer', 'receipt')
-             AND (:branchIds::uuid[] IS NULL OR w.branch_id = ANY(:branchIds::uuid[]))
+             AND (CAST($branchIds AS uuid[]) IS NULL OR w.branch_id = ANY(CAST($branchIds AS uuid[])))
              ${eventFilter} ${searchFilter}
          ), totals AS (
            SELECT COUNT(*)::integer AS total,
@@ -498,16 +561,16 @@ export function createInventoryPlanningService({
            FROM audit_rows
          ), page_rows AS (
            SELECT * FROM audit_rows ORDER BY \"occurredAt\" DESC, \"eventId\", \"itemName\"
-           LIMIT :limit OFFSET :offset
+           LIMIT $limit OFFSET $offset
          )
          SELECT totals.*, page_rows.* FROM totals
          LEFT JOIN page_rows ON true
          ORDER BY page_rows.\"occurredAt\" DESC, page_rows.\"eventId\", page_rows.\"itemName\"`,
         {
-          replacements: {
+          bind: {
             fromDate: from,
             toDate: to,
-            branchIds: Array.isArray(branchIds) ? branchIds : null,
+            branchIds: branchIds === null ? null : (Array.isArray(branchIds) ? branchIds : [branchIds]),
             limit,
             offset: (page - 1) * limit,
             ...(eventType !== 'all' ? { eventType } : {}),

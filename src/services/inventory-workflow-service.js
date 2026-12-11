@@ -942,8 +942,9 @@ export function createInventoryWorkflowService({
 
     async listRecallTargets({ page = 1, limit = 20, search = '', type = 'all' } = {}, branchIds = null) {
       if (Array.isArray(branchIds) && !branchIds.length) return { data: [], pagination: { page, limit, total: 0 } };
-      const typeFilter = type === 'all' ? '' : 'AND target_type = :type';
-      const branchFilter = Array.isArray(branchIds) ? 'AND branch_id = ANY(:branchIds::uuid[])' : '';
+      const scopedBranchIds = branchIds === null ? null : (Array.isArray(branchIds) ? branchIds : [branchIds]);
+      const typeFilter = type === 'all' ? '' : 'AND target_type = $type';
+      const branchFilter = scopedBranchIds !== null ? 'AND branch_id = ANY(CAST($branchIds AS uuid[]))' : '';
       const rows = await db.query(
         `WITH targets AS (
            SELECT 'lot'::text AS target_type, l.id AS target_id, l.item_type,
@@ -972,16 +973,16 @@ export function createInventoryWorkflowService({
          )
          SELECT *, COUNT(*) OVER()::integer AS total_count
          FROM targets
-         WHERE (item_name ILIKE :search OR sku ILIKE :search OR identifier ILIKE :search)
+         WHERE (item_name ILIKE $search OR sku ILIKE $search OR identifier ILIKE $search)
            ${branchFilter}
            ${typeFilter}
          ORDER BY is_on_hold DESC, received_at ASC, item_name, identifier
-         LIMIT :limit OFFSET :offset`,
+         LIMIT $limit OFFSET $offset`,
         {
-          replacements: {
+          bind: {
             search: `%${search.replace(/[\\%_]/g, '\\$&')}%`,
             ...(type === 'all' ? {} : { type }),
-            ...(Array.isArray(branchIds) ? { branchIds } : {}),
+            ...(scopedBranchIds !== null ? { branchIds: scopedBranchIds } : {}),
             limit,
             offset: (page - 1) * limit
           },
@@ -1097,7 +1098,8 @@ export function createInventoryWorkflowService({
 
     async eligibleFulfillmentSales({ page = 1, limit = 20 } = {}, branchIds = null) {
       if (Array.isArray(branchIds) && !branchIds.length) return { data: [], pagination: { page, limit, total: 0 } };
-      const branchFilter = Array.isArray(branchIds) ? 'AND w.branch_id = ANY(:branchIds::uuid[])' : '';
+      const scopedBranchIds = branchIds === null ? null : (Array.isArray(branchIds) ? branchIds : [branchIds]);
+      const branchFilter = scopedBranchIds !== null ? 'AND w.branch_id = ANY(CAST($branchIds AS uuid[]))' : '';
       const [ids, countRows] = await Promise.all([
         db.query(
           `SELECT s.id
@@ -1109,8 +1111,8 @@ export function createInventoryWorkflowService({
                SELECT 1 FROM fulfillment_orders f WHERE f.sale_id = s.id
              )
            ORDER BY s.created_at DESC
-           LIMIT :limit OFFSET :offset`,
-          { replacements: { limit, offset: (page - 1) * limit, ...(Array.isArray(branchIds) ? { branchIds } : {}) }, type: QueryTypes.SELECT }
+           LIMIT $limit OFFSET $offset`,
+          { bind: { limit, offset: (page - 1) * limit, ...(scopedBranchIds !== null ? { branchIds: scopedBranchIds } : {}) }, type: QueryTypes.SELECT }
         ),
         db.query(
           `SELECT COUNT(*)::integer AS total
@@ -1121,7 +1123,7 @@ export function createInventoryWorkflowService({
              AND NOT EXISTS (
                SELECT 1 FROM fulfillment_orders f WHERE f.sale_id = s.id
              )`,
-          { replacements: Array.isArray(branchIds) ? { branchIds } : {}, type: QueryTypes.SELECT }
+          { bind: scopedBranchIds !== null ? { branchIds: scopedBranchIds } : {}, type: QueryTypes.SELECT }
         )
       ]);
       const orderedIds = ids.map((row) => row.id);

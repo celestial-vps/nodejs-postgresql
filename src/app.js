@@ -1,5 +1,6 @@
 import express from 'express';
 import cors from 'cors';
+import compression from 'compression';
 import helmet from 'helmet';
 import pinoHttp from 'pino-http';
 import { config } from './config/env.js';
@@ -16,6 +17,9 @@ import saleRoutes from './routes/sale-routes.js';
 import storeShippingRoutes from './routes/store-shipping-routes.js';
 import integrationRoutes from './routes/integration-routes.js';
 import externalApiRoutes from './routes/external-api-routes.js';
+import publicOrderTrackingRoutes from './routes/public-order-tracking-routes.js';
+import marketplaceOperationsRoutes from './routes/marketplace-operations-routes.js';
+import marketplaceOAuthRoutes from './routes/marketplace-oauth-routes.js';
 import reportRoutes from './routes/report-routes.js';
 import chatRoutes from './routes/chat-routes.js';
 import userRoleRoutes from './routes/user-role-routes.js';
@@ -55,6 +59,10 @@ import supportKnowledgeRoutes from './routes/support-knowledge-routes.js';
 import branchRoutes from './routes/branch-routes.js';
 import supplierPortalRoutes from './routes/supplier-portal-routes.js';
 import globalSearchRoutes from './routes/global-search-routes.js';
+import businessPlanningRoutes from './routes/business-planning-routes.js';
+import businessRiskRoutes from './routes/business-risk-routes.js';
+import governanceAnalyticsRoutes from './routes/governance-analytics-routes.js';
+import internalWorkflowRoutes from './routes/internal-workflow-routes.js';
 import { createAuditTrailMiddleware } from './middleware/audit-trail.js';
 import { requestSchemas } from './dto/request-schemas.js';
 import { successResponse } from './utils/api-response.js';
@@ -74,6 +82,7 @@ export function createApp() {
     },
     credentials: true
   }));
+  app.use(compression({ threshold: 1024 }));
   app.use(express.json({ limit: '64kb', strict: true }));
   app.use(express.urlencoded({ extended: false, limit: '16kb' }));
   app.use(pinoHttp({ logger, autoLogging: { ignore: (request) => request.url.startsWith('/health/') } }));
@@ -120,6 +129,10 @@ export function createApp() {
   app.use('/api/v1/equipment', equipmentRoutes);
   app.use('/api/v1/accounting', accountingRoutes);
   app.use('/api/v1/search', globalSearchRoutes);
+  app.use('/api/v1/business-planning', businessPlanningRoutes);
+  app.use('/api/v1/business-risk', businessRiskRoutes);
+  app.use('/api/v1/governance', governanceAnalyticsRoutes);
+  app.use('/api/v1/internal', internalWorkflowRoutes);
   app.use('/api/v1/supplier-finance', supplierFinanceRoutes);
   app.use('/api/v1/platform', platformGovernanceRoutes);
   app.use('/api/v1/inventory', inventoryRoutes);
@@ -148,6 +161,9 @@ export function createApp() {
   app.use('/api/v1/store-shipping', storeShippingRoutes);
   app.use('/api/v1/integrations', integrationRoutes);
   app.use('/api/v1/external', externalApiRoutes);
+  app.use('/api/v1/public/order-tracking', publicOrderTrackingRoutes);
+  app.use('/api/v1/marketplace', marketplaceOAuthRoutes);
+  app.use('/api/v1/marketplace', marketplaceOperationsRoutes);
   app.use('/api/v1/reports', reportRoutes);
   app.use('/api/v1/chat', chatRoutes);
 

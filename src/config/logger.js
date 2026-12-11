@@ -6,6 +6,7 @@ export const logger = pino({
   redact: [
     'req.headers.authorization',
     'req.headers.x-callback-token',
+    'req.url',
     'password',
     'token',
     'refreshToken'

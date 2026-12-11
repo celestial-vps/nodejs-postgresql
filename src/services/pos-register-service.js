@@ -147,6 +147,36 @@ export function createPosRegisterService({ db = sequelize, getUserBranchIds = li
       return { registerId, preferences: row.preferences, updatedAt: row.updatedAt };
     },
 
+    async getPeripherals(registerId, user) {
+      const register = await getRegister(user, registerId);
+      return { registerId, peripherals: register.metadata?.peripherals ?? [] };
+    },
+
+    async updatePeripherals(registerId, peripherals, actor) {
+      const register = await getRegister(actor, registerId, { requireActive: false });
+      const previous = Array.isArray(register.metadata?.peripherals) ? register.metadata.peripherals : [];
+      const priorById = new Map(previous.map((item) => [item.deviceId, item]));
+      const normalized = peripherals.map((item) => ({ ...item, status: priorById.get(item.deviceId)?.status ?? 'unknown', lastSeenAt: priorById.get(item.deviceId)?.lastSeenAt ?? null }));
+      const metadata = { ...(register.metadata ?? {}), peripherals: normalized };
+      await db.query(`UPDATE pos_registers SET metadata=CAST(:metadata AS jsonb),updated_by=:actorId,updated_at=now() WHERE id=:registerId`, {
+        replacements: { registerId, actorId: actor.id, metadata: JSON.stringify(metadata) }
+      });
+      return { registerId, peripherals: normalized };
+    },
+
+    async peripheralHeartbeat(registerId, deviceId, status, actor) {
+      const register = await getRegister(actor, registerId);
+      const peripherals = Array.isArray(register.metadata?.peripherals) ? register.metadata.peripherals : [];
+      const index = peripherals.findIndex((item) => item.deviceId === deviceId);
+      if (index < 0) throw new AppError(404, 'POS_PERIPHERAL_NOT_FOUND', 'Periferal tidak terdaftar pada register ini');
+      peripherals[index] = { ...peripherals[index], status, lastSeenAt: new Date().toISOString() };
+      const metadata = { ...(register.metadata ?? {}), peripherals };
+      await db.query(`UPDATE pos_registers SET metadata=CAST(:metadata AS jsonb),updated_at=now() WHERE id=:registerId`, {
+        replacements: { registerId, metadata: JSON.stringify(metadata) }
+      });
+      return { registerId, deviceId, status, lastSeenAt: peripherals[index].lastSeenAt };
+    },
+
     async getFavorites(registerId, user) {
       await getRegister(user, registerId);
       const [products, categories] = await Promise.all([

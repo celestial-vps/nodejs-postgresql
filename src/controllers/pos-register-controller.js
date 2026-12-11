@@ -30,6 +30,16 @@ export const getPreferences = asyncHandler(async (request, response) => {
   ));
 });
 
+export const getPeripherals = asyncHandler(async (request, response) => {
+  response.json(successResponse(await posRegisterService.getPeripherals(request.params.id, request.user)));
+});
+export const updatePeripherals = asyncHandler(async (request, response) => {
+  response.json(successResponse(await posRegisterService.updatePeripherals(request.params.id, request.body.peripherals, request.user)));
+});
+export const peripheralHeartbeat = asyncHandler(async (request, response) => {
+  response.json(successResponse(await posRegisterService.peripheralHeartbeat(request.params.id, request.params.deviceId, request.body.status, request.user)));
+});
+
 export const updatePreferences = asyncHandler(async (request, response) => {
   response.json(successResponse(
     await posRegisterService.updatePreferences(request.params.id, request.body.preferences, request.user)

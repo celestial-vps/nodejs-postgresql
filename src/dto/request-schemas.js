@@ -339,6 +339,10 @@ export const requestSchemas = {
     ? helpers.error('date.range')
     : value
   ).messages({ 'date.range': '"from" must be on or before "to"' }),
+  inventoryStockAgeingQuery: Joi.object({
+    search: Joi.string().trim().max(120).allow('').default(''),
+    warehouseId: uuid.optional()
+  }),
   inventoryWarehouseCreate: Joi.object({
     code: Joi.string().trim().uppercase().pattern(/^[A-Z0-9_-]{2,40}$/).required(),
     name: text(160).required(),
@@ -1374,10 +1378,21 @@ export const requestSchemas = {
   productList: Joi.object({
     page: Joi.number().integer().min(1).default(1),
     limit: Joi.number().integer().min(1).max(100).default(20),
+    cursorMode: Joi.boolean().default(false),
+    cursor: Joi.string().max(512).pattern(/^[A-Za-z0-9_-]+$/).optional(),
     search: Joi.string().trim().max(100).pattern(/^[^\u0000-\u001f\u007f]*$/).allow('').optional(),
     warehouseId: uuid.optional(),
     sortBy: Joi.string().valid('name', 'sku', 'category', 'salePrice', 'stock', 'active', 'createdAt').optional(),
     sortOrder: Joi.string().lowercase().valid('asc', 'desc').default('asc')
+  }).custom((value, helpers) => {
+    if (value.cursor && !value.cursorMode) return helpers.error('product.cursorModeRequired');
+    if (value.cursorMode && ((value.sortBy && value.sortBy !== 'name') || value.sortOrder !== 'asc')) {
+      return helpers.error('product.cursorSort');
+    }
+    return value;
+  }).messages({
+    'product.cursorModeRequired': 'cursorMode harus aktif saat cursor digunakan',
+    'product.cursorSort': 'Cursor katalog hanya mendukung urutan nama naik'
   }),
   productDataQualityList: Joi.object({
     page: Joi.number().integer().min(1).max(1000000).default(1),
@@ -1589,10 +1604,18 @@ export const requestSchemas = {
     limit: Joi.number().integer().min(1).max(100).default(20),
     status: Joi.string().valid('waiting', 'done', 'failed', 'voided')
   }),
+  publicOrderTrackingToken: Joi.object({
+    token: Joi.string().trim().pattern(/^[A-Za-z0-9_-]{40,64}$/).required()
+  }),
+  publicQueueEstimateParams: Joi.object({ branchId: uuid.required() }),
   saleSearch: Joi.object({
     q: Joi.string().trim().min(3).max(120).required(),
     limit: Joi.number().integer().min(1).max(50).default(20)
   }),
+  saleHandoff: Joi.object({ toShiftId: uuid.required(), reason: text(500).required() }),
+  saleHandoffDecisionParams: Joi.object({ handoffId: uuid.required() }),
+  saleHandoffDecision: Joi.object({ decision: Joi.string().valid('accepted', 'rejected').required(), decisionNote: text(500).allow('').default('') }),
+  saleInternalNote: Joi.object({ note: text(2000).required() }),
   posGiftCardCreate: Joi.object({
     amount: positiveAmount.required(),
     expiresAt: Joi.date().iso().greater('now').optional(),

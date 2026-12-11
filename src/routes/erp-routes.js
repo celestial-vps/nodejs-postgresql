@@ -9,13 +9,13 @@ import productCategoryRoutes from './product-category-routes.js';
 
 const router = Router();
 
-router.use(authenticate, authorize('admin'), attachBranchScope);
+const adminBranchScope = [authenticate, authorize('admin'), attachBranchScope];
 router.use('/product-categories', productCategoryRoutes);
-router.get('/purchases', validateQuery(schemas.resourceList), listPurchases);
-router.post('/purchases/q', validate(schemas.resourceList), listPurchases);
-router.post('/purchases', validate(schemas.purchaseCreate), createPurchase);
-router.get('/inventory-losses', validateQuery(schemas.resourceList), listLosses);
-router.post('/inventory-losses/q', validate(schemas.resourceList), listLosses);
-router.post('/inventory-losses', validate(schemas.inventoryLossCreate), createLoss);
+router.get('/purchases', ...adminBranchScope, validateQuery(schemas.resourceList), listPurchases);
+router.post('/purchases/q', ...adminBranchScope, validate(schemas.resourceList), listPurchases);
+router.post('/purchases', ...adminBranchScope, validate(schemas.purchaseCreate), createPurchase);
+router.get('/inventory-losses', ...adminBranchScope, validateQuery(schemas.resourceList), listLosses);
+router.post('/inventory-losses/q', ...adminBranchScope, validate(schemas.resourceList), listLosses);
+router.post('/inventory-losses', ...adminBranchScope, validate(schemas.inventoryLossCreate), createLoss);
 
 export default router;

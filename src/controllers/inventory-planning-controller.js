@@ -91,3 +91,7 @@ export const getSupplierScorecards = asyncHandler(async (request, response) => {
 export const getInventoryAuditReport = asyncHandler(async (request, response) => {
   response.json(successResponse(await inventoryPlanningService.auditReport(request.validatedQuery, request.branchIds)));
 });
+
+export const getInventoryStockAgeingReport = asyncHandler(async (request, response) => {
+  response.json(successResponse(await inventoryPlanningService.stockAgeing(request.validatedQuery, request.branchIds)));
+});

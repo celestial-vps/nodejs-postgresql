@@ -30,8 +30,15 @@ export function createHrisEmployeeExperienceService({ db = sequelize, idGenerato
           e.hire_date AS "hireDate", e.employment_end_date AS "employmentEndDate", e.status,
           e.branch_id AS "branchId", m.full_name AS "managerName", p.title AS "positionTitle"
           FROM hr_employees e
-          LEFT JOIN hr_employee_assignments a ON a.employee_id = e.id AND a.is_primary = true
-            AND a.effective_from <= current_date AND (a.effective_to IS NULL OR a.effective_to >= current_date)
+          LEFT JOIN LATERAL (
+            SELECT assignment.manager_employee_id, assignment.position_id
+            FROM hr_employee_assignments assignment
+            WHERE assignment.employee_id = e.id
+              AND assignment.effective_from <= current_date
+              AND (assignment.effective_to IS NULL OR assignment.effective_to >= current_date)
+            ORDER BY assignment.effective_from DESC, assignment.created_at DESC
+            LIMIT 1
+          ) a ON true
           LEFT JOIN hr_employees m ON m.id = a.manager_employee_id
           LEFT JOIN hr_positions p ON p.id = a.position_id
           WHERE (:search = '' OR e.full_name ILIKE :pattern OR e.employee_code ILIKE :pattern OR e.email ILIKE :pattern)

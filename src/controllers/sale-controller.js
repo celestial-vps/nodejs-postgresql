@@ -4,6 +4,8 @@ import { asyncHandler } from '../utils/async-handler.js';
 import { successResponse } from '../utils/api-response.js';
 import { posRiskControlService } from '../services/pos-risk-control-service.js';
 import { resendSaleReceipt } from '../services/sale-receipt-service.js';
+import { integrationService } from '../services/integration-service.js';
+import { saleOperationsService } from '../services/sale-operations-service.js';
 
 export const create = asyncHandler(async (request, response) => {
   const sale = await saleService.createSale({
@@ -12,6 +14,13 @@ export const create = asyncHandler(async (request, response) => {
     requester: request.user,
     idempotencyKey: request.validatedHeaders.idempotencyKey
   });
+  void integrationService.dispatch('sale.created', {
+    id: sale.id,
+    status: sale.status,
+    channel: sale.channel ?? 'in_store',
+    total: sale.total,
+    createdAt: sale.createdAt
+  }).catch(() => {});
   response.status(sale.status === 'waiting' ? 202 : 200).json(successResponse(saleDto(sale)));
 });
 
@@ -31,6 +40,42 @@ export const createSplitBill = asyncHandler(async (request, response) => {
 export const get = asyncHandler(async (request, response) => {
   const sale = await saleService.getSale(request.params.id, request.user);
   response.json(successResponse(saleDto(sale)));
+});
+
+export const handoffOpenSale = asyncHandler(async (request, response) => {
+  response.json(successResponse(await saleOperationsService.handoff({
+    saleId: request.params.id, toShiftId: request.body.toShiftId, reason: request.body.reason,
+    actorId: request.user.id, branchIds: request.branchIds
+  })));
+});
+
+export const listSaleHandoffTargets = asyncHandler(async (request, response) => {
+  response.json(successResponse(await saleOperationsService.handoffTargets(request.branchIds)));
+});
+
+export const listPendingSaleHandoffs = asyncHandler(async (request, response) => {
+  response.json(successResponse(await saleOperationsService.pendingHandoffs(request.user.id, request.branchIds)));
+});
+
+export const decideSaleHandoff = asyncHandler(async (request, response) => {
+  response.json(successResponse(await saleOperationsService.decideHandoff({
+    handoffId: request.params.handoffId, actorId: request.user.id,
+    decision: request.body.decision, decisionNote: request.body.decisionNote, branchIds: request.branchIds
+  })));
+});
+
+export const listSaleHandoffs = asyncHandler(async (request, response) => {
+  response.json(successResponse(await saleOperationsService.handoffHistory(request.params.id, request.branchIds)));
+});
+
+export const addSaleInternalNote = asyncHandler(async (request, response) => {
+  response.status(201).json(successResponse(await saleOperationsService.addNote({
+    saleId: request.params.id, note: request.body.note, actorId: request.user.id
+  })));
+});
+
+export const listSaleInternalNotes = asyncHandler(async (request, response) => {
+  response.json(successResponse(await saleOperationsService.listNotes(request.params.id)));
 });
 
 export const listMine = asyncHandler(async (request, response) => {

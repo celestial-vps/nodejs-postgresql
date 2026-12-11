@@ -7,18 +7,24 @@
     "node": ">=20"
   },
   "scripts": {
-    "start": "node src/server.js",
-    "dev": "node --watch src/server.js",
+    "start": "node --env-file=.env src/server.js",
+    "dev": "node --env-file=.env --watch src/server.js",
+    "dev:docker": "docker compose up --build",
+    "start:production": "node --env-file=.env.production src/server.js",
+    "prod:docker": "docker compose -f docker-compose.production.yml up -d --build",
     "test": "node --test",
     "admin:create": "node scripts/create-admin.js",
     "db:migrate": "node scripts/migrate.js",
     "db:seed-roles": "node scripts/seed-roles.js",
     "db:seed-erp": "node scripts/seed-erp.js",
     "db:seed-demo": "node scripts/seed-erp.js",
+    "db:seed-products": "node scripts/seed-products.js",
+    "db:seed-product-stock": "node scripts/seed-product-stock.js",
     "inventory:load-test": "node scripts/inventory-load-runner.js"
   },
   "dependencies": {
     "bcryptjs": "^2.4.3",
+    "compression": "^1.8.2",
     "cors": "^2.8.5",
     "dotenv": "^16.4.7",
     "express": "^4.21.2",

@@ -229,7 +229,7 @@ export function createHrisFinancialOperationsService({ db = sequelize, idGenerat
     async recruitmentAnalytics(from, to) {
       return db.query(`SELECT o.id,o.title,o.department,o.status,o.approved_budget,o.actual_cost,o.opening_date,o.closing_date,
         COUNT(c.id)::int AS candidates,COUNT(c.id) FILTER(WHERE c.stage='hired')::int AS hired,
-        AVG(EXTRACT(EPOCH FROM (c.hired_at-o.opening_date))/86400) FILTER(WHERE c.stage='hired' AND c.hired_at IS NOT NULL) AS average_days_to_fill,
+        AVG(EXTRACT(EPOCH FROM (c.hired_at-o.opening_date))/86400) FILTER(WHERE c.stage='hired' AND c.hired_at IS NOT NULL) AS average_days_to_fill
         FROM hr_job_openings o LEFT JOIN hr_candidates c ON c.opening_id=o.id
         WHERE o.opening_date BETWEEN :from AND :to GROUP BY o.id ORDER BY o.opening_date DESC`, { replacements: { from, to }, type: QueryTypes.SELECT });
     },
@@ -269,11 +269,11 @@ export function createHrisFinancialOperationsService({ db = sequelize, idGenerat
     },
     async expiringHrDocuments(withinDays = 60) {
       return db.query(`SELECT 'employee_document' AS source,d.id,d.employee_id,e.employee_code,e.full_name,d.title AS name,d.expiry_date AS expires_at
-        FROM hr_employee_documents d JOIN hr_employees e ON e.id=d.employee_id WHERE d.status='active' AND d.expiry_date BETWEEN CURRENT_DATE AND CURRENT_DATE+:days
+        FROM hr_employee_documents d JOIN hr_employees e ON e.id=d.employee_id WHERE d.status='active' AND d.expiry_date BETWEEN CURRENT_DATE AND CURRENT_DATE + (:days * INTERVAL '1 day')
         UNION ALL SELECT 'tax_document',d.id,d.employee_id,e.employee_code,e.full_name,d.document_type,d.expires_at
-        FROM hr_employee_tax_documents d JOIN hr_employees e ON e.id=d.employee_id WHERE d.status='active' AND d.expires_at BETWEEN CURRENT_DATE AND CURRENT_DATE+:days
+        FROM hr_employee_tax_documents d JOIN hr_employees e ON e.id=d.employee_id WHERE d.status='active' AND d.expires_at BETWEEN CURRENT_DATE AND CURRENT_DATE + (:days * INTERVAL '1 day')
         UNION ALL SELECT 'credential',d.id,d.employee_id,e.employee_code,e.full_name,d.credential_name,d.expires_at
-        FROM hr_employee_credentials d JOIN hr_employees e ON e.id=d.employee_id WHERE d.status='active' AND d.expires_at BETWEEN CURRENT_DATE AND CURRENT_DATE+:days
+        FROM hr_employee_credentials d JOIN hr_employees e ON e.id=d.employee_id WHERE d.status='active' AND d.expires_at BETWEEN CURRENT_DATE AND CURRENT_DATE + (:days * INTERVAL '1 day')
         ORDER BY expires_at`, { replacements: { days: withinDays }, type: QueryTypes.SELECT });
     },
     async expenseAnalytics(from, to) {

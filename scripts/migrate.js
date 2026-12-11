@@ -129,7 +129,24 @@ const migrations = [
   '124-pos-staff-tips',
   '125-scheduled-inventory-transfers',
   '126-store-shipping-zones',
-  '127-integration-webhooks'
+  '127-integration-webhooks',
+  '128-public-order-tracking',
+  '129-marketplace-channel-operations',
+  '130-webhook-retry-queue',
+  '131-layaway-installment-reminders',
+  '132-product-fuzzy-search',
+  '133-sale-handoffs-and-notes',
+  '134-sale-handoff-confirmations',
+  '135-business-planning-scenarios',
+  '136-business-planning-review-and-opening-progress',
+  '137-business-risk-register',
+  '138-marketplace-oauth-connections',
+  '139-courier-shipment-webhooks',
+  '140-marketplace-payout-reconciliation',
+  '141-sso-and-governance',
+  '142-internal-workflows',
+  '143-product-list-active-name-index',
+  '144-product-list-cursor-index'
 ];
 
 try {

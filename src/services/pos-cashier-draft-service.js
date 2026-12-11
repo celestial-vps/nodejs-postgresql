@@ -13,9 +13,9 @@ export function createPosCashierDraftService({ db = sequelize } = {}) {
         JOIN users u ON u.id = d.user_id
         JOIN inventory_warehouses w ON w.id = d.warehouse_id
         WHERE d.expires_at > NOW()
-          AND (d.user_id = :userId OR :allBranches OR w.branch_id = ANY(CAST(:branchIds AS uuid[])))
+          AND (d.user_id = $userId OR $allBranches OR w.branch_id = ANY(CAST($branchIds AS uuid[])))
         ORDER BY d.created_at DESC`, {
-        replacements: { userId, allBranches: branchIds === null, branchIds: branchIds ?? [] },
+        bind: { userId, allBranches: branchIds === null, branchIds: branchIds ?? [] },
         type: QueryTypes.SELECT
       });
     },
@@ -47,9 +47,9 @@ export function createPosCashierDraftService({ db = sequelize } = {}) {
     async remove(userId, id, branchIds) {
       const deleted = await db.query(`DELETE FROM pos_cashier_drafts d USING inventory_warehouses w
         WHERE w.id = d.warehouse_id AND d.id = :id
-          AND (d.user_id = :userId OR :allBranches OR w.branch_id = ANY(CAST(:branchIds AS uuid[])))
+          AND (d.user_id = $userId OR $allBranches OR w.branch_id = ANY(CAST($branchIds AS uuid[])))
         RETURNING d.id`, {
-        replacements: { userId, id, allBranches: branchIds === null, branchIds: branchIds ?? [] },
+        bind: { userId, id, allBranches: branchIds === null, branchIds: branchIds ?? [] },
         type: QueryTypes.SELECT
       });
       if (!deleted.length) throw new AppError(404, 'CASHIER_DRAFT_NOT_FOUND', 'Draft kasir tidak ditemukan');

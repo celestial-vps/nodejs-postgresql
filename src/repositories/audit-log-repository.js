@@ -7,6 +7,29 @@ export class AuditLogRepository {
   }
 
   findPage({ page, limit, userId, action, resourceType, outcome, from, to }) {
+    const where = this.buildWhere({ userId, action, resourceType, outcome, from, to });
+    return AuditLog.findAndCountAll({
+      where,
+      order: [['createdAt', 'DESC'], ['id', 'DESC']],
+      limit,
+      offset: (page - 1) * limit
+    });
+  }
+
+  findExportBatch({ userId, action, resourceType, outcome, from, to, after, limit }) {
+    const where = this.buildWhere({ userId, action, resourceType, outcome, from, to });
+    if (after) {
+      where[Op.and] = [
+        { [Op.or]: [
+          { createdAt: { [Op.lt]: after.createdAt } },
+          { [Op.and]: [{ createdAt: after.createdAt }, { id: { [Op.lt]: after.id } }] }
+        ] }
+      ];
+    }
+    return AuditLog.findAll({ where, order: [['createdAt', 'DESC'], ['id', 'DESC']], limit });
+  }
+
+  buildWhere({ userId, action, resourceType, outcome, from, to }) {
     const where = {};
     if (userId) where.userId = userId;
     if (action) where.action = action;
@@ -18,11 +41,6 @@ export class AuditLogRepository {
       if (to) where.createdAt[Op.lt] = to;
     }
 
-    return AuditLog.findAndCountAll({
-      where,
-      order: [['createdAt', 'DESC'], ['id', 'DESC']],
-      limit,
-      offset: (page - 1) * limit
-    });
+    return where;
   }
 }

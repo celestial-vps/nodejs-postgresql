@@ -22,6 +22,9 @@ import { createConfiguredReceivableReminderCron } from './services/receivable-re
 import { createLoyaltyPointsExpirationJob } from './services/loyalty-points-expiration-cron.js';
 import { createCustomerOrderScheduleJob } from './services/customer-order-schedule-cron.js';
 import { createConfiguredStoreTaskReminderCron } from './services/store-task-reminder-cron.js';
+import { createMarketplaceSyncCron } from './services/marketplace-sync-cron.js';
+import { createWebhookDeliveryCron } from './services/webhook-delivery-cron.js';
+import { createLayawayReminderCron } from './services/layaway-reminder-cron.js';
 import { databaseBackupService } from './services/database-backup-service.js';
 import { operationsMonitoringService } from './services/operations-monitoring-service.js';
 import { createMessage } from './services/chat-service.js';
@@ -43,6 +46,9 @@ let stopReceivableReminderCron = () => {};
 let stopLoyaltyPointsExpirationCron = () => {};
 let stopCustomerOrderScheduleCron = () => {};
 let stopStoreTaskReminderCron = () => {};
+let stopMarketplaceSyncCron = () => {};
+let stopWebhookDeliveryCron = () => {};
+let stopLayawayReminderCron = () => {};
 let stopDatabaseBackup = () => {};
 let stopOperationsMonitoring = () => {};
 const io = new SocketServer(server, {
@@ -127,51 +133,60 @@ async function start() {
   await redis.connect();
   await redis.ping();
 
-  producer = kafka.producer();
-  consumer = kafka.consumer({ groupId: config.KAFKA_GROUP_ID });
-  admin = kafka.admin();
-  const updateKafkaHealth = () => {
-    operationsMonitoringService.setKafkaConnected(healthState.kafkaProducer && healthState.kafkaConsumer);
-  };
-  producer.on(producer.events.CONNECT, () => { healthState.kafkaProducer = true; updateKafkaHealth(); });
-  producer.on(producer.events.DISCONNECT, () => { healthState.kafkaProducer = false; updateKafkaHealth(); });
-  consumer.on(consumer.events.CONNECT, () => { healthState.kafkaConsumer = true; updateKafkaHealth(); });
-  consumer.on(consumer.events.DISCONNECT, () => { healthState.kafkaConsumer = false; updateKafkaHealth(); });
-  consumer.on(consumer.events.CRASH, ({ payload }) => {
+  try {
+    producer = kafka.producer();
+    consumer = kafka.consumer({ groupId: config.KAFKA_GROUP_ID });
+    admin = kafka.admin();
+    const updateKafkaHealth = () => {
+      operationsMonitoringService.setKafkaConnected(healthState.kafkaProducer && healthState.kafkaConsumer);
+    };
+    producer.on(producer.events.CONNECT, () => { healthState.kafkaProducer = true; updateKafkaHealth(); });
+    producer.on(producer.events.DISCONNECT, () => { healthState.kafkaProducer = false; updateKafkaHealth(); });
+    consumer.on(consumer.events.CONNECT, () => { healthState.kafkaConsumer = true; updateKafkaHealth(); });
+    consumer.on(consumer.events.DISCONNECT, () => { healthState.kafkaConsumer = false; updateKafkaHealth(); });
+    consumer.on(consumer.events.CRASH, ({ payload }) => {
+      healthState.kafkaConsumer = false;
+      updateKafkaHealth();
+      logger.error(
+        { err: payload.error, restart: payload.restart },
+        'Kafka payment consumer crashed'
+      );
+    });
+    await producer.connect();
+    await consumer.connect();
+    await admin.connect();
+    await admin.createTopics({
+      waitForLeaders: true,
+      topics: [{ topic: PAYMENT_TOPIC, numPartitions: 3, replicationFactor: 1 }]
+    });
+    await consumer.subscribe({ topic: PAYMENT_TOPIC, fromBeginning: true });
+
+    const paymentService = createPaymentService(await createPaymentGateway());
+    await consumer.run({
+      autoCommit: false,
+      eachMessage: async ({ topic, partition, message }) => {
+        const event = JSON.parse(message.value.toString());
+        const parsed = requestSchemas.paymentEvent.validate(event, { abortEarly: false });
+        if (parsed.error) throw new Error('Invalid payment event received from Kafka');
+        await paymentService.process({ saleId: parsed.value.saleId });
+        await consumer.commitOffsets([{
+          topic,
+          partition,
+          offset: (BigInt(message.offset) + 1n).toString()
+        }]);
+      }
+    });
+    stopOutboxPublisher = startOutboxPublisher(producer);
+  } catch (error) {
+    if (config.NODE_ENV !== 'development') throw error;
+    healthState.kafkaProducer = false;
     healthState.kafkaConsumer = false;
-    updateKafkaHealth();
-    logger.error(
-      { err: payload.error, restart: payload.restart },
-      'Kafka payment consumer crashed'
-    );
-  });
-  await producer.connect();
-  await consumer.connect();
-  await admin.connect();
-  await admin.createTopics({
-    waitForLeaders: true,
-    topics: [{ topic: PAYMENT_TOPIC, numPartitions: 3, replicationFactor: 1 }]
-  });
-  await consumer.subscribe({ topic: PAYMENT_TOPIC, fromBeginning: true });
-
-  const paymentService = createPaymentService(await createPaymentGateway());
-
-  await consumer.run({
-    autoCommit: false,
-    eachMessage: async ({ topic, partition, message }) => {
-      const event = JSON.parse(message.value.toString());
-      const parsed = requestSchemas.paymentEvent.validate(event, { abortEarly: false });
-      if (parsed.error) throw new Error('Invalid payment event received from Kafka');
-      await paymentService.process({ saleId: parsed.value.saleId });
-      await consumer.commitOffsets([{
-        topic,
-        partition,
-        offset: (BigInt(message.offset) + 1n).toString()
-      }]);
-    }
-  });
-
-  stopOutboxPublisher = startOutboxPublisher(producer);
+    logger.warn({ err: error }, 'Kafka unavailable; starting local API without payment processing');
+    await Promise.allSettled([consumer?.disconnect(), producer?.disconnect(), admin?.disconnect()]);
+    producer = undefined;
+    consumer = undefined;
+    admin = undefined;
+  }
   const emailWorker = createConfiguredEmailWorker();
   if (emailWorker) {
     emailWorker.start();
@@ -200,6 +215,12 @@ async function start() {
   stopCustomerOrderScheduleCron = () => customerOrderScheduleTask.stop();
   const storeTaskReminderTask = createConfiguredStoreTaskReminderCron();
   stopStoreTaskReminderCron = () => storeTaskReminderTask.stop();
+  const marketplaceSyncTask = createMarketplaceSyncCron().start();
+  stopMarketplaceSyncCron = () => marketplaceSyncTask.stop();
+  const webhookDeliveryTask = createWebhookDeliveryCron().start();
+  stopWebhookDeliveryCron = () => webhookDeliveryTask.stop();
+  const layawayReminderTask = createLayawayReminderCron().start();
+  stopLayawayReminderCron = () => layawayReminderTask.stop();
   const databaseBackupTask = databaseBackupService.start();
   stopDatabaseBackup = () => databaseBackupTask.stop();
   const operationsMonitoringTask = operationsMonitoringService.start();
@@ -223,6 +244,9 @@ async function start() {
     stopLoyaltyPointsExpirationCron();
     stopCustomerOrderScheduleCron();
     stopStoreTaskReminderCron();
+    stopMarketplaceSyncCron();
+    stopWebhookDeliveryCron();
+    stopLayawayReminderCron();
     stopDatabaseBackup();
     stopOperationsMonitoring();
     await stopEmailWorker();
@@ -230,9 +254,9 @@ async function start() {
     server.close();
     io.close();
     await Promise.allSettled([
-      consumer.disconnect(),
-      producer.disconnect(),
-      admin.disconnect(),
+      consumer?.disconnect(),
+      producer?.disconnect(),
+      admin?.disconnect(),
       redis.quit(),
       sequelize.close()
     ]);
@@ -252,6 +276,9 @@ start().catch(async (error) => {
   stopReceivableReminderCron();
   stopLoyaltyPointsExpirationCron();
   stopCustomerOrderScheduleCron();
+  stopMarketplaceSyncCron();
+  stopWebhookDeliveryCron();
+  stopLayawayReminderCron();
   stopDatabaseBackup();
   stopOperationsMonitoring();
   await stopEmailWorker();

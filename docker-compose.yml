@@ -4,7 +4,7 @@ services:
     environment:
       POSTGRES_DB: pos
       POSTGRES_USER: pos
-      POSTGRES_PASSWORD: change-me
+      POSTGRES_PASSWORD: dev-local-change-me
     ports:
       - "127.0.0.1:5432:5432"
     volumes:
@@ -62,10 +62,10 @@ services:
     build:
       context: .
     env_file:
-      - .env
+      - .env.dev
     environment:
       NODE_ENV: development
-      DATABASE_URL: postgres://pos:change-me@postgres:5432/pos
+      DATABASE_URL: postgres://pos:dev-local-change-me@postgres:5432/pos
       REDIS_URL: redis://redis:6379
       KAFKA_BROKERS: kafka:9092
       PAYMENT_PROVIDER: mock
@@ -74,6 +74,7 @@ services:
       - "127.0.0.1:3000:3000"
     volumes:
       - product-uploads:/app/uploads
+      - private-documents:/app/private
     depends_on:
       postgres:
         condition: service_healthy
@@ -88,3 +89,4 @@ volumes:
   redis-data:
   kafka-data:
   product-uploads:
+  private-documents:

@@ -147,6 +147,22 @@ export async function login({ email, password }, details = {}) {
   return authDto(userDto(sessionUser, roleCode), session.accessToken, session.refreshToken);
 }
 
+export async function loginSso({ email }, details = {}) {
+  const user = await users.findByEmail(String(email ?? '').trim().toLowerCase());
+  if (!user || !user.active) throw new AppError(401, 'SSO_ACCOUNT_NOT_LINKED', 'Akun SSO tidak terhubung ke akun aktif di aplikasi');
+  const roleCode = await getActiveRoleCode(user);
+  if (!roleCode) throw new AppError(403, 'ROLE_INACTIVE', 'Role akun tidak aktif');
+  if (user.mfaEnabled) {
+    return { mfaRequired: true, challengeToken: jwt.sign(
+      { sub: user.id, typ: 'mfa-challenge' }, config.JWT_ACCESS_SECRET,
+      { expiresIn: '5m', jwtid: randomUUID(), issuer: 'retail-pos-mfa' }
+    ) };
+  }
+  const sessionUser = userWithRole(user, roleCode);
+  const session = await createSession(sessionUser, details);
+  return authDto(userDto(sessionUser, roleCode), session.accessToken, session.refreshToken);
+}
+
 export async function completeMfaLogin({ challengeToken, code }, details = {}) {
   let challenge;
   try {

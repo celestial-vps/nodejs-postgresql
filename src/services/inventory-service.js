@@ -766,7 +766,7 @@ export function createInventoryService({
              AND lot.expiry_date < CURRENT_DATE + INTERVAL '30 days' AND (:branchIds::uuid[] IS NULL OR lw.branch_id = ANY(:branchIds::uuid[])))::integer AS "expiringLots",
          COALESCE((SELECT SUM(b.on_hand * b.average_cost) FROM inventory_balances b JOIN inventory_locations bl ON bl.id = b.location_id JOIN inventory_warehouses bw ON bw.id = bl.warehouse_id WHERE (:branchIds::uuid[] IS NULL OR bw.branch_id = ANY(:branchIds::uuid[]))), 0)::numeric AS "inventoryValue",
          NOW() AS "measuredAt"`,
-      { replacements: { branchIds: Array.isArray(branchIds) ? branchIds : null }, type: QueryTypes.SELECT }
+      { replacements: { branchIds: Array.isArray(branchIds) ? `{${branchIds.join(',')}}` : null }, type: QueryTypes.SELECT }
     );
     return {
       pendingApprovals: Number(metrics.pendingApprovals),

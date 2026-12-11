@@ -5,6 +5,8 @@ import { logger } from './logger.js';
 export const redis = config.redisConfig.url
   ? new Redis(config.redisConfig.url, {
       ...(config.redisConfig.password ? { password: config.redisConfig.password } : {}),
+      connectTimeout: 5000,
+      commandTimeout: 3000,
       maxRetriesPerRequest: 2,
       enableReadyCheck: true,
       lazyConnect: true
@@ -13,6 +15,8 @@ export const redis = config.redisConfig.url
       host: config.redisConfig.host,
       port: config.redisConfig.port,
       ...(config.redisConfig.password ? { password: config.redisConfig.password } : {}),
+      connectTimeout: 5000,
+      commandTimeout: 3000,
       maxRetriesPerRequest: 2,
       enableReadyCheck: true,
       lazyConnect: true

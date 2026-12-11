@@ -1,5 +1,6 @@
 import { ProductCategoryRepository } from '../repositories/product-category-repository.js';
 import { AppError } from '../utils/errors.js';
+import { invalidatePublicProductListCache } from './product-list-cache.js';
 
 const repository = new ProductCategoryRepository();
 
@@ -16,6 +17,7 @@ export function createProductCategoryService({ productCategoryRepository = repos
     async update(id, input) {
       const category = await productCategoryRepository.update(id, input);
       if (!category) throw new AppError(404, 'RESOURCE_NOT_FOUND', 'Product category not found');
+      await invalidatePublicProductListCache();
       return category;
     },
 

@@ -37,6 +37,19 @@ Backend Point of Sale untuk retail menggunakan Node.js 20+, Express, Joi, Postgr
 
 API lokal: `http://localhost:3000`. Jika database belum tersedia, migrasi/startup akan gagal secara eksplisit; jalankan migration sebelum API.
 
+## Docker development dan VPS production
+
+- `docker compose up -d --build` menjalankan API, PostgreSQL, Redis, dan Kafka dalam jaringan Docker. API memakai `.env.dev`, jadi koneksi antarkontainer memakai hostname service `postgres`, `redis`, dan `kafka`; tidak perlu mengisi IP Docker manual. Ubah password development lokal di `.env.dev` dan `docker-compose.yml` bila dipakai oleh orang lain.
+- `.env.dev` dan `.env.production` sengaja tidak dilacak Git. Template production tersedia secara lokal dengan nilai endpoint dan secret kosong; isi alamat database/Redis/Kafka VPS, domain UI pada `CORS_ORIGINS`, secret JWT, kredensial provider, serta admin bootstrap sebelum menjalankan container.
+- `docker-compose.production.yml` hanya menjalankan API, karena database, Redis, dan Kafka production diasumsikan sudah disediakan di VPS/VPC. API hanya bind ke `127.0.0.1:3000` untuk diproxy oleh Nginx/Caddy. Saat konfigurasi lengkap, jalankan `docker compose -f docker-compose.production.yml up -d --build` dari backend.
+- Untuk deployment production, buat backup database/volume, pasang TLS dan firewall di reverse proxy, batasi port database/Redis/Kafka ke jaringan privat, dan simpan salinan environment di secret manager VPS.
+
+Migration 141 menambahkan SSO OIDC, tinjauan akses, persetujuan ekspor sensitif dua pihak, definisi dan ringkasan KPI, serta pencatatan funnel toko. Governance dan analitik tersedia di `/api/v1/governance`; kirim event storefront lewat `POST /storefront/events`. Konfigurasikan `SSO_PROVIDERS_JSON` dan `SSO_FRONTEND_CALLBACK_URL` setelah membuat aplikasi OIDC. Akun SSO harus sudah ada di sistem dan emailnya harus terverifikasi.
+
+API perbandingan harga pemasok membaca kontrak aktif pada `/api/v1/governance/vendors/price-comparison`. Marketplace payout saat ini direkonsiliasi lewat CSV provider; otomasi settlement API memerlukan kredensial dan akses endpoint dari masing-masing marketplace.
+
+Migration 142 menambah histori perubahan produk, persetujuan perubahan harga oleh pengguna kedua, produk pengganti, pengumuman internal dengan tanda baca, kasus layanan pelanggan, serta preferensi dan tampilan tersimpan per pengguna. API-nya ada pada `/api/v1/internal`; frontend admin tersedia di `/admin/internal-workflows`. Scorecard pemasok menghitung ketepatan waktu, kelengkapan kuantitas, dan hasil inspeksi dari PO/penerimaan yang sudah dicatat.
+
 ## POS operational controls
 
 Migration `080-pos-operational-controls` menambahkan dana kas kecil metode imprest, transaksi dan serah-terima kas, impor mutasi bank CSV, serta slot pickup dengan kapasitas per gudang. Jalankan migrasi melalui `npm run db:migrate` sebelum menggunakan endpoint `/api/v1/pos/cash-funds`, `/api/v1/pos/cash-handoffs`, `/api/v1/pos/bank-statements`, dan `/api/v1/pos/fulfillment/pickup-slots`.

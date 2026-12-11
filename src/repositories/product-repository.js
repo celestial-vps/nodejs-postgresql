@@ -1,5 +1,10 @@
 import { Op, literal } from 'sequelize';
+import { QueryTypes } from 'sequelize';
+import { sequelize } from '../config/database.js';
 import { Product, ProductBarcodeAlias, ProductCategory, Vendor } from '../config/models.js';
+import { AppError } from '../utils/errors.js';
+
+const fuzzySearchMaxEstimatedRows = 100000;
 
 export class ProductRepository {
   findById(id, transaction) {
@@ -45,8 +50,10 @@ export class ProductRepository {
     return Vendor.findOne({ where: { id, active: true }, attributes: ['id', 'name'] });
   }
 
-  async findPage({ page, limit, search, activeOnly, sortBy = 'name', sortOrder = 'asc' }) {
+  async findPage({ page, limit, search, activeOnly, cursorMode = false, cursor, sortBy = 'name', sortOrder = 'asc' }) {
+    if (cursorMode) return this.findCursorPage({ limit, search, activeOnly, cursor });
     const where = {};
+    let aliasProductIds = [];
     if (activeOnly) where.active = true;
     if (search) {
       const escaped = search.replace(/[\\%_]/g, '\\$&');
@@ -55,15 +62,23 @@ export class ProductRepository {
         attributes: ['productId'],
         raw: true
       });
+      aliasProductIds = [...new Set(aliases.map((row) => row.productId))];
       where[Op.or] = [
         { name: { [Op.iLike]: `%${escaped}%` } },
         { sku: { [Op.iLike]: `%${escaped}%` } },
         { barcode: { [Op.iLike]: `%${escaped}%` } },
         { category: { [Op.iLike]: `%${escaped}%` } },
-        ...(aliases.length ? [{ id: { [Op.in]: [...new Set(aliases.map((row) => row.productId))] } }] : [])
+        ...(aliasProductIds.length ? [{ id: { [Op.in]: aliasProductIds } }] : [])
       ];
     }
-    return Product.findAndCountAll({
+    const isLargeCatalog = search?.trim().length >= 3
+      ? await this.isLargeCatalog()
+      : false;
+    if (isLargeCatalog && search) {
+      const matchCount = await this.countProductMatches(search, activeOnly);
+      if (matchCount === 0 && !aliasProductIds.length) return { count: 0, rows: [] };
+    }
+    const result = await Product.findAndCountAll({
       where,
       include: [
         { model: ProductCategory, as: 'productCategory', attributes: ['name'] },
@@ -74,6 +89,114 @@ export class ProductRepository {
       limit,
       offset: (page - 1) * limit
     });
+    if (!search || result.count > 0 || search.trim().length < 3) return result;
+    if (isLargeCatalog) return { count: 0, rows: [] };
+
+    const fuzzyRows = await sequelize.query(`SELECT p.id,COUNT(*) OVER()::integer AS total
+      FROM products p WHERE (:activeOnly=false OR p.active=true) AND (
+        p.name % :search OR p.sku % :search OR COALESCE(p.category,'') % :search OR COALESCE(p.barcode,'') % :search
+        OR EXISTS (SELECT 1 FROM product_barcode_aliases a WHERE a.product_id=p.id AND a.active=true AND a.barcode % :search)
+      ) ORDER BY GREATEST(similarity(p.name,:search),similarity(p.sku,:search),
+        similarity(COALESCE(p.category,''),:search),similarity(COALESCE(p.barcode,''),:search)) DESC,p.name
+      LIMIT :limit OFFSET :offset`, {
+      replacements: { activeOnly, search: search.trim(), limit, offset: (page - 1) * limit },
+      type: QueryTypes.SELECT
+    });
+    if (!fuzzyRows.length) return { count: 0, rows: [] };
+    const ids = fuzzyRows.map((row) => row.id);
+    const products = await Product.findAll({
+      where: { id: { [Op.in]: ids } },
+      include: [
+        { model: ProductCategory, as: 'productCategory', attributes: ['name'] },
+        { model: Vendor, attributes: ['name'] }
+      ]
+    });
+    const byId = new Map(products.map((product) => [product.id, product]));
+    return { count: Number(fuzzyRows[0].total), rows: ids.map((id) => byId.get(id)).filter(Boolean) };
+  }
+
+  async isLargeCatalog() {
+    const [catalogStats] = await sequelize.query(
+      'SELECT reltuples::bigint AS estimated_rows FROM pg_class WHERE oid = to_regclass(:tableName)',
+      { replacements: { tableName: 'products' }, type: QueryTypes.SELECT }
+    );
+    return Number(catalogStats?.estimated_rows ?? 0) > fuzzySearchMaxEstimatedRows;
+  }
+
+  async countProductMatches(search, activeOnly) {
+    const activeFilter = activeOnly ? 'p.active=true AND' : '';
+    const pattern = `%${search.replace(/[\\%_]/g, '\\$&')}%`;
+    const [result] = await sequelize.query(`SELECT COUNT(*)::integer AS count FROM products p
+      WHERE ${activeFilter} (
+        p.name ILIKE :pattern OR p.sku ILIKE :pattern OR p.barcode ILIKE :pattern OR p.category ILIKE :pattern
+      )`, {
+      replacements: { pattern },
+      type: QueryTypes.SELECT
+    });
+    return Number(result?.count ?? 0);
+  }
+
+  async findCursorPage({ limit, search, activeOnly, cursor }) {
+    let cursorState = null;
+    if (cursor) {
+      try {
+        cursorState = JSON.parse(Buffer.from(cursor, 'base64url').toString('utf8'));
+      } catch {
+        throw new AppError(400, 'INVALID_PRODUCT_CURSOR', 'Cursor katalog produk tidak valid');
+      }
+      if (typeof cursorState?.name !== 'string' || typeof cursorState?.id !== 'string' || !/^[\da-f-]{36}$/i.test(cursorState.id)) {
+        throw new AppError(400, 'INVALID_PRODUCT_CURSOR', 'Cursor katalog produk tidak valid');
+      }
+    }
+    const where = {};
+    let aliasProductIds = [];
+    if (activeOnly) where.active = true;
+    if (search) {
+      const escaped = search.replace(/[\\%_]/g, '\\$&');
+      const aliases = await ProductBarcodeAlias.findAll({
+        where: { active: true, barcode: { [Op.iLike]: `%${escaped}%` } },
+        attributes: ['productId'],
+        raw: true
+      });
+      aliasProductIds = [...new Set(aliases.map((row) => row.productId))];
+      where[Op.or] = [
+        { name: { [Op.iLike]: `%${escaped}%` } },
+        { sku: { [Op.iLike]: `%${escaped}%` } },
+        { barcode: { [Op.iLike]: `%${escaped}%` } },
+        { category: { [Op.iLike]: `%${escaped}%` } },
+        ...(aliasProductIds.length ? [{ id: { [Op.in]: aliasProductIds } }] : [])
+      ];
+    }
+    if (cursorState) {
+      where[Op.and] = [
+        ...(where[Op.or] ? [{ [Op.or]: where[Op.or] }] : []),
+        { [Op.or]: [{ name: { [Op.gt]: cursorState.name } }, { [Op.and]: [{ name: cursorState.name }, { id: { [Op.gt]: cursorState.id } }] }] }
+      ];
+      delete where[Op.or];
+    }
+    if (search) {
+      const isLargeCatalog = await this.isLargeCatalog();
+      if (isLargeCatalog) {
+        const matchCount = await this.countProductMatches(search, activeOnly);
+        if (matchCount === 0 && !aliasProductIds.length) return { rows: [], hasMore: false, nextCursor: null };
+      }
+    }
+    const rows = await Product.findAll({
+      where,
+      include: [
+        { model: ProductCategory, as: 'productCategory', attributes: ['name'] },
+        { model: Vendor, attributes: ['name'] }
+      ],
+      order: [['name', 'ASC'], ['id', 'ASC']],
+      limit: limit + 1
+    });
+    const hasMore = rows.length > limit;
+    if (hasMore) rows.pop();
+    const finalRow = rows.at(-1);
+    const nextCursor = hasMore && finalRow
+      ? Buffer.from(JSON.stringify({ name: finalRow.name, id: finalRow.id })).toString('base64url')
+      : null;
+    return { rows, hasMore, nextCursor };
   }
 
   async create(values, transaction) {
@@ -81,9 +204,9 @@ export class ProductRepository {
     return transaction ? this.findById(product.id, transaction) : product;
   }
 
-  async update(id, values) {
-    const [count] = await Product.update(values, { where: { id } });
-    return count ? this.findById(id) : null;
+  async update(id, values, transaction) {
+    const [count] = await Product.update(values, { where: { id }, ...(transaction ? { transaction } : {}) });
+    return count ? this.findById(id, transaction) : null;
   }
 
   async changeStock(id, adjustment) {

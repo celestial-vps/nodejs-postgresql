@@ -2,22 +2,39 @@ import * as productService from '../services/product-service.js';
 import { productDto } from '../dto/product-dto.js';
 import { asyncHandler } from '../utils/async-handler.js';
 import { successResponse } from '../utils/api-response.js';
+import { productImageSearchService } from '../services/product-image-search-service.js';
+import { getOrLoadPublicProductList } from '../services/product-list-cache.js';
 
 export const list = asyncHandler(async (request, response) => {
   const isAdmin = request.user?.role === 'admin';
   const includeInventoryDetails = Boolean(request.user);
-  const result = await productService.listProducts(request.validatedQuery, isAdmin);
-  response.json({
+  const query = request.validatedQuery;
+  const formatResult = async () => {
+    const result = await productService.listProducts(query, isAdmin);
+    return {
     ...result,
     data: result.data.map((product) => productDto(product, {
       includeCostPrice: isAdmin,
       includeInventoryDetails
     }))
-  });
+    };
+  };
+  const publicCacheable = !request.user && !query.warehouseId && query.page <= 10 && query.limit <= 100;
+  if (publicCacheable) {
+    const result = await getOrLoadPublicProductList(query, formatResult);
+    response.set('Cache-Control', 'public, max-age=0, s-maxage=30, stale-while-revalidate=15');
+    response.vary('Authorization');
+    return response.json(result);
+  }
+  response.json(await formatResult());
 });
 
 export const listDataQuality = asyncHandler(async (request, response) => {
   response.json(successResponse(await productService.listProductDataQuality(request.validatedQuery)));
+});
+
+export const searchByImage = asyncHandler(async (request, response) => {
+  response.json(successResponse(await productImageSearchService.search({ image: request.file, isAdmin: request.user?.role === 'admin' })));
 });
 
 export const get = asyncHandler(async (request, response) => {
@@ -62,7 +79,7 @@ export const previewImport = asyncHandler(async (request, response) => {
 
 export const update = asyncHandler(async (request, response) => {
   response.json(successResponse(
-    productDto(await productService.updateProduct(request.params.id, request.body), { includeCostPrice: true })
+    productDto(await productService.updateProduct(request.params.id, request.body, request.user.id), { includeCostPrice: true })
   ));
 });
 
@@ -77,12 +94,12 @@ export const changeStock = asyncHandler(async (request, response) => {
 
 export const deactivate = asyncHandler(async (request, response) => {
   response.json(successResponse(
-    productDto(await productService.updateProduct(request.params.id, { active: false }), { includeCostPrice: true })
+    productDto(await productService.updateProduct(request.params.id, { active: false }, request.user.id), { includeCostPrice: true })
   ));
 });
 
 export const uploadImage = asyncHandler(async (request, response) => {
   response.json(successResponse(
-    productDto(await productService.replaceProductImage(request.params.id, request.file), { includeCostPrice: true })
+    productDto(await productService.replaceProductImage(request.params.id, request.file, request.user.id), { includeCostPrice: true })
   ));
 });

@@ -10,18 +10,21 @@ import {
   listDataQuality,
   listBarcodeAliases,
   previewImport,
+  searchByImage,
   update,
   uploadImage
 } from '../controllers/product-controller.js';
 import { authenticate, authorize, optionalAuthenticate } from '../middleware/auth.js';
 import { validate, validateQuery, validateUuidParam } from '../middleware/validate.js';
 import { uploadProductImage } from '../middleware/upload-product-image.js';
+import { uploadProductSearchImage } from '../middleware/upload-product-search-image.js';
 import { requestSchemas } from '../dto/request-schemas.js';
 
 const router = Router();
 
 router.param('id', validateUuidParam);
 router.get('/', optionalAuthenticate, validateQuery(requestSchemas.productList), list);
+router.post('/search-by-image', optionalAuthenticate, uploadProductSearchImage, searchByImage);
 router.get('/data-quality', authenticate, authorize('admin'), validateQuery(requestSchemas.productDataQualityList), listDataQuality);
 router.post('/import-preview', authenticate, authorize('admin'), validate(requestSchemas.productImportPreview), previewImport);
 router.get('/:id/barcode-aliases', authenticate, authorize('admin'), listBarcodeAliases);

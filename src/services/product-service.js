@@ -10,6 +10,7 @@ import { Product, ProductBarcodeAlias } from '../config/models.js';
 import { productCreateMapper } from '../mappers/product-mapper.js';
 import { getVerifiedImageExtension } from '../utils/image-validation.js';
 import { AppError } from '../utils/errors.js';
+import { invalidatePublicProductListCache } from './product-list-cache.js';
 import { inventoryService as defaultInventoryService } from './inventory-service.js';
 
 const products = new ProductRepository();
@@ -100,10 +101,11 @@ export function createProductService({
     },
 
     async listProducts(query, canSeeInactive = false) {
-      const { count, rows } = await productRepository.findPage({
+      const result = await productRepository.findPage({
         ...query,
         activeOnly: !canSeeInactive
       });
+      const { rows } = result;
       let data = rows;
       if (query.warehouseId) {
         const availability = await inventory.getPosAvailability(
@@ -115,7 +117,18 @@ export function createProductService({
           stock: availability.get(product.id) ?? 0
         }));
       }
-      return { data, pagination: { page: query.page, limit: query.limit, total: count } };
+      if (query.cursorMode) {
+        return {
+          data,
+          pagination: {
+            page: 1,
+            limit: query.limit,
+            hasMore: result.hasMore,
+            nextCursor: result.nextCursor
+          }
+        };
+      }
+      return { data, pagination: { page: query.page, limit: query.limit, total: result.count } };
     },
 
     async listProductDataQuality({ page = 1, limit = 20 }) {
@@ -205,18 +218,21 @@ export function createProductService({
       const values = productCreateMapper(await validateReferences(input));
       const initialStock = Number(values.stock ?? 0);
       try {
-        if (initialStock <= 0) return await productRepository.create(values);
-        return await db.transaction(async (transaction) => {
-          const product = await productRepository.create({ ...values, stock: 0 }, transaction);
-          await inventory.receive({
-            notes: 'Initial product stock',
-            lines: [{
-              itemType: 'product', itemId: product.id, quantity: initialStock,
-              unitCost: values.costPrice
-            }]
-          }, actorId, transaction);
-          return productRepository.findById(product.id, transaction);
-        });
+        const product = initialStock <= 0
+          ? await productRepository.create(values)
+          : await db.transaction(async (transaction) => {
+              const created = await productRepository.create({ ...values, stock: 0 }, transaction);
+              await inventory.receive({
+                notes: 'Initial product stock',
+                lines: [{
+                  itemType: 'product', itemId: created.id, quantity: initialStock,
+                  unitCost: values.costPrice
+                }]
+              }, actorId, transaction);
+              return productRepository.findById(created.id, transaction);
+            });
+        await invalidatePublicProductListCache();
+        return product;
       } catch (error) {
         if (error instanceof UniqueConstraintError &&
             error.original?.constraint === 'products_parent_variant_attributes_unique') {
@@ -226,17 +242,18 @@ export function createProductService({
       }
     },
 
-    async updateProduct(id, input) {
+    async updateProduct(id, input, actorId = null) {
       const hasReferences = Object.hasOwn(input, 'categoryId') || Object.hasOwn(input, 'vendorId') ||
         Object.hasOwn(input, 'parentProductId') || Object.hasOwn(input, 'variantAttributes');
       const existingProduct = hasReferences ? await productRepository.findById(id) : null;
       if (hasReferences && !existingProduct) throw new AppError(404, 'PRODUCT_NOT_FOUND', 'Product not found');
       try {
-        const updated = await productRepository.update(
-          id,
-          productCreateMapper(await validateReferences(input, existingProduct))
-        );
+        const updated = await db.transaction(async (transaction) => {
+          await db.query(`SELECT set_config('app.actor_id',:actor,true)`, { replacements: { actor: actorId ?? '' }, transaction });
+          return productRepository.update(id, productCreateMapper(await validateReferences(input, existingProduct)), transaction);
+        });
         if (!updated) throw new AppError(404, 'PRODUCT_NOT_FOUND', 'Product not found');
+        await invalidatePublicProductListCache();
         return updated;
       } catch (error) {
         if (error instanceof UniqueConstraintError &&
@@ -256,7 +273,7 @@ export function createProductService({
       return productRepository.findById(id);
     },
 
-    async replaceProductImage(id, file) {
+    async replaceProductImage(id, file, actorId = null) {
       if (!file) throw new AppError(400, 'IMAGE_REQUIRED', 'Upload one image using the image field');
       let savedPath = file.path;
       try {
@@ -272,10 +289,12 @@ export function createProductService({
 
         const existing = await productRepository.findById(id);
         if (!existing) throw new AppError(404, 'PRODUCT_NOT_FOUND', 'Product not found');
-        const updated = await productRepository.update(id, {
-          imageUrl: `/uploads/products/${filename}`
+        const updated = await db.transaction(async (transaction) => {
+          await db.query(`SELECT set_config('app.actor_id',:actor,true)`, { replacements: { actor: actorId ?? '' }, transaction });
+          return productRepository.update(id, { imageUrl: `/uploads/products/${filename}` }, transaction);
         });
         if (!updated) throw new AppError(404, 'PRODUCT_NOT_FOUND', 'Product not found');
+        await invalidatePublicProductListCache();
 
         const oldImagePath = existingImagePath(existing.imageUrl, uploadsDir);
         if (oldImagePath) await removeFile(oldImagePath, { productId: id });

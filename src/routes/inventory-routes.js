@@ -28,7 +28,6 @@ import {
 import {
   cancelPurchaseOrder,
   createCycleCountSchedule,
-  createDraftPurchaseOrdersFromForecast,
   createFulfillmentOrder,
   createPurchaseOrder,
   createSupplierReturn,
@@ -60,10 +59,12 @@ import {
   completePutawayTask,
   createInventoryBin,
   createInventoryReservation,
+  createDraftPurchaseOrdersFromForecast,
   createPutawayTask,
   getBranchReplenishmentRecommendations,
   getInventoryCapacityReport,
   getInventoryAuditReport,
+  getInventoryStockAgeingReport,
   getInventoryForecast,
   getSupplierScorecards,
   listInventoryBins,
@@ -124,6 +125,7 @@ router.put('/warehouses/:id/capacity', validateUuidParam, validate(schemas.inven
 router.put('/bins/:id/capacity', validateUuidParam, validate(schemas.inventoryCapacityUpdate), updateBinCapacity);
 router.get('/supplier-scorecards', validateQuery(schemas.inventorySupplierScorecardQuery), getSupplierScorecards);
 router.get('/reports/audit', validateQuery(schemas.inventoryAuditQuery), getInventoryAuditReport);
+router.get('/reports/stock-ageing', validateQuery(schemas.inventoryStockAgeingQuery), getInventoryStockAgeingReport);
 router.get('/reservations', validateQuery(schemas.inventoryReservationList), listInventoryReservations);
 router.post('/reservations', validate(schemas.inventoryReservationCreate), createInventoryReservation);
 router.post('/reservations/:id/allocate', validateUuidParam, allocateInventoryReservation);

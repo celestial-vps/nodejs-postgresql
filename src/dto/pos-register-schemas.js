@@ -23,5 +23,14 @@ export const posRegisterSchemas = {
   favoritesUpdate: Joi.object({
     productIds: Joi.array().items(uuid).unique().max(200).required(),
     categoryIds: Joi.array().items(uuid).unique().max(100).required()
-  })
+  }),
+  peripheralsUpdate: Joi.object({ peripherals: Joi.array().items(Joi.object({
+    deviceId: Joi.string().trim().pattern(/^[a-zA-Z0-9_-]{1,80}$/).required(),
+    kind: Joi.string().valid('receipt_printer','cash_drawer','scale','barcode_scanner').required(),
+    name: Joi.string().trim().max(120).required(),
+    transport: Joi.string().valid('browser_serial','browser_usb','local_bridge','network').required(),
+    settings: Joi.object().max(30).unknown(true).default({}),
+    enabled: Joi.boolean().default(true)
+  })).max(20).unique('deviceId').required() }),
+  peripheralHeartbeat: Joi.object({ status: Joi.string().valid('online','offline','error').required() })
 };

@@ -9,6 +9,11 @@ export function createPosServiceOrderService({ db = sequelize } = {}) {
     transaction,
     type: QueryTypes.SELECT
   });
+  const selectBound = (sql, bind = {}, transaction) => db.query(sql, {
+    bind,
+    transaction,
+    type: QueryTypes.SELECT
+  });
 
   function assertBranchAccess(branchId, branchIds) {
     if (Array.isArray(branchIds) && !branchIds.some((id) => String(id).toLowerCase() === String(branchId).toLowerCase())) {
@@ -117,7 +122,8 @@ export function createPosServiceOrderService({ db = sequelize } = {}) {
 
   return {
     async listTickets(branchIds = null) {
-      return select(
+      const scopedBranchIds = branchIds === null ? null : (Array.isArray(branchIds) ? branchIds : [branchIds]);
+      return selectBound(
         `SELECT id, branch_id AS "branchId", ticket_number AS "ticketNumber", customer_id AS "customerId",
                 product_id AS "productId", instruction_template_id AS "instructionTemplateId",
                 serial_number AS "serialNumber", title, description,
@@ -131,25 +137,26 @@ export function createPosServiceOrderService({ db = sequelize } = {}) {
                 branch_id AS "branchId",
                 created_at AS "createdAt", updated_at AS "updatedAt"
          FROM pos_service_tickets
-         WHERE (:branchIds::uuid[] IS NULL OR branch_id = ANY(:branchIds::uuid[])) ORDER BY
+         WHERE (CAST($branchIds AS uuid[]) IS NULL OR branch_id = ANY(CAST($branchIds AS uuid[]))) ORDER BY
            CASE WHEN status IN ('completed','cancelled') THEN 1 ELSE 0 END,
            scheduled_due_at NULLS LAST, created_at DESC LIMIT 300`,
-        { branchIds: Array.isArray(branchIds) ? branchIds : null }
+        { branchIds: scopedBranchIds }
       );
     },
 
     async getTicketReport(view = 'all', branchIds = null) {
-      const [summary] = await select(
+      const scopedBranchIds = branchIds === null ? null : (Array.isArray(branchIds) ? branchIds : [branchIds]);
+      const [summary] = await selectBound(
         `SELECT
            COUNT(*) FILTER (WHERE status NOT IN ('completed','cancelled'))::integer AS "openCount",
            COUNT(*) FILTER (
              WHERE status NOT IN ('completed','cancelled') AND scheduled_due_at < now()
            )::integer AS "overdueCount"
          FROM pos_service_tickets
-         WHERE (:branchIds::uuid[] IS NULL OR branch_id = ANY(:branchIds::uuid[]))`,
-        { branchIds: Array.isArray(branchIds) ? branchIds : null }
+         WHERE (CAST($branchIds AS uuid[]) IS NULL OR branch_id = ANY(CAST($branchIds AS uuid[])))`,
+        { branchIds: scopedBranchIds }
       );
-      const costSummaryByCategory = await select(
+      const costSummaryByCategory = await selectBound(
         `SELECT COALESCE(p.category, 'Uncategorized') AS "productCategory",
                 COUNT(*) FILTER (
                   WHERE t.status NOT IN ('completed','cancelled')
@@ -175,12 +182,12 @@ export function createPosServiceOrderService({ db = sequelize } = {}) {
          FROM pos_service_tickets t
          LEFT JOIN products p ON p.id = t.product_id
          WHERE t.status NOT IN ('completed','cancelled')
-           AND (:branchIds::uuid[] IS NULL OR t.branch_id = ANY(:branchIds::uuid[]))
+           AND (CAST($branchIds AS uuid[]) IS NULL OR t.branch_id = ANY(CAST($branchIds AS uuid[])))
          GROUP BY COALESCE(p.category, 'Uncategorized')
          ORDER BY "productCategory"`,
-        { branchIds: Array.isArray(branchIds) ? branchIds : null }
+        { branchIds: scopedBranchIds }
       );
-      const tickets = await select(
+      const tickets = await selectBound(
         `SELECT id, branch_id AS "branchId", ticket_number AS "ticketNumber", customer_id AS "customerId",
                 product_id AS "productId", instruction_template_id AS "instructionTemplateId",
                 serial_number AS "serialNumber", title, description, status,
@@ -193,15 +200,15 @@ export function createPosServiceOrderService({ db = sequelize } = {}) {
                 configuration_approved_at AS "configurationApprovedAt",
                 created_at AS "createdAt", updated_at AS "updatedAt"
          FROM pos_service_tickets
-         WHERE (:branchIds::uuid[] IS NULL OR branch_id = ANY(:branchIds::uuid[]))
-           AND ((:view = 'all')
-           OR (:view = 'open' AND status NOT IN ('completed','cancelled'))
-           OR (:view = 'overdue' AND status NOT IN ('completed','cancelled')
+         WHERE (CAST($branchIds AS uuid[]) IS NULL OR branch_id = ANY(CAST($branchIds AS uuid[])))
+           AND (($view = 'all')
+           OR ($view = 'open' AND status NOT IN ('completed','cancelled'))
+           OR ($view = 'overdue' AND status NOT IN ('completed','cancelled')
                AND scheduled_due_at < now()))
          ORDER BY CASE WHEN scheduled_due_at < now()
                        AND status NOT IN ('completed','cancelled') THEN 0 ELSE 1 END,
            scheduled_due_at NULLS LAST, created_at DESC LIMIT 300`,
-        { view, branchIds: Array.isArray(branchIds) ? branchIds : null }
+        { view, branchIds: scopedBranchIds }
       );
       return {
         view,
@@ -516,7 +523,8 @@ export function createPosServiceOrderService({ db = sequelize } = {}) {
     },
 
     async listRentals(branchIds = null) {
-      return select(
+      const scopedBranchIds = branchIds === null ? null : (Array.isArray(branchIds) ? branchIds : [branchIds]);
+      return selectBound(
         `SELECT r.id, r.customer_id AS "customerId", c.name AS "customerName",
                 r.product_id AS "productId", p.name AS "productName", p.sku,
                 r.location_id AS "locationId", r.quantity, r.deposit_amount AS "depositAmount",
@@ -527,10 +535,10 @@ export function createPosServiceOrderService({ db = sequelize } = {}) {
          JOIN products p ON p.id = r.product_id
          JOIN inventory_locations l ON l.id = r.location_id
          JOIN inventory_warehouses w ON w.id = l.warehouse_id
-         WHERE (:branchIds::uuid[] IS NULL OR w.branch_id = ANY(:branchIds::uuid[]))
+         WHERE (CAST($branchIds AS uuid[]) IS NULL OR w.branch_id = ANY(CAST($branchIds AS uuid[])))
          ORDER BY CASE WHEN r.status IN ('returned','damaged','lost','cancelled') THEN 1 ELSE 0 END,
            r.due_at LIMIT 300`,
-        { branchIds: Array.isArray(branchIds) ? branchIds : null }
+        { branchIds: scopedBranchIds }
       );
     },
 
@@ -599,7 +607,8 @@ export function createPosServiceOrderService({ db = sequelize } = {}) {
     },
 
     async listLayaways(branchIds = null) {
-      return select(
+      const scopedBranchIds = branchIds === null ? null : (Array.isArray(branchIds) ? branchIds : [branchIds]);
+      return selectBound(
         `SELECT l.id, l.customer_id AS "customerId", c.name AS "customerName",
                 l.location_id AS "locationId", l.total_amount AS "totalAmount",
                 l.paid_amount AS "paidAmount", l.status, l.created_at AS "createdAt",
@@ -615,10 +624,10 @@ export function createPosServiceOrderService({ db = sequelize } = {}) {
          FROM pos_layaways l JOIN customers c ON c.id = l.customer_id
          JOIN inventory_locations loc ON loc.id = l.location_id
          JOIN inventory_warehouses w ON w.id = loc.warehouse_id
-         WHERE (:branchIds::uuid[] IS NULL OR w.branch_id = ANY(:branchIds::uuid[]))
+         WHERE (CAST($branchIds AS uuid[]) IS NULL OR w.branch_id = ANY(CAST($branchIds AS uuid[])))
          ORDER BY CASE WHEN l.status IN ('collected','cancelled') THEN 1 ELSE 0 END,
            l.created_at DESC LIMIT 300`,
-        { branchIds: Array.isArray(branchIds) ? branchIds : null }
+        { branchIds: scopedBranchIds }
       );
     },
 

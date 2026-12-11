@@ -851,6 +851,39 @@ export function createPosExtendedService({
          ORDER BY SUM(si.quantity) DESC, SUM(si.line_total) DESC LIMIT 10`,
         { replacements, type: QueryTypes.SELECT }
       );
+      const [bundleRows, cancellationRows] = await Promise.all([
+        db.query(
+          `SELECT left_item.product_name AS "firstProductName", left_item.sku AS "firstSku",
+                  right_item.product_name AS "secondProductName", right_item.sku AS "secondSku",
+                  COUNT(DISTINCT s.id)::integer AS "basketCount",
+                  SUM(LEAST(left_item.quantity, right_item.quantity))::integer AS "pairedUnits"
+           FROM sales s
+           JOIN sale_items left_item ON left_item.sale_id = s.id AND left_item.product_id IS NOT NULL
+           JOIN sale_items right_item ON right_item.sale_id = s.id
+             AND right_item.product_id IS NOT NULL AND left_item.product_id < right_item.product_id
+           WHERE s.status = 'done' AND s.created_at >= :start AND s.created_at < :end
+             AND (:warehouseId::uuid IS NULL OR s.warehouse_id = :warehouseId)
+             AND (:cashierId::uuid IS NULL OR s.user_id = :cashierId)
+           GROUP BY left_item.product_id, left_item.product_name, left_item.sku,
+                    right_item.product_id, right_item.product_name, right_item.sku
+           ORDER BY COUNT(DISTINCT s.id) DESC, "pairedUnits" DESC LIMIT 20`,
+          { replacements, type: QueryTypes.SELECT }
+        ),
+        db.query(
+          `SELECT EXTRACT(ISODOW FROM request.decision_at)::integer AS "dayOfWeek",
+                  EXTRACT(HOUR FROM request.decision_at)::integer AS hour,
+                  COUNT(*)::integer AS transactions,
+                  COALESCE(SUM(s.total), 0)::numeric(14,2) AS "voidedValue"
+           FROM sale_void_requests request
+           JOIN sales s ON s.id = request.sale_id
+           WHERE request.status = 'approved' AND request.decision_at >= :start AND request.decision_at < :end
+             AND (:warehouseId::uuid IS NULL OR s.warehouse_id = :warehouseId)
+             AND (:cashierId::uuid IS NULL OR request.requested_by = :cashierId)
+           GROUP BY EXTRACT(ISODOW FROM request.decision_at), EXTRACT(HOUR FROM request.decision_at)
+           ORDER BY transactions DESC, "voidedValue" DESC LIMIT 20`,
+          { replacements, type: QueryTypes.SELECT }
+        )
+      ]);
       const result = {
         transactions: 0,
         grossSales: 0,
@@ -859,7 +892,16 @@ export function createPosExtendedService({
         failed: 0,
         paymentMethods: {},
         channels: {},
-        topProducts: itemRows
+        topProducts: itemRows,
+        frequentlyBoughtTogether: bundleRows,
+        cancellationTimePatterns: cancellationRows,
+        metricDefinitions: [
+          { key: 'grossSales', label: 'Penjualan kotor', definition: 'Jumlah total transaksi berstatus selesai dalam rentang waktu yang dipilih.', source: 'sales.total; status=done' },
+          { key: 'transactions', label: 'Transaksi selesai', definition: 'Jumlah transaksi yang berhasil diselesaikan.', source: 'sales; status=done' },
+          { key: 'averageSale', label: 'Rata-rata transaksi', definition: 'Penjualan kotor dibagi jumlah transaksi selesai.', source: 'grossSales / transactions' },
+          { key: 'pending', label: 'Menunggu pembayaran', definition: 'Jumlah transaksi yang masih menunggu pembayaran.', source: 'sales; status=waiting' },
+          { key: 'failed', label: 'Transaksi gagal', definition: 'Jumlah transaksi gagal pada rentang waktu terpilih.', source: 'sales; status=failed' }
+        ]
       };
       for (const row of rows) {
         const count = Number(row.transactions);

@@ -1,0 +1,9 @@
+# Perencanaan bisnis
+
+Admin dapat menyimpan skenario melalui `/api/v1/business-planning/scenarios`. Baseline menggunakan rata-rata transaksi berstatus selesai pada jumlah bulan dasar, termasuk HPP dari baris transaksi; bila belum ada data, form menyediakan nilai penjualan dan margin fallback. Setiap skenario menyimpan snapshot asumsi, baseline, kapasitas, konsentrasi penjualan produk, daftar produk di bawah batas margin, tiga proyeksi, dan ringkasan risiko.
+
+Proyeksi menghasilkan skenario optimistis, normal, konservatif, dan uji tekanan penjualan turun mendadak. Perhitungan juga menerima alokasi biaya kantor pusat, skenario kurs untuk porsi biaya impor, kenaikan biaya pemasok, upah dan logistik, biaya transisi pemasok, perubahan jam operasional dengan elastisitas yang dimasukkan, dan keterbatasan staf/gudang. Estimasi modal cabang menjumlahkan deposit/sewa awal, renovasi, peralatan, persediaan, perizinan, pemasaran pembukaan, dan cadangan modal kerja. Nilai target dapat ditentukan langsung atau dihitung dari kapasitas transaksi dan utilisasi.
+
+Snapshot mencakup titik impas per kategori/lokasi, dampak pergeseran bauran produk ke kategori dengan margin lebih tinggi, volatilitas penjualan dan estimasi dana darurat. Rencana pembukaan cabang mencatat tanggal serta anggaran rencana dan dapat diperbarui dengan tahap, tanggal, dan biaya aktual. Asumsi memiliki jadwal tinjauan dan pencatatan peninjauan.
+
+Riwayat tersedia di `GET /api/v1/business-planning/scenarios`. Perbandingan proyeksi normal dan realisasi bulanan tersedia di `GET /api/v1/business-planning/scenarios/:id/actuals`. Tinjauan asumsi dicatat melalui `PATCH /api/v1/business-planning/scenarios/:id/review`, sedangkan progres pembukaan diperbarui lewat `PATCH /api/v1/business-planning/scenarios/:id/opening-progress`. Terapkan migrasi `135-business-planning-scenarios` dan `136-business-planning-review-and-opening-progress`, lalu buka **Admin → Laporan → Perencanaan Bisnis**.

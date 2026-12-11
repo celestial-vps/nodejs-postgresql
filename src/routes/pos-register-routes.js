@@ -3,9 +3,12 @@ import {
   createRegister,
   deactivateRegister,
   getFavorites,
+  getPeripherals,
   getPreferences,
   listRegisters,
   updateFavorites,
+  updatePeripherals,
+  peripheralHeartbeat,
   updatePreferences,
   updateRegister
 } from '../controllers/pos-register-controller.js';
@@ -22,6 +25,9 @@ router.patch('/:id', authorize('admin'), validateUuidParam, validate(posRegister
 router.post('/:id/deactivate', authorize('admin'), validateUuidParam, deactivateRegister);
 router.get('/:id/preferences', authorize('admin', 'cashier', 'kasir', 'salesman'), validateUuidParam, getPreferences);
 router.put('/:id/preferences', authorize('admin', 'cashier', 'kasir', 'salesman'), validateUuidParam, validate(posRegisterSchemas.preferencesUpdate), updatePreferences);
+router.get('/:id/peripherals', authorize('admin', 'cashier', 'kasir'), validateUuidParam, getPeripherals);
+router.put('/:id/peripherals', authorize('admin'), validateUuidParam, validate(posRegisterSchemas.peripheralsUpdate), updatePeripherals);
+router.post('/:id/peripherals/:deviceId/heartbeat', authorize('admin', 'cashier', 'kasir'), validateUuidParam, validate(posRegisterSchemas.peripheralHeartbeat), peripheralHeartbeat);
 router.get('/:id/favorites', authorize('admin', 'cashier', 'kasir', 'salesman'), validateUuidParam, getFavorites);
 router.put('/:id/favorites', authorize('admin', 'cashier', 'kasir', 'salesman'), validateUuidParam, validate(posRegisterSchemas.favoritesUpdate), updateFavorites);
 
