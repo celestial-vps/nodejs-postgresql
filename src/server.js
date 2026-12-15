@@ -28,6 +28,8 @@ import { createLayawayReminderCron } from './services/layaway-reminder-cron.js';
 import { databaseBackupService } from './services/database-backup-service.js';
 import { operationsMonitoringService } from './services/operations-monitoring-service.js';
 import { createMessage } from './services/chat-service.js';
+import { addSupportTicketMessage, getSupportTicketReadState, listSupportTicketMessages, markSupportTicketRead, processOverdueSupportTickets, setSupportTicketEventPublisher, setSupportTicketMessagePublisher } from './services/support-ticket-service.js';
+import { supportTicketSchemas } from './dto/support-ticket-schemas.js';
 import { requestSchemas } from './dto/request-schemas.js';
 
 const server = createServer(createApp());
@@ -59,6 +61,15 @@ const io = new SocketServer(server, {
   maxHttpBufferSize: 64 * 1024
 });
 
+const supportTicketRoom = (ticketId) => `support-ticket:${ticketId}`;
+setSupportTicketMessagePublisher(({ ticketId, message }) => {
+  io.to(supportTicketRoom(ticketId)).emit('support-ticket:message', message);
+});
+setSupportTicketEventPublisher(({ ticketId, userId, event, data }) => {
+  if (userId) io.to(`user:${userId}`).emit(event, data);
+  else if (ticketId) io.to(supportTicketRoom(ticketId)).emit(event, data);
+});
+
 setPaymentStatusPublisher(({ saleId, status, userId }) => {
   const event = { saleId, status };
   io.to(`user:${userId}`).emit('sale:status', event);
@@ -87,6 +98,72 @@ io.on('connection', (socket) => {
   const user = socket.data.user;
   socket.join(`user:${user.id}`);
   if (user.role === 'admin') socket.join('admins');
+
+  socket.on('support-ticket:join', async (payload, acknowledge) => {
+    const response = typeof acknowledge === 'function' ? acknowledge : () => {};
+    const parsed = supportTicketSchemas.ticketJoin.validate(payload, { abortEarly: false, convert: true });
+    if (parsed.error) {
+      response({ error: 'Invalid support ticket' });
+      return;
+    }
+    const { ticketId } = parsed.value;
+    try {
+      // Check ownership/admin access before exposing a private ticket room.
+      await listSupportTicketMessages(user, ticketId);
+      await socket.join(supportTicketRoom(ticketId));
+      const messages = await listSupportTicketMessages(user, ticketId);
+      const readState = await getSupportTicketReadState(user, ticketId);
+      response({ data: messages, readAt: readState.readAt });
+    } catch (error) {
+      response({ error: error?.status === 404 ? 'Support ticket not found' : 'Unable to join support ticket' });
+    }
+  });
+
+  socket.on('support-ticket:leave', (payload) => {
+    const parsed = supportTicketSchemas.ticketJoin.validate(payload, { abortEarly: true, convert: true });
+    if (parsed.error) return;
+    socket.leave(supportTicketRoom(parsed.value.ticketId));
+  });
+
+  socket.on('support-ticket:send', async (payload, acknowledge) => {
+    const response = typeof acknowledge === 'function' ? acknowledge : () => {};
+    const parsed = supportTicketSchemas.socketMessage.validate(payload, { abortEarly: false, convert: true });
+    if (parsed.error) {
+      response({ error: 'Message must contain 1-2000 characters' });
+      return;
+    }
+    const { ticketId, message } = parsed.value;
+    if (!socket.rooms.has(supportTicketRoom(ticketId))) {
+      response({ error: 'Join the support ticket before sending a message' });
+      return;
+    }
+    try {
+      const count = await redis.eval(socketRateLimitScript, 1, `rate:support:socket:${user.id}`, 60);
+      if (count > 30) {
+        response({ error: 'Terlalu banyak pesan. Coba lagi sebentar.' });
+        return;
+      }
+      const entry = await addSupportTicketMessage(user, ticketId, message);
+      response({ data: entry });
+    } catch (error) {
+      response({ error: error?.message ?? 'Unable to send support ticket message' });
+    }
+  });
+
+  socket.on('support-ticket:typing', (payload) => {
+    const parsed = supportTicketSchemas.ticketJoin.validate(payload, { abortEarly: true, convert: true });
+    if (parsed.error || !socket.rooms.has(supportTicketRoom(parsed.value.ticketId))) return;
+    socket.to(supportTicketRoom(parsed.value.ticketId)).emit('support-ticket:typing', {
+      ticketId: parsed.value.ticketId, userId: user.id, userName: user.name
+    });
+  });
+
+  socket.on('support-ticket:read', async (payload) => {
+    const parsed = supportTicketSchemas.ticketJoin.validate(payload, { abortEarly: true, convert: true });
+    if (parsed.error || !socket.rooms.has(supportTicketRoom(parsed.value.ticketId))) return;
+    try { await markSupportTicketRead(user, parsed.value.ticketId); }
+    catch (error) { logger.warn({ err: error, userId: user.id }, 'support ticket read receipt failed'); }
+  });
 
   socket.on('chat:join', (payload, acknowledge) => {
     const response = typeof acknowledge === 'function' ? acknowledge : () => {};
@@ -226,6 +303,10 @@ async function start() {
   const operationsMonitoringTask = operationsMonitoringService.start();
   stopOperationsMonitoring = () => operationsMonitoringTask.stop();
   server.listen(config.PORT, () => logger.info({ port: config.PORT }, 'POS API listening'));
+  const supportSlaTimer = setInterval(() => {
+    processOverdueSupportTickets().catch((error) => logger.error({ err: error }, 'support ticket SLA monitor failed'));
+  }, 60_000);
+  supportSlaTimer.unref();
 
   let stopping = false;
   const shutdown = async (signal) => {
@@ -249,6 +330,7 @@ async function start() {
     stopLayawayReminderCron();
     stopDatabaseBackup();
     stopOperationsMonitoring();
+    clearInterval(supportSlaTimer);
     await stopEmailWorker();
     await stopNotificationWorker();
     server.close();

@@ -445,7 +445,7 @@ export function createInventoryWorkflowService({
         const order = await models.PurchaseOrder.findByPk(id, {
           include: [{ model: models.PurchaseOrderLine, as: 'items' }],
           transaction,
-          lock: transaction.LOCK.UPDATE
+          lock: { level: transaction.LOCK.UPDATE, of: models.PurchaseOrder }
         });
         if (!order) throw new AppError(404, 'PURCHASE_ORDER_NOT_FOUND', 'Purchase order tidak ditemukan');
         await loadPurchaseOrder(id, transaction, branchIds);
@@ -484,7 +484,7 @@ export function createInventoryWorkflowService({
         const order = await models.PurchaseOrder.findByPk(id, {
           include: [{ model: models.PurchaseOrderLine, as: 'items' }],
           transaction,
-          lock: transaction.LOCK.UPDATE
+          lock: { level: transaction.LOCK.UPDATE, of: models.PurchaseOrder }
         });
         if (!order) throw new AppError(404, 'PURCHASE_ORDER_NOT_FOUND', 'Purchase order tidak ditemukan');
         assertBranchAccess(order.warehouseId ? (await models.InventoryWarehouse.findByPk(order.warehouseId, { transaction }))?.branchId : null, branchIds);
@@ -665,9 +665,8 @@ export function createInventoryWorkflowService({
     async decideQualityInspectionLine(id, status, decisionNote, actorId, branchIds = null) {
       return db.transaction(async (transaction) => {
         const line = await models.InventoryQualityInspectionLine.findByPk(id, {
-          include: [{ model: models.InventoryQualityInspection, as: 'inspection' }],
           transaction,
-          lock: transaction.LOCK.UPDATE
+          lock: { level: transaction.LOCK.UPDATE, of: models.InventoryQualityInspectionLine }
         });
         if (!line) throw new AppError(404, 'QUALITY_LINE_NOT_FOUND', 'Baris inspeksi QC tidak ditemukan');
         const inspection = await models.InventoryQualityInspection.findByPk(line.inspectionId, {

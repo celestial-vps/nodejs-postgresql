@@ -41,6 +41,10 @@ export const getMfaStatus = asyncHandler(async (request, response) => {
   response.json(successResponse(await authService.getMfaStatus(request.user.id)));
 });
 
+export const getMyRolePermissions = asyncHandler(async (request, response) => {
+  response.json(successResponse(await authService.getRolePermissions(request.user.role)));
+});
+
 export const startMfaEnrollment = asyncHandler(async (request, response) => {
   response.json(successResponse(await authService.startMfaEnrollment({
     userId: request.user.id,

@@ -6,6 +6,8 @@ export function productDto(product, { includeCostPrice = false, includeInventory
     category: product.productCategory?.name ?? product.category,
     categoryId: product.categoryId ?? null,
     parentProductId: product.parentProductId ?? null,
+    parentProductName: product.parentProduct?.name ?? null,
+    parentProductSku: product.parentProduct?.sku ?? null,
     variantAttributes: product.variantAttributes ?? {},
     brand: product.brand ?? null,
     description: product.description ?? null,
@@ -13,6 +15,11 @@ export function productDto(product, { includeCostPrice = false, includeInventory
     shippingWeightKg: product.shippingWeightKg ?? 0,
     salePrice: product.salePrice,
     unit: product.unit,
+    unitConversions: (product.unitConversions ?? []).map((conversion) => ({
+      id: conversion.id,
+      unitName: conversion.unitName,
+      baseQuantity: Number(conversion.baseQuantity)
+    })),
     imageUrl: product.imageUrl ?? null,
     active: product.active,
     createdAt: product.createdAt,

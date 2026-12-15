@@ -60,6 +60,9 @@ async function nextEligibleProducts({ prefix, afterSku, batchSize }) {
       AND p.tracking_mode = 'none'
       AND p.sku >= :startSku
       AND p.sku < :endSku
+      AND NOT EXISTS (
+        SELECT 1 FROM products child WHERE child.parent_product_id = p.id
+      )
       AND (:afterSku IS NULL OR p.sku > :afterSku)
       AND NOT EXISTS (
         SELECT 1
@@ -106,7 +109,7 @@ async function seedProductStock({ prefix, quantity, batchSize }) {
 
     seededProducts += rows.length;
     afterSku = rows.at(-1).sku;
-    console.info(`Stok diterapkan ke ${seededProducts.toLocaleString('id-ID')} produk di ${warehouse.name}.`);
+  console.info(`Stok diterapkan ke ${seededProducts.toLocaleString('id-ID')} produk/varian yang dapat dijual di ${warehouse.name}.`);
   }
 
   console.info(`Seed selesai: ${seededProducts.toLocaleString('id-ID')} produk diberi tambahan ${quantity} unit.`);

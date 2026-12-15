@@ -37,10 +37,13 @@ import {
   HRPosition
 } from '../src/config/hris-extension-models.js';
 import { hrisDocumentStorage } from '../src/services/hris-document-storage.js';
+import { seedUnitCatalog } from './seed-unit-catalog.js';
+import { customerNames, equipmentNames, productCatalog, productCategoryNames, rawMaterialNames, salesmanNames, vendorNames } from './realistic-demo-data.js';
 
 const recordCount = 25;
 const productCount = 100;
-const productCategoryCount = 15;
+const parentProductCount = 20;
+const productCategoryCount = productCategoryNames.length;
 const pad = (value) => String(value).padStart(2, '0');
 const seedId = (entity, record = 1) =>
   `a2700000-0000-4000-8000-${String(entity).padStart(4, '0')}${String(record).padStart(8, '0')}`;
@@ -82,6 +85,7 @@ async function ensureDemoDocument(storageKey) {
 }
 
 async function seedErp(transaction) {
+  await seedUnitCatalog(transaction);
   const salesmanRole = await UserRole.findOne({
     where: { code: 'salesman', active: true },
     transaction
@@ -93,7 +97,7 @@ async function seedErp(transaction) {
   const salesmen = [];
   for (let index = 1; index <= recordCount; index += 1) {
     const email = `seed.salesman${pad(index)}@example.test`;
-    const name = `Seed Salesman ${pad(index)}`;
+    const name = salesmanNames[index - 1];
     const [salesman] = await User.findOrCreate({
       where: { email },
       defaults: {
@@ -106,9 +110,9 @@ async function seedErp(transaction) {
       },
       transaction
     });
-    if (salesman.role !== 'salesman' || salesman.roleId !== salesmanRole.id || !salesman.active) {
+    if (salesman.name !== name || salesman.role !== 'salesman' || salesman.roleId !== salesmanRole.id || !salesman.active) {
       await salesman.update(
-        { role: 'salesman', roleId: salesmanRole.id, active: true },
+        { name, role: 'salesman', roleId: salesmanRole.id, active: true },
         { transaction }
       );
     }
@@ -117,7 +121,7 @@ async function seedErp(transaction) {
 
   const categories = [];
   for (let index = 1; index <= productCategoryCount; index += 1) {
-    const name = index === 1 ? 'Minuman' : `Kategori Demo ${pad(index)}`;
+    const name = productCategoryNames[index - 1];
     const [category] = await ProductCategory.findOrCreate({
       where: { name },
       defaults: { name, description: null, active: true },
@@ -125,52 +129,91 @@ async function seedErp(transaction) {
     });
     categories.push(category);
   }
+  const categoryByName = new Map(categories.map((category) => [category.name, category]));
 
   for (let index = 1; index <= productCount; index += 1) {
     const suffix = pad(index);
-    const category = categories[index <= recordCount
+    const parentIndex = index <= parentProductCount
+      ? index
+      : Math.floor((index - parentProductCount - 1) / 4) + 1;
+    const variantNumber = index <= parentProductCount
       ? 0
-      : 1 + ((index - recordCount - 1) % (productCategoryCount - 1))];
-    await Product.findOrCreate({
+      : ((index - parentProductCount - 1) % 4) + 1;
+    const productDefinition = productCatalog[parentIndex - 1];
+    const parentSuffix = pad(parentIndex);
+    const category = categoryByName.get(productDefinition.category);
+    const parent = index <= parentProductCount
+      ? null
+      : await Product.findOne({ where: { sku: `SEED-PROD-${parentSuffix}` }, transaction });
+    if (index > parentProductCount && !parent) {
+      throw new Error(`Seed parent product SEED-PROD-${parentSuffix} was not created.`);
+    }
+    const variantName = productDefinition.variants[variantNumber - 1];
+    const values = {
+      name: parent ? `${productDefinition.name} - ${variantName}` : productDefinition.name,
+      sku: `SEED-PROD-${suffix}`,
+      barcode: `8991000000${String(index).padStart(3, '0')}`,
+      category: category.name,
+      categoryId: category.id,
+      parentProductId: parent?.id ?? null,
+      variantAttributes: parent ? { varian: variantName } : {},
+      salePrice: (15000 + index * 2500).toFixed(2),
+      costPrice: (9000 + index * 1500).toFixed(2),
+      stock: parent ? index * 5 : 0,
+      minStock: 5,
+      unit: 'pcs',
+      active: true
+    };
+    const [product, created] = await Product.findOrCreate({
       where: { sku: `SEED-PROD-${suffix}` },
-      defaults: {
-        name: `Seed Product ${suffix}`,
-        sku: `SEED-PROD-${suffix}`,
-        ...(index <= recordCount ? { barcode: `8991000000${String(index).padStart(3, '0')}` } : {}),
-        category: category.name,
-        categoryId: category.id,
-        salePrice: (15000 + index * 2500).toFixed(2),
-        costPrice: (9000 + index * 1500).toFixed(2),
-        stock: index * 5,
-        minStock: 5,
-        unit: 'pcs',
-        active: true
-      },
+      defaults: values,
       transaction
     });
+    if (!created) {
+      const { salePrice, costPrice, stock, ...descriptiveValues } = values;
+      await product.update(descriptiveValues, { transaction });
+    }
   }
+
+  await sequelize.query(`
+    DELETE FROM product_variants pv
+    USING products variant
+    WHERE pv.variant_product_id = variant.id
+      AND variant.sku LIKE 'SEED-PROD-%'
+      AND variant.parent_product_id IS NULL`, { transaction });
+  await sequelize.query(`
+    INSERT INTO product_variants (id, product_id, variant_product_id, attributes, created_at, updated_at)
+    SELECT gen_random_uuid(), parent_product_id, id, variant_attributes, now(), now()
+    FROM products
+    WHERE sku LIKE 'SEED-PROD-%' AND parent_product_id IS NOT NULL
+    ON CONFLICT (variant_product_id) DO UPDATE SET
+      product_id = EXCLUDED.product_id,
+      attributes = EXCLUDED.attributes,
+      updated_at = now()`, { transaction });
 
   for (let index = 1; index <= recordCount; index += 1) {
     const suffix = pad(index);
     const product = await Product.findOne({
-      where: { sku: `SEED-PROD-${suffix}` },
+      where: { sku: `SEED-PROD-${pad(index + parentProductCount)}` },
       transaction
     });
     if (!product) {
-      throw new Error(`Seed product SEED-PROD-${suffix} was not created.`);
+      throw new Error(`Seed variant SEED-PROD-${pad(index + parentProductCount)} was not created.`);
     }
-    const [vendor] = await Vendor.findOrCreate({
-      where: { name: `Seed Vendor ${suffix}` },
-      defaults: {
-        name: `Seed Vendor ${suffix}`,
+    const vendorEmail = `seed.vendor${suffix}@example.test`;
+    let vendor = await Vendor.findOne({ where: { email: vendorEmail }, transaction });
+    if (!vendor) {
+      vendor = await Vendor.create({
+        name: vendorNames[index - 1],
         phone: `+62813000000${suffix}`,
-        email: `seed.vendor${suffix}@example.test`,
+        email: vendorEmail,
         address: `Alamat Vendor ${suffix}`,
         notes: 'Data seed',
         active: true
-      },
-      transaction
-    });
+      }, { transaction });
+    } else if (vendor.name !== vendorNames[index - 1]) {
+      await vendor.update({ name: vendorNames[index - 1] }, { transaction });
+    }
 
     const [rawMaterial] = await RawMaterial.findOrCreate({
       where: { sku: `SEED-RM-${suffix}` },
@@ -186,8 +229,11 @@ async function seedErp(transaction) {
       },
       transaction
     });
+    if (rawMaterial.name !== rawMaterialNames[index - 1]) {
+      await rawMaterial.update({ name: rawMaterialNames[index - 1] }, { transaction });
+    }
 
-    await Equipment.findOrCreate({
+    const [equipment] = await Equipment.findOrCreate({
       where: { serialNumber: `SEED-EQ-${suffix}` },
       defaults: {
         name: `Seed Equipment ${suffix}`,
@@ -202,11 +248,14 @@ async function seedErp(transaction) {
       },
       transaction
     });
+    if (equipment.name !== equipmentNames[index - 1]) {
+      await equipment.update({ name: equipmentNames[index - 1] }, { transaction });
+    }
 
-    await Customer.findOrCreate({
+    const [customer] = await Customer.findOrCreate({
       where: { email: `seed.customer${suffix}@example.test` },
       defaults: {
-        name: `Seed Customer ${suffix}`,
+        name: customerNames[index - 1],
         phone: `+62812000000${suffix}`,
         email: `seed.customer${suffix}@example.test`,
         address: `Alamat Customer ${suffix}`,
@@ -216,6 +265,9 @@ async function seedErp(transaction) {
       },
       transaction
     });
+    if (customer.name !== customerNames[index - 1]) {
+      await customer.update({ name: customerNames[index - 1] }, { transaction });
+    }
 
     const invoiceNumber = `SEED-PO-${suffix}`;
     const [purchase, purchaseCreated] = await Purchase.findOrCreate({
@@ -248,10 +300,10 @@ async function seedErp(transaction) {
       defaults: {
         inventoryType: 'product',
         productId: product.id,
-        itemName: `Seed Product ${suffix}`,
+        itemName: product.name,
         quantity: 1,
-        unitCost: (9000 + index * 1500).toFixed(2),
-        totalCost: (9000 + index * 1500).toFixed(2),
+        unitCost: Number(product.costPrice).toFixed(2),
+        totalCost: Number(product.costPrice).toFixed(2),
         reason: 'damaged',
         occurredAt: `2026-03-${pad(index)}`,
         notes: lossNotes,
@@ -264,6 +316,13 @@ async function seedErp(transaction) {
         await product.update({ stock: index * 5 }, { transaction });
       }
       await product.decrement('stock', { by: 1, transaction });
+    } else if (loss.productId !== product.id) {
+      await loss.update({
+        productId: product.id,
+        itemName: product.name,
+        unitCost: Number(product.costPrice).toFixed(2),
+        totalCost: Number(product.costPrice).toFixed(2)
+      }, { transaction });
     }
   }
   return salesmen;
@@ -294,6 +353,9 @@ async function seedHris(salesmen, transaction) {
       },
       transaction
     });
+    if (employee.fullName !== salesman.name) {
+      await employee.update({ fullName: salesman.name }, { transaction });
+    }
     employees.push(employee);
   }
 
@@ -582,7 +644,7 @@ try {
     const salesmen = await seedErp(transaction);
     await seedHris(salesmen, transaction);
   });
-  console.info('Demo seed complete: 100 products, 15 product categories, 25 salesmen, customers, vendors, raw materials, equipment and purchases; HRIS employees, recruitment, lifecycle, documents, training, approvals, organization, reimbursements, leave, development and audit records.');
+  console.info('Demo seed complete: 13 units, 18 unit conversions, 20 parent products and 80 product variants with realistic catalog names, 15 product categories, 25 salespeople and customers; vendors, raw materials, equipment, purchases and HRIS demo records.');
 } finally {
   await sequelize.close();
 }

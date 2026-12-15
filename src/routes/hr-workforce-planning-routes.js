@@ -3,7 +3,7 @@ import { authenticate, authorize } from '../middleware/auth.js';
 import { validate, validateQuery, validateUuidParam } from '../middleware/validate.js';
 import { hrWorkforcePlanningSchemas as schemas } from '../dto/hr-workforce-planning-schemas.js';
 import {
-  coverageReport, createMySwapRequest, createShiftAssignment, decideSwapRequest,
+  coverageReport, createMySwapRequest, createShiftAssignment, generateRecurringRoster, decideSwapRequest,
   listMySchedule, listMySwapRequests, listRequirements, listSchedule, listSwapOptions, listSwapRequests,
   overtimeBudgetReport, setOvertimeBudget, setRequirement
 } from '../controllers/hr-workforce-planning-controller.js';
@@ -19,6 +19,7 @@ router.post('/swaps/:id/decision', validateUuidParam, validate(schemas.swapDecis
 router.use(authorize('admin'));
 router.get('/schedule', validateQuery(schemas.range), listSchedule);
 router.post('/schedule', validate(schemas.assignment), createShiftAssignment);
+router.post('/schedule/recurring', validate(schemas.recurringRoster), generateRecurringRoster);
 router.get('/coverage', validateQuery(schemas.range), coverageReport);
 router.get('/requirements', validateQuery(schemas.branchQuery), listRequirements);
 router.put('/requirements', validate(schemas.requirement), setRequirement);

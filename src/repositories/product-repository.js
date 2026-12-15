@@ -12,7 +12,8 @@ export class ProductRepository {
       ...(transaction ? { transaction } : {}),
       include: [
         { model: ProductCategory, as: 'productCategory', attributes: ['name'] },
-        { model: Vendor, attributes: ['name'] }
+        { model: Vendor, attributes: ['name'] },
+        { model: Product, as: 'parentProduct', attributes: ['id', 'name', 'sku'] }
       ]
     });
   }
@@ -50,11 +51,14 @@ export class ProductRepository {
     return Vendor.findOne({ where: { id, active: true }, attributes: ['id', 'name'] });
   }
 
-  async findPage({ page, limit, search, activeOnly, cursorMode = false, cursor, sortBy = 'name', sortOrder = 'asc' }) {
-    if (cursorMode) return this.findCursorPage({ limit, search, activeOnly, cursor });
+  async findPage({ page, limit, search, activeOnly, productType, cursorMode = false, cursor, sortBy = 'name', sortOrder = 'asc' }) {
+    if (cursorMode) return this.findCursorPage({ limit, search, activeOnly, productType, cursor });
     const where = {};
     let aliasProductIds = [];
     if (activeOnly) where.active = true;
+    if (productType === 'product') where[Op.and] = [literal('NOT EXISTS (SELECT 1 FROM product_variants pv WHERE pv.variant_product_id = "Product".id)')];
+    if (productType === 'variant') where[Op.and] = [literal('EXISTS (SELECT 1 FROM product_variants pv WHERE pv.variant_product_id = "Product".id)')];
+    if (productType === 'sellable') where[Op.and] = [literal('NOT EXISTS (SELECT 1 FROM product_variants pv WHERE pv.product_id = "Product".id)')];
     if (search) {
       const escaped = search.replace(/[\\%_]/g, '\\$&');
       const aliases = await ProductBarcodeAlias.findAll({
@@ -75,14 +79,15 @@ export class ProductRepository {
       ? await this.isLargeCatalog()
       : false;
     if (isLargeCatalog && search) {
-      const matchCount = await this.countProductMatches(search, activeOnly);
+      const matchCount = await this.countProductMatches(search, activeOnly, productType);
       if (matchCount === 0 && !aliasProductIds.length) return { count: 0, rows: [] };
     }
     const result = await Product.findAndCountAll({
       where,
       include: [
         { model: ProductCategory, as: 'productCategory', attributes: ['name'] },
-        { model: Vendor, attributes: ['name'] }
+        { model: Vendor, attributes: ['name'] },
+        { model: Product, as: 'parentProduct', attributes: ['id', 'name', 'sku'] }
       ],
       order: [[sortBy, sortOrder.toUpperCase()]],
       distinct: true,
@@ -93,13 +98,16 @@ export class ProductRepository {
     if (isLargeCatalog) return { count: 0, rows: [] };
 
     const fuzzyRows = await sequelize.query(`SELECT p.id,COUNT(*) OVER()::integer AS total
-      FROM products p WHERE (:activeOnly=false OR p.active=true) AND (
+      FROM products p WHERE (:activeOnly=false OR p.active=true)
+        AND (:productType IS NULL OR (:productType='product' AND NOT EXISTS (SELECT 1 FROM product_variants pv WHERE pv.variant_product_id=p.id))
+          OR (:productType='variant' AND EXISTS (SELECT 1 FROM product_variants pv WHERE pv.variant_product_id=p.id))
+          OR (:productType='sellable' AND NOT EXISTS (SELECT 1 FROM product_variants pv WHERE pv.product_id=p.id))) AND (
         p.name % :search OR p.sku % :search OR COALESCE(p.category,'') % :search OR COALESCE(p.barcode,'') % :search
         OR EXISTS (SELECT 1 FROM product_barcode_aliases a WHERE a.product_id=p.id AND a.active=true AND a.barcode % :search)
       ) ORDER BY GREATEST(similarity(p.name,:search),similarity(p.sku,:search),
         similarity(COALESCE(p.category,''),:search),similarity(COALESCE(p.barcode,''),:search)) DESC,p.name
       LIMIT :limit OFFSET :offset`, {
-      replacements: { activeOnly, search: search.trim(), limit, offset: (page - 1) * limit },
+      replacements: { activeOnly, productType: productType ?? null, search: search.trim(), limit, offset: (page - 1) * limit },
       type: QueryTypes.SELECT
     });
     if (!fuzzyRows.length) return { count: 0, rows: [] };
@@ -108,7 +116,8 @@ export class ProductRepository {
       where: { id: { [Op.in]: ids } },
       include: [
         { model: ProductCategory, as: 'productCategory', attributes: ['name'] },
-        { model: Vendor, attributes: ['name'] }
+        { model: Vendor, attributes: ['name'] },
+        { model: Product, as: 'parentProduct', attributes: ['id', 'name', 'sku'] }
       ]
     });
     const byId = new Map(products.map((product) => [product.id, product]));
@@ -123,20 +132,22 @@ export class ProductRepository {
     return Number(catalogStats?.estimated_rows ?? 0) > fuzzySearchMaxEstimatedRows;
   }
 
-  async countProductMatches(search, activeOnly) {
+  async countProductMatches(search, activeOnly, productType) {
     const activeFilter = activeOnly ? 'p.active=true AND' : '';
     const pattern = `%${search.replace(/[\\%_]/g, '\\$&')}%`;
     const [result] = await sequelize.query(`SELECT COUNT(*)::integer AS count FROM products p
-      WHERE ${activeFilter} (
+      WHERE ${activeFilter} (:productType IS NULL OR (:productType='product' AND NOT EXISTS (SELECT 1 FROM product_variants pv WHERE pv.variant_product_id=p.id))
+        OR (:productType='variant' AND EXISTS (SELECT 1 FROM product_variants pv WHERE pv.variant_product_id=p.id))
+        OR (:productType='sellable' AND NOT EXISTS (SELECT 1 FROM product_variants pv WHERE pv.product_id=p.id))) AND (
         p.name ILIKE :pattern OR p.sku ILIKE :pattern OR p.barcode ILIKE :pattern OR p.category ILIKE :pattern
       )`, {
-      replacements: { pattern },
+      replacements: { pattern, productType: productType ?? null },
       type: QueryTypes.SELECT
     });
     return Number(result?.count ?? 0);
   }
 
-  async findCursorPage({ limit, search, activeOnly, cursor }) {
+  async findCursorPage({ limit, search, activeOnly, productType, cursor }) {
     let cursorState = null;
     if (cursor) {
       try {
@@ -151,6 +162,9 @@ export class ProductRepository {
     const where = {};
     let aliasProductIds = [];
     if (activeOnly) where.active = true;
+    if (productType === 'product') where[Op.and] = [literal('NOT EXISTS (SELECT 1 FROM product_variants pv WHERE pv.variant_product_id = "Product".id)')];
+    if (productType === 'variant') where[Op.and] = [literal('EXISTS (SELECT 1 FROM product_variants pv WHERE pv.variant_product_id = "Product".id)')];
+    if (productType === 'sellable') where[Op.and] = [literal('NOT EXISTS (SELECT 1 FROM product_variants pv WHERE pv.product_id = "Product".id)')];
     if (search) {
       const escaped = search.replace(/[\\%_]/g, '\\$&');
       const aliases = await ProductBarcodeAlias.findAll({
@@ -169,6 +183,7 @@ export class ProductRepository {
     }
     if (cursorState) {
       where[Op.and] = [
+        ...(where[Op.and] ?? []),
         ...(where[Op.or] ? [{ [Op.or]: where[Op.or] }] : []),
         { [Op.or]: [{ name: { [Op.gt]: cursorState.name } }, { [Op.and]: [{ name: cursorState.name }, { id: { [Op.gt]: cursorState.id } }] }] }
       ];
@@ -177,7 +192,7 @@ export class ProductRepository {
     if (search) {
       const isLargeCatalog = await this.isLargeCatalog();
       if (isLargeCatalog) {
-        const matchCount = await this.countProductMatches(search, activeOnly);
+        const matchCount = await this.countProductMatches(search, activeOnly, productType);
         if (matchCount === 0 && !aliasProductIds.length) return { rows: [], hasMore: false, nextCursor: null };
       }
     }
@@ -185,7 +200,8 @@ export class ProductRepository {
       where,
       include: [
         { model: ProductCategory, as: 'productCategory', attributes: ['name'] },
-        { model: Vendor, attributes: ['name'] }
+        { model: Vendor, attributes: ['name'] },
+        { model: Product, as: 'parentProduct', attributes: ['id', 'name', 'sku'] }
       ],
       order: [['name', 'ASC'], ['id', 'ASC']],
       limit: limit + 1

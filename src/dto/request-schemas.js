@@ -369,6 +369,52 @@ export const requestSchemas = {
       serialNumbers: Joi.array().items(text(160)).unique().max(10000).default([])
     })).min(1).max(100).required()
   }),
+  productionRunCreate: Joi.object({
+    reference: optionalText(80),
+    locationId: uuid.required(),
+    recipeId: uuid,
+    productId: uuid,
+    quantity: quantityString.required(),
+    targetQuantity: quantityString.optional(), actualMaterials: Joi.array().items(Joi.object({ rawMaterialId: uuid.required(), quantity: quantityString.required() })).max(100),
+    byproducts: Joi.array().items(Joi.object({ productId: uuid.required(), quantity: quantityString.required() })).max(50).default([]),
+    waste: Joi.array().items(Joi.object({ rawMaterialId: uuid.required(), quantity: quantityString.required(), reason: text(300).required() })).max(100).default([]),
+    operatorId: uuid.allow(null), recipeVersion: Joi.number().integer().min(1),
+    notes: Joi.string().trim().max(500).allow(null, ''),
+    materials: Joi.array().items(Joi.object({ rawMaterialId: uuid.required(), quantity: quantityString.required() })).min(1).max(100),
+    equipmentIds: Joi.array().items(uuid).unique().max(50).default([])
+  }).or('recipeId', 'materials'),
+  productionRecipeCreate: Joi.object({
+    name: text(160).required(), productId: uuid.required(), outputQuantity: quantityString.required(),
+    notes: Joi.string().trim().max(500).allow(null, ''),
+    yieldTolerancePercent: Joi.number().min(0).max(100).default(0),
+    workInstructions: Joi.string().trim().max(10000).allow(null, ''),
+    instructionAttachments: Joi.array().items(text(500)).max(20).default([]),
+    steps: Joi.array().items(Joi.object({ name: text(160).required(), instruction: Joi.string().trim().max(2000).required(), durationMinutes: Joi.number().integer().min(0).max(10080).allow(null) })).max(100).default([]),
+    components: Joi.array().items(Joi.object({ recipeId: uuid.required(), quantity: quantityString.required() })).max(50).default([]),
+    materials: Joi.array().items(Joi.object({ rawMaterialId: uuid.required(), quantity: quantityString.required(), substituteMaterialIds: Joi.array().items(uuid).unique().max(20).default([]) })).min(1).max(100).required()
+  }),
+  productionRecipeStatus: Joi.object({ active: Joi.boolean().required() }),
+  productionRecipeApproval: Joi.object({ status: Joi.string().valid('approved', 'rejected').required(), note: Joi.string().trim().max(500).allow('', null) }),
+  productionWorkOrderCreate: Joi.object({
+    recipeId: uuid.required(), locationId: uuid.required(), targetQuantity: quantityString.required(), scheduledAt: Joi.date().iso().required(),
+    operatorId: uuid.allow(null), notes: Joi.string().trim().max(500).allow(null, '')
+  }),
+  productionWorkOrderComplete: Joi.object({
+    actualQuantity: quantityString.required(), actualMaterials: Joi.array().items(Joi.object({ rawMaterialId: uuid.required(), quantity: quantityString.required() })).max(100),
+    byproducts: Joi.array().items(Joi.object({ productId: uuid.required(), quantity: quantityString.required() })).max(50).default([]),
+    waste: Joi.array().items(Joi.object({ rawMaterialId: uuid.required(), quantity: quantityString.required(), reason: text(300).required() })).max(100).default([]),
+    notes: Joi.string().trim().max(500).allow(null, '')
+  }),
+  productionStageInspection: Joi.object({
+    stageIndex: Joi.number().integer().min(0).max(99).required(),
+    status: Joi.string().valid('passed', 'rejected').required(),
+    measurements: Joi.object().unknown(true).max(30).default({}),
+    note: Joi.string().trim().max(500).allow(null, '')
+  }),
+  productionQualityDecision: Joi.object({
+    status: Joi.string().valid('passed', 'rejected').required(),
+    note: Joi.string().trim().max(500).allow('', null)
+  }),
   inventoryAdjustment: Joi.object({
     locationId: uuid.required(),
     itemType: Joi.string().valid('product', 'raw-material').required(),
@@ -759,6 +805,7 @@ export const requestSchemas = {
     employeeCode: optionalText(40).allow(null),
     territory: optionalText(160),
     commissionRate: decimalString({ maximum: 100 }).allow(null),
+    maxTransactionAmount: Joi.number().min(0).max(999999999999.99).precision(2).allow(null),
     branchIds: Joi.array().items(uuid).unique().min(1),
     changeReason: text(1000),
     role: Joi.string().valid('salesman').optional(),
@@ -771,6 +818,7 @@ export const requestSchemas = {
     employeeCode: optionalText(40).allow(null),
     territory: optionalText(160).allow(null),
     commissionRate: decimalString({ maximum: 100 }).allow(null),
+    maxTransactionAmount: Joi.number().min(0).max(999999999999.99).precision(2).allow(null),
     branchIds: Joi.array().items(uuid).unique().min(1),
     changeReason: text(1000),
     active: Joi.boolean()
@@ -1374,6 +1422,31 @@ export const requestSchemas = {
     id: uuid.required(),
     aliasId: uuid.required()
   }),
+  productUnitConversionCreate: Joi.object({
+    unitName: text(30).required(),
+    baseQuantity: Joi.number().integer().min(2).max(100000).required()
+  }),
+  unitCreate: Joi.object({
+    code: text(30).pattern(/^[a-zA-Z0-9_-]+$/).required(),
+    name: text(80).required(),
+    dimension: text(40).pattern(/^[a-zA-Z0-9_-]+$/).required()
+  }),
+  unitUpdate: Joi.object({
+    code: text(30).pattern(/^[a-zA-Z0-9_-]+$/),
+    name: text(80),
+    dimension: text(40).pattern(/^[a-zA-Z0-9_-]+$/),
+    active: Joi.boolean()
+  }).min(1),
+  unitConversionCreate: Joi.object({
+    fromUnitId: uuid.required(),
+    toUnitId: uuid.required(),
+    factor: Joi.number().positive().max(1000000000).precision(8).required()
+  }),
+  vendorProductPrice: Joi.object({ productId: uuid.required(), unitCost: decimalString().required() }),
+  productUnitConversionParams: Joi.object({
+    id: uuid.required(),
+    conversionId: uuid.required()
+  }),
 
   productList: Joi.object({
     page: Joi.number().integer().min(1).default(1),
@@ -1381,6 +1454,7 @@ export const requestSchemas = {
     cursorMode: Joi.boolean().default(false),
     cursor: Joi.string().max(512).pattern(/^[A-Za-z0-9_-]+$/).optional(),
     search: Joi.string().trim().max(100).pattern(/^[^\u0000-\u001f\u007f]*$/).allow('').optional(),
+    productType: Joi.string().valid('product', 'variant', 'sellable').default('sellable'),
     warehouseId: uuid.optional(),
     sortBy: Joi.string().valid('name', 'sku', 'category', 'salePrice', 'stock', 'active', 'createdAt').optional(),
     sortOrder: Joi.string().lowercase().valid('asc', 'desc').default('asc')

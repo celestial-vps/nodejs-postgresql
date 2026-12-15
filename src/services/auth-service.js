@@ -147,6 +147,11 @@ export async function login({ email, password }, details = {}) {
   return authDto(userDto(sessionUser, roleCode), session.accessToken, session.refreshToken);
 }
 
+export async function getRolePermissions(roleCode) {
+  const role = await roles.findActiveByCode(roleCode);
+  return Array.isArray(role?.permissions) ? role.permissions : [];
+}
+
 export async function loginSso({ email }, details = {}) {
   const user = await users.findByEmail(String(email ?? '').trim().toLowerCase());
   if (!user || !user.active) throw new AppError(401, 'SSO_ACCOUNT_NOT_LINKED', 'Akun SSO tidak terhubung ke akun aktif di aplikasi');

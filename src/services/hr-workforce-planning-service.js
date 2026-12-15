@@ -93,6 +93,83 @@ export function createHrWorkforcePlanningService(db = sequelize) {
     return row;
   }
 
+  async function generateRecurringRoster(input, userId) {
+    const branch = await db.query(`SELECT id FROM store_branches WHERE id=:branchId AND active=true`, {
+      replacements: { branchId: input.branchId }, type: QueryTypes.SELECT
+    }).then((rows) => rows[0]);
+    if (!branch) throw new AppError(404, 'HR_BRANCH_NOT_FOUND', 'Cabang aktif tidak ditemukan');
+    const employees = await db.query(`SELECT id, employee_code AS "employeeCode" FROM hr_employees WHERE status='active' ORDER BY employee_code`, {
+      type: QueryTypes.SELECT
+    });
+    const shifts = await db.query(`SELECT id, name FROM hr_shift_templates WHERE active=true AND name LIKE 'Kantor 24 Jam - %' ORDER BY start_time, name`, {
+      type: QueryTypes.SELECT
+    });
+    if (!employees.length) throw new AppError(409, 'HR_NO_ACTIVE_EMPLOYEES', 'Tidak ada karyawan aktif untuk dijadwalkan');
+    if (shifts.length !== 3) throw new AppError(409, 'HR_24H_SHIFTS_NOT_CONFIGURED', 'Tiga template shift kantor 24 jam belum tersedia');
+
+    const dayCount = Number(input.weeks) * 7;
+    const startDate = new Date(`${input.startDate}T00:00:00.000Z`);
+    const dates = Array.from({ length: dayCount }, (_, index) => {
+      const date = new Date(startDate);
+      date.setUTCDate(date.getUTCDate() + index);
+      return date.toISOString().slice(0, 10);
+    });
+    const leaveRows = await db.query(`SELECT employee_id AS "employeeId", start_date::text AS "startDate", end_date::text AS "endDate"
+      FROM hr_leave_requests WHERE status='approved' AND start_date<=:endDate AND end_date>=:startDate`, {
+      replacements: { startDate: dates[0], endDate: dates.at(-1) }, type: QueryTypes.SELECT
+    });
+    const leaveByEmployee = new Map();
+    for (const leave of leaveRows) {
+      const employeeLeaves = leaveByEmployee.get(leave.employeeId) ?? new Set();
+      dates.filter((date) => date >= leave.startDate && date <= leave.endDate).forEach((date) => employeeLeaves.add(date));
+      leaveByEmployee.set(leave.employeeId, employeeLeaves);
+    }
+    const values = [];
+    const replacements = {};
+    for (const [employeeIndex, employee] of employees.entries()) {
+      const shift = shifts[employeeIndex % shifts.length];
+      for (const [dayIndex, workDate] of dates.entries()) {
+        if ((dayIndex % 7 + employeeIndex) % 7 < 2 || leaveByEmployee.get(employee.id)?.has(workDate)) continue;
+        const suffix = values.length;
+        const row = {
+          id: randomUUID(), employeeId: employee.id, shiftId: shift.id, branchId: input.branchId,
+          workDate, userId, notes: 'Roster berulang kantor 24 jam; 5 hari kerja dan 2 hari libur.'
+        };
+        for (const [key, value] of Object.entries(row)) replacements[`${key}_${suffix}`] = value;
+        values.push(`(:id_${suffix}, :employeeId_${suffix}, :shiftId_${suffix}, :branchId_${suffix}, CAST(:workDate_${suffix} AS date), :userId_${suffix}, :notes_${suffix})`);
+      }
+    }
+    if (!values.length) throw new AppError(409, 'HR_EMPTY_RECURRING_ROSTER', 'Tidak ada jadwal yang dapat dibuat pada rentang ini');
+    const created = await db.query(`INSERT INTO hr_shift_assignments
+      (id, employee_id, shift_id, branch_id, work_date, assigned_by, notes)
+      VALUES ${values.join(',')}
+      ON CONFLICT (employee_id, work_date) DO NOTHING RETURNING id`, {
+      replacements, type: QueryTypes.SELECT
+    });
+    const requirementValues = [];
+    const requirementReplacements = {};
+    for (const shift of shifts) {
+      for (let dayOfWeek = 0; dayOfWeek < 7; dayOfWeek += 1) {
+        const suffix = requirementValues.length;
+        requirementReplacements[`id_${suffix}`] = randomUUID();
+        requirementReplacements[`branchId_${suffix}`] = input.branchId;
+        requirementReplacements[`shiftId_${suffix}`] = shift.id;
+        requirementReplacements[`dayOfWeek_${suffix}`] = dayOfWeek;
+        requirementReplacements[`requiredCount_${suffix}`] = input.minimumStaffPerShift ?? 1;
+        requirementReplacements[`userId_${suffix}`] = userId;
+        requirementValues.push(`(:id_${suffix}, :branchId_${suffix}, :shiftId_${suffix}, :dayOfWeek_${suffix}, :requiredCount_${suffix}, :userId_${suffix})`);
+      }
+    }
+    const requirements = await db.query(`INSERT INTO hr_shift_staffing_requirements
+      (id, branch_id, shift_id, day_of_week, required_count, updated_by)
+      VALUES ${requirementValues.join(',')}
+      ON CONFLICT (branch_id, shift_id, day_of_week) DO NOTHING RETURNING id`, {
+      replacements: requirementReplacements, type: QueryTypes.SELECT
+    });
+    const preserved = values.length - created.length;
+    return { branchId: input.branchId, startDate: dates[0], endDate: dates.at(-1), weeks: Number(input.weeks), scheduledCount: created.length, preservedExistingCount: preserved, activeEmployeeCount: employees.length, minimumStaffPerShift: input.minimumStaffPerShift ?? 1, staffingRequirementsCreated: requirements.length };
+  }
+
   async function listMySchedule(userId, { from, to }) {
     const employee = await employeeForUser(userId, undefined, { required: false });
     if (!employee) return [];
@@ -290,7 +367,7 @@ export function createHrWorkforcePlanningService(db = sequelize) {
     });
   }
 
-  return { listSchedule, setRequirement, listRequirements, coverageReport, createShiftAssignment,
+  return { listSchedule, setRequirement, listRequirements, coverageReport, createShiftAssignment, generateRecurringRoster,
     listMySchedule, listSwapOptions,
     createSwapRequest, listSwapRequests, decideSwapRequest, setOvertimeBudget, overtimeBudgetReport };
 }

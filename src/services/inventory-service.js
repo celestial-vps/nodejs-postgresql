@@ -44,14 +44,17 @@ export function createInventoryService({
 
   async function getLocation(locationId, transaction, lock = false, branchIds = null) {
     const location = await InventoryLocation.findByPk(locationId, {
-      include: [{ model: InventoryWarehouse, as: 'warehouse' }],
       transaction,
       ...(lock ? { lock: transaction.LOCK.UPDATE } : {})
     });
-    if (!location?.active || !location.warehouse?.active) {
+    const warehouse = location
+      ? await InventoryWarehouse.findByPk(location.warehouseId, { transaction })
+      : null;
+    if (location) location.setDataValue('warehouse', warehouse);
+    if (!location?.active || !warehouse?.active) {
       throw new AppError(404, 'INVENTORY_LOCATION_NOT_FOUND', 'Lokasi gudang tidak ditemukan atau nonaktif');
     }
-    assertBranchAccess(location.warehouse.branchId, branchIds);
+    assertBranchAccess(warehouse.branchId, branchIds);
     return location;
   }
 
@@ -1083,7 +1086,14 @@ export function createInventoryService({
         eventId: event.id,
         locationId: location.id,
         unitCost: result.unitCost.toFixed(2),
-        totalCost: result.value.toFixed(2)
+        totalCost: result.value.toFixed(2),
+        allocations: result.allocations.map(({ lot, quantity, serial }) => ({
+          lotId: lot.id,
+          lotNumber: lot.lotNumber,
+          quantity,
+          unitCost: Number(result.unitCost).toFixed(4),
+          serialId: serial?.id ?? null
+        }))
       };
     },
 

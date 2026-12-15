@@ -111,7 +111,9 @@ export function createHrisService({
           [Op.or]: [
             { employeeCode: { [Op.iLike]: `%${search}%` } },
             { fullName: { [Op.iLike]: `%${search}%` } },
-            { department: { [Op.iLike]: `%${search}%` } }
+            { department: { [Op.iLike]: `%${search}%` } },
+            { jobTitle: { [Op.iLike]: `%${search}%` } },
+            { email: { [Op.iLike]: `%${search}%` } }
           ]
         } : {})
       };

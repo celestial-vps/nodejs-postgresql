@@ -158,6 +158,46 @@ export const Product = sequelize.define('Product', {
   active: { type: DataTypes.BOOLEAN, allowNull: false, defaultValue: true }
 }, { tableName: 'products', underscored: true, timestamps: true });
 
+export const ProductVariant = sequelize.define('ProductVariant', {
+  id: { type: DataTypes.UUID, primaryKey: true, defaultValue: DataTypes.UUIDV4 },
+  productId: { type: DataTypes.UUID, allowNull: false, field: 'product_id' },
+  variantProductId: { type: DataTypes.UUID, allowNull: false, unique: true, field: 'variant_product_id' },
+  attributes: { type: DataTypes.JSONB, allowNull: false, defaultValue: {}, field: 'attributes' }
+}, {
+  tableName: 'product_variants', underscored: true, timestamps: true,
+  indexes: [{ unique: true, fields: ['product_id', 'attributes'] }]
+});
+
+export const ProductUnitConversion = sequelize.define('ProductUnitConversion', {
+  id: { type: DataTypes.UUID, primaryKey: true, defaultValue: DataTypes.UUIDV4 },
+  productId: { type: DataTypes.UUID, allowNull: false, field: 'product_id' },
+  unitName: { type: DataTypes.STRING(30), allowNull: false, field: 'unit_name' },
+  baseQuantity: { type: DataTypes.INTEGER, allowNull: false, field: 'base_quantity' },
+  active: { type: DataTypes.BOOLEAN, allowNull: false, defaultValue: true }
+}, { tableName: 'product_unit_conversions', underscored: true, timestamps: true });
+
+export const UnitOfMeasure = sequelize.define('UnitOfMeasure', {
+  id: { type: DataTypes.UUID, primaryKey: true, defaultValue: DataTypes.UUIDV4 },
+  code: { type: DataTypes.STRING(30), allowNull: false, unique: true },
+  name: { type: DataTypes.STRING(80), allowNull: false },
+  dimension: { type: DataTypes.STRING(40), allowNull: false },
+  active: { type: DataTypes.BOOLEAN, allowNull: false, defaultValue: true }
+}, { tableName: 'units_of_measure', underscored: true, timestamps: true });
+
+export const UnitConversion = sequelize.define('UnitConversion', {
+  id: { type: DataTypes.UUID, primaryKey: true, defaultValue: DataTypes.UUIDV4 },
+  fromUnitId: { type: DataTypes.UUID, allowNull: false, field: 'from_unit_id' },
+  toUnitId: { type: DataTypes.UUID, allowNull: false, field: 'to_unit_id' },
+  factor: { type: DataTypes.DECIMAL(18, 8), allowNull: false }
+}, { tableName: 'unit_conversions', underscored: true, timestamps: true });
+
+export const VendorProductPrice = sequelize.define('VendorProductPrice', {
+  id: { type: DataTypes.UUID, primaryKey: true, defaultValue: DataTypes.UUIDV4 },
+  vendorId: { type: DataTypes.UUID, allowNull: false, field: 'vendor_id' },
+  productId: { type: DataTypes.UUID, allowNull: false, field: 'product_id' },
+  unitCost: { type: DataTypes.DECIMAL(14, 2), allowNull: false, field: 'unit_cost' }
+}, { tableName: 'vendor_product_prices', underscored: true, timestamps: true, updatedAt: 'updatedAt', createdAt: false });
+
 export const ProductBarcodeAlias = sequelize.define('ProductBarcodeAlias', {
   id: { type: DataTypes.UUID, primaryKey: true, defaultValue: DataTypes.UUIDV4 },
   productId: { type: DataTypes.UUID, allowNull: false, field: 'product_id' },
@@ -682,6 +722,24 @@ export const PosPromotion = sequelize.define('PosPromotion', {
   active: { type: DataTypes.BOOLEAN, allowNull: false, defaultValue: true },
   createdBy: { type: DataTypes.UUID, allowNull: true, field: 'created_by' }
 }, { tableName: 'pos_promotions', underscored: true, timestamps: true });
+
+export const CrmCampaign = sequelize.define('CrmCampaign', {
+  id: { type: DataTypes.UUID, primaryKey: true, defaultValue: DataTypes.UUIDV4 },
+  name: { type: DataTypes.STRING(120), allowNull: false },
+  segment: { type: DataTypes.STRING(20), allowNull: false },
+  channel: { type: DataTypes.STRING(12), allowNull: false },
+  message: { type: DataTypes.STRING(1000), allowNull: false },
+  offerType: { type: DataTypes.STRING(12), allowNull: false, field: 'offer_type' },
+  offerValue: { type: DataTypes.DECIMAL(10, 2), allowNull: false, field: 'offer_value' },
+  minimumSubtotal: { type: DataTypes.DECIMAL(12, 2), allowNull: false, defaultValue: 0, field: 'minimum_subtotal' },
+  couponCode: { type: DataTypes.STRING(40), allowNull: false, unique: true, field: 'coupon_code' },
+  startsAt: { type: DataTypes.DATE, allowNull: false, field: 'starts_at' },
+  endsAt: { type: DataTypes.DATE, allowNull: false, field: 'ends_at' },
+  audienceCount: { type: DataTypes.INTEGER, allowNull: false, defaultValue: 0, field: 'audience_count' },
+  status: { type: DataTypes.STRING(12), allowNull: false, defaultValue: 'draft' },
+  promotionId: { type: DataTypes.UUID, allowNull: true, field: 'promotion_id' },
+  createdBy: { type: DataTypes.UUID, allowNull: true, field: 'created_by' }
+}, { tableName: 'crm_campaigns', underscored: true, timestamps: true });
 
 export const PosGiftCard = sequelize.define('PosGiftCard', {
   id: { type: DataTypes.UUID, primaryKey: true, defaultValue: DataTypes.UUIDV4 },
@@ -1233,6 +1291,117 @@ export const InventoryMovement = sequelize.define('InventoryMovement', {
   valueDelta: { type: DataTypes.DECIMAL(14, 2), allowNull: false, field: 'value_delta' },
   createdAt: { type: DataTypes.DATE, allowNull: false, defaultValue: DataTypes.NOW, field: 'created_at' }
 }, { tableName: 'inventory_movements', underscored: true, timestamps: false });
+
+export const ProductionRun = sequelize.define('ProductionRun', {
+  id: { type: DataTypes.UUID, primaryKey: true, defaultValue: DataTypes.UUIDV4 },
+  reference: { type: DataTypes.STRING(80), allowNull: false, unique: true },
+  locationId: { type: DataTypes.UUID, allowNull: false, field: 'location_id' },
+  recipeId: { type: DataTypes.UUID, allowNull: true, field: 'recipe_id' },
+  recipeVersion: { type: DataTypes.INTEGER, allowNull: true, field: 'recipe_version' },
+  productId: { type: DataTypes.UUID, allowNull: false, field: 'product_id' },
+  quantity: { type: DataTypes.DECIMAL(14, 3), allowNull: false },
+  targetQuantity: { type: DataTypes.DECIMAL(14, 3), allowNull: true, field: 'target_quantity' },
+  yieldVariancePercent: { type: DataTypes.DECIMAL(8, 3), allowNull: true, field: 'yield_variance_percent' },
+  operatorId: { type: DataTypes.UUID, allowNull: true, field: 'operator_id' },
+  startedAt: { type: DataTypes.DATE, allowNull: true, field: 'started_at' },
+  completedAt: { type: DataTypes.DATE, allowNull: true, field: 'completed_at' },
+  actualMaterialUses: { type: DataTypes.JSONB, allowNull: false, defaultValue: {}, field: 'actual_material_uses' },
+  byproducts: { type: DataTypes.JSONB, allowNull: false, defaultValue: [], field: 'byproducts' },
+  waste: { type: DataTypes.JSONB, allowNull: false, defaultValue: [], field: 'waste' },
+  notes: { type: DataTypes.STRING(500), allowNull: true },
+  createdBy: { type: DataTypes.UUID, allowNull: true, field: 'created_by' },
+  outputEventId: { type: DataTypes.UUID, allowNull: true, field: 'output_event_id' },
+  outputLotId: { type: DataTypes.UUID, allowNull: true, field: 'output_lot_id' },
+  qcStatus: { type: DataTypes.STRING(12), allowNull: false, defaultValue: 'pending', field: 'qc_status' },
+  qcNote: { type: DataTypes.STRING(500), allowNull: true, field: 'qc_note' },
+  qcBy: { type: DataTypes.UUID, allowNull: true, field: 'qc_by' },
+  qcAt: { type: DataTypes.DATE, allowNull: true, field: 'qc_at' }
+}, { tableName: 'production_runs', underscored: true, timestamps: true });
+
+export const ProductionRecipe = sequelize.define('ProductionRecipe', {
+  id: { type: DataTypes.UUID, primaryKey: true, defaultValue: DataTypes.UUIDV4 },
+  name: { type: DataTypes.STRING(160), allowNull: false },
+  productId: { type: DataTypes.UUID, allowNull: false, field: 'product_id' },
+  outputQuantity: { type: DataTypes.DECIMAL(14, 3), allowNull: false, field: 'output_quantity' },
+  version: { type: DataTypes.INTEGER, allowNull: false, defaultValue: 1 },
+  approvalStatus: { type: DataTypes.STRING(12), allowNull: false, defaultValue: 'pending', field: 'approval_status' },
+  approvedBy: { type: DataTypes.UUID, allowNull: true, field: 'approved_by' },
+  approvedAt: { type: DataTypes.DATE, allowNull: true, field: 'approved_at' },
+  yieldTolerancePercent: { type: DataTypes.DECIMAL(6, 2), allowNull: false, defaultValue: 0, field: 'yield_tolerance_percent' },
+  workInstructions: { type: DataTypes.TEXT, allowNull: true, field: 'work_instructions' },
+  instructionAttachments: { type: DataTypes.JSONB, allowNull: false, defaultValue: [], field: 'instruction_attachments' },
+  steps: { type: DataTypes.JSONB, allowNull: false, defaultValue: [] },
+  components: { type: DataTypes.JSONB, allowNull: false, defaultValue: [] },
+  notes: { type: DataTypes.STRING(500), allowNull: true },
+  active: { type: DataTypes.BOOLEAN, allowNull: false, defaultValue: true },
+  createdBy: { type: DataTypes.UUID, allowNull: true, field: 'created_by' }
+}, { tableName: 'production_recipes', underscored: true, timestamps: true });
+
+export const ProductionRecipeMaterial = sequelize.define('ProductionRecipeMaterial', {
+  id: { type: DataTypes.UUID, primaryKey: true, defaultValue: DataTypes.UUIDV4 },
+  recipeId: { type: DataTypes.UUID, allowNull: false, field: 'recipe_id' },
+  rawMaterialId: { type: DataTypes.UUID, allowNull: false, field: 'raw_material_id' },
+  quantity: { type: DataTypes.DECIMAL(14, 3), allowNull: false },
+  substituteMaterialIds: { type: DataTypes.JSONB, allowNull: false, defaultValue: [], field: 'substitute_material_ids' }
+}, { tableName: 'production_recipe_materials', underscored: true, timestamps: false });
+
+export const ProductionRecipeVersion = sequelize.define('ProductionRecipeVersion', {
+  id: { type: DataTypes.UUID, primaryKey: true, defaultValue: DataTypes.UUIDV4 },
+  recipeId: { type: DataTypes.UUID, allowNull: false, field: 'recipe_id' },
+  version: { type: DataTypes.INTEGER, allowNull: false },
+  snapshot: { type: DataTypes.JSONB, allowNull: false },
+  approvalStatus: { type: DataTypes.STRING(12), allowNull: false, field: 'approval_status' },
+  changedBy: { type: DataTypes.UUID, allowNull: true, field: 'changed_by' },
+  reviewedBy: { type: DataTypes.UUID, allowNull: true, field: 'reviewed_by' },
+  reviewNote: { type: DataTypes.STRING(500), allowNull: true, field: 'review_note' },
+  reviewedAt: { type: DataTypes.DATE, allowNull: true, field: 'reviewed_at' }
+}, { tableName: 'production_recipe_versions', underscored: true, timestamps: true });
+
+export const ProductionWorkOrder = sequelize.define('ProductionWorkOrder', {
+  id: { type: DataTypes.UUID, primaryKey: true, defaultValue: DataTypes.UUIDV4 },
+  reference: { type: DataTypes.STRING(80), allowNull: false, unique: true },
+  recipeId: { type: DataTypes.UUID, allowNull: false, field: 'recipe_id' },
+  recipeVersion: { type: DataTypes.INTEGER, allowNull: false, field: 'recipe_version' },
+  recipeSnapshot: { type: DataTypes.JSONB, allowNull: false, field: 'recipe_snapshot' },
+  locationId: { type: DataTypes.UUID, allowNull: false, field: 'location_id' },
+  targetQuantity: { type: DataTypes.DECIMAL(14, 3), allowNull: false, field: 'target_quantity' },
+  scheduledAt: { type: DataTypes.DATE, allowNull: false, field: 'scheduled_at' },
+  operatorId: { type: DataTypes.UUID, allowNull: true, field: 'operator_id' },
+  status: { type: DataTypes.STRING(16), allowNull: false, defaultValue: 'scheduled' },
+  startedAt: { type: DataTypes.DATE, allowNull: true, field: 'started_at' },
+  completedAt: { type: DataTypes.DATE, allowNull: true, field: 'completed_at' },
+  productionRunId: { type: DataTypes.UUID, allowNull: true, field: 'production_run_id' },
+  notes: { type: DataTypes.STRING(500), allowNull: true },
+  createdBy: { type: DataTypes.UUID, allowNull: true, field: 'created_by' }
+}, { tableName: 'production_work_orders', underscored: true, timestamps: true });
+
+export const ProductionStageInspection = sequelize.define('ProductionStageInspection', {
+  id: { type: DataTypes.UUID, primaryKey: true, defaultValue: DataTypes.UUIDV4 },
+  workOrderId: { type: DataTypes.UUID, allowNull: false, field: 'work_order_id' },
+  stageIndex: { type: DataTypes.INTEGER, allowNull: false, field: 'stage_index' },
+  stageName: { type: DataTypes.STRING(160), allowNull: false, field: 'stage_name' },
+  status: { type: DataTypes.STRING(12), allowNull: false, defaultValue: 'pending' },
+  measurements: { type: DataTypes.JSONB, allowNull: false, defaultValue: {} },
+  note: { type: DataTypes.STRING(500), allowNull: true },
+  inspectedBy: { type: DataTypes.UUID, allowNull: true, field: 'inspected_by' },
+  inspectedAt: { type: DataTypes.DATE, allowNull: true, field: 'inspected_at' }
+}, { tableName: 'production_stage_inspections', underscored: true, timestamps: true });
+
+export const ProductionMaterialLine = sequelize.define('ProductionMaterialLine', {
+  id: { type: DataTypes.UUID, primaryKey: true, defaultValue: DataTypes.UUIDV4 },
+  productionRunId: { type: DataTypes.UUID, allowNull: false, field: 'production_run_id' },
+  rawMaterialId: { type: DataTypes.UUID, allowNull: false, field: 'raw_material_id' },
+  quantity: { type: DataTypes.DECIMAL(14, 3), allowNull: false },
+  unitCost: { type: DataTypes.DECIMAL(14, 4), allowNull: false },
+  sourceEventId: { type: DataTypes.UUID, allowNull: true, field: 'source_event_id' },
+  sourceLots: { type: DataTypes.JSONB, allowNull: false, defaultValue: [], field: 'source_lots' }
+}, { tableName: 'production_material_lines', underscored: true, timestamps: false });
+
+export const ProductionEquipmentLine = sequelize.define('ProductionEquipmentLine', {
+  id: { type: DataTypes.UUID, primaryKey: true, defaultValue: DataTypes.UUIDV4 },
+  productionRunId: { type: DataTypes.UUID, allowNull: false, field: 'production_run_id' },
+  equipmentId: { type: DataTypes.UUID, allowNull: false, field: 'equipment_id' }
+}, { tableName: 'production_equipment_lines', underscored: true, timestamps: false });
 
 export const InventoryStocktake = sequelize.define('InventoryStocktake', {
   id: { type: DataTypes.UUID, primaryKey: true, defaultValue: DataTypes.UUIDV4 },
@@ -1818,6 +1987,8 @@ CashierShift.hasMany(PosShiftNote, { foreignKey: 'cashierShiftId', as: 'notes', 
 PosShiftNote.belongsTo(CashierShift, { foreignKey: 'cashierShiftId', as: 'shift' });
 PosShiftNote.belongsTo(User, { foreignKey: 'userId', as: 'createdByUser' });
 Sale.belongsTo(PosPromotion, { foreignKey: 'promotionId', as: 'promotion' });
+CrmCampaign.belongsTo(PosPromotion, { foreignKey: 'promotionId', as: 'promotion' });
+PosPromotion.hasOne(CrmCampaign, { foreignKey: 'promotionId', as: 'crmCampaign' });
 Sale.belongsTo(PosGiftCard, { foreignKey: 'giftCardId', as: 'giftCard' });
 PosGiftCard.hasMany(PosGiftCardTransaction, { foreignKey: 'giftCardId', as: 'transactions' });
 PosGiftCardTransaction.belongsTo(PosGiftCard, { foreignKey: 'giftCardId', as: 'giftCard' });
@@ -1993,8 +2164,18 @@ InventoryStocktake.belongsTo(InventoryLocation, { foreignKey: 'locationId', as: 
 Product.hasMany(SaleItem, { foreignKey: 'productId', onDelete: 'SET NULL' });
 Product.hasMany(ProductBarcodeAlias, { foreignKey: 'productId', as: 'barcodeAliases', onDelete: 'CASCADE' });
 ProductBarcodeAlias.belongsTo(Product, { foreignKey: 'productId', as: 'product' });
+Product.hasMany(ProductUnitConversion, { foreignKey: 'productId', as: 'unitConversions', onDelete: 'CASCADE' });
+Product.hasMany(VendorProductPrice, { foreignKey: 'productId', as: 'vendorPrices', onDelete: 'CASCADE' });
+VendorProductPrice.belongsTo(Product, { foreignKey: 'productId', as: 'product' });
+Vendor.hasMany(VendorProductPrice, { foreignKey: 'vendorId', as: 'productPrices', onDelete: 'CASCADE' });
+VendorProductPrice.belongsTo(Vendor, { foreignKey: 'vendorId', as: 'vendor' });
+ProductUnitConversion.belongsTo(Product, { foreignKey: 'productId', as: 'product' });
 Product.belongsTo(Product, { foreignKey: 'parentProductId', as: 'parentProduct' });
 Product.hasMany(Product, { foreignKey: 'parentProductId', as: 'variants' });
+Product.hasMany(ProductVariant, { foreignKey: 'productId', as: 'productVariants', onDelete: 'CASCADE' });
+ProductVariant.belongsTo(Product, { foreignKey: 'productId', as: 'product' });
+ProductVariant.belongsTo(Product, { foreignKey: 'variantProductId', as: 'variantProduct' });
+Product.hasOne(ProductVariant, { foreignKey: 'variantProductId', as: 'variantRecord', onDelete: 'CASCADE' });
 SaleItem.belongsTo(PosPromotion, { foreignKey: 'promotionId', as: 'promotion' });
 Customer.hasMany(Sale, { foreignKey: 'customerId' });
 Sale.belongsTo(Customer, { foreignKey: 'customerId', as: 'customer' });
@@ -2066,6 +2247,32 @@ HREmployee.belongsTo(User, { foreignKey: 'userId', as: 'account' });
 User.hasOne(HREmployee, { foreignKey: 'userId', as: 'hrEmployee' });
 HREmployee.hasMany(HRShiftAssignment, { foreignKey: 'employeeId', as: 'shiftAssignments' });
 HRShiftAssignment.belongsTo(HREmployee, { foreignKey: 'employeeId', as: 'employee' });
+ProductionRun.belongsTo(Product, { foreignKey: 'productId', as: 'product' });
+ProductionRun.belongsTo(ProductionRecipe, { foreignKey: 'recipeId', as: 'recipe' });
+ProductionRecipe.belongsTo(Product, { foreignKey: 'productId', as: 'product' });
+ProductionRecipe.hasMany(ProductionRecipeMaterial, { foreignKey: 'recipeId', as: 'materials', onDelete: 'CASCADE' });
+ProductionRecipeMaterial.belongsTo(ProductionRecipe, { foreignKey: 'recipeId', as: 'recipe' });
+ProductionRecipeMaterial.belongsTo(RawMaterial, { foreignKey: 'rawMaterialId', as: 'rawMaterial' });
+ProductionRecipe.hasMany(ProductionRecipeVersion, { foreignKey: 'recipeId', as: 'versions', onDelete: 'CASCADE' });
+ProductionRecipeVersion.belongsTo(ProductionRecipe, { foreignKey: 'recipeId', as: 'recipe' });
+ProductionWorkOrder.belongsTo(ProductionRecipe, { foreignKey: 'recipeId', as: 'recipe' });
+ProductionWorkOrder.belongsTo(InventoryLocation, { foreignKey: 'locationId', as: 'location' });
+ProductionWorkOrder.belongsTo(User, { foreignKey: 'operatorId', as: 'operator' });
+ProductionWorkOrder.belongsTo(ProductionRun, { foreignKey: 'productionRunId', as: 'productionRun' });
+ProductionWorkOrder.hasMany(ProductionStageInspection, { foreignKey: 'workOrderId', as: 'stageInspections', onDelete: 'CASCADE' });
+ProductionStageInspection.belongsTo(ProductionWorkOrder, { foreignKey: 'workOrderId', as: 'workOrder' });
+ProductionStageInspection.belongsTo(User, { foreignKey: 'inspectedBy', as: 'inspector' });
+ProductionRun.belongsTo(User, { foreignKey: 'operatorId', as: 'operator' });
+ProductionRun.belongsTo(InventoryLocation, { foreignKey: 'locationId', as: 'location' });
+ProductionRun.belongsTo(InventoryEvent, { foreignKey: 'outputEventId', as: 'outputEvent' });
+ProductionRun.belongsTo(InventoryLot, { foreignKey: 'outputLotId', as: 'outputLot' });
+ProductionRun.belongsTo(User, { foreignKey: 'qcBy', as: 'qcInspector' });
+ProductionRun.hasMany(ProductionMaterialLine, { foreignKey: 'productionRunId', as: 'materials', onDelete: 'CASCADE' });
+ProductionMaterialLine.belongsTo(ProductionRun, { foreignKey: 'productionRunId', as: 'productionRun' });
+ProductionMaterialLine.belongsTo(RawMaterial, { foreignKey: 'rawMaterialId', as: 'rawMaterial' });
+ProductionRun.hasMany(ProductionEquipmentLine, { foreignKey: 'productionRunId', as: 'equipment', onDelete: 'CASCADE' });
+ProductionEquipmentLine.belongsTo(ProductionRun, { foreignKey: 'productionRunId', as: 'productionRun' });
+ProductionEquipmentLine.belongsTo(Equipment, { foreignKey: 'equipmentId', as: 'equipmentRecord' });
 HRShiftAssignment.belongsTo(HRShiftTemplate, { foreignKey: 'shiftId', as: 'shift' });
 HRShiftTemplate.hasMany(HRShiftAssignment, { foreignKey: 'shiftId', as: 'assignments' });
 HREmployee.hasMany(HRAttendanceRecord, { foreignKey: 'employeeId', as: 'attendanceRecords' });

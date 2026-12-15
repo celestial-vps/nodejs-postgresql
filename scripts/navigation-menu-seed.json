@@ -1,0 +1,1350 @@
+{
+    "value":  [
+                  {
+                      "label":  "MENU UTAMA",
+                      "sortOrder":  0,
+                      "groupKey":  "main",
+                      "items":  [
+                                    {
+                                        "roles":  [
+                                                      "admin",
+                                                      "kasir",
+                                                      "salesman",
+                                                      "customer"
+                                                  ],
+                                        "menuKey":  "main.sales",
+                                        "icon":  "â–¦",
+                                        "sortOrder":  1,
+                                        "path":  "/",
+                                        "label":  "Sales"
+                                    },
+                                    {
+                                        "roles":  [
+                                                      "admin",
+                                                      "kasir",
+                                                      "salesman",
+                                                      "customer"
+                                                  ],
+                                        "menuKey":  "main.chat",
+                                        "icon":  "â—‰",
+                                        "sortOrder":  2,
+                                        "path":  "/chat",
+                                        "label":  "Chat"
+                                    },
+                                    {
+                                        "roles":  [
+                                                      "admin",
+                                                      "kasir",
+                                                      "salesman",
+                                                      "customer"
+                                                  ],
+                                        "menuKey":  "main.notifications",
+                                        "icon":  "â™§",
+                                        "sortOrder":  3,
+                                        "path":  "/notifications",
+                                        "label":  "Notifikasi"
+                                    },
+                                    {
+                                        "roles":  [
+                                                      "admin",
+                                                      "kasir",
+                                                      "salesman"
+                                                  ],
+                                        "menuKey":  "main.hr",
+                                        "icon":  "â—·",
+                                        "sortOrder":  4,
+                                        "path":  "/my-hr/attendance",
+                                        "label":  "HR Saya"
+                                    },
+                                    {
+                                        "roles":  [
+                                                      "admin",
+                                                      "kasir",
+                                                      "salesman",
+                                                      "customer"
+                                                  ],
+                                        "menuKey":  "main.account-security",
+                                        "icon":  "â—‡",
+                                        "sortOrder":  7,
+                                        "path":  "/account/security",
+                                        "label":  "Keamanan Akun"
+                                    },
+                                    {
+                                        "roles":  [
+                                                      "admin",
+                                                      "kasir",
+                                                      "salesman",
+                                                      "customer"
+                                                  ],
+                                        "menuKey":  "main.support",
+                                        "icon":  "âœ³",
+                                        "sortOrder":  8,
+                                        "path":  "/support",
+                                        "label":  "Dukungan"
+                                    }
+                                ],
+                      "collapsible":  false
+                  },
+                  {
+                      "label":  "DATA MASTER",
+                      "sortOrder":  1,
+                      "groupKey":  "admin.master",
+                      "items":  [
+                                    {
+                                        "roles":  [
+                                                      "admin"
+                                                  ],
+                                        "menuKey":  "admin.master.1",
+                                        "icon":  "Ã¢Å’â€¢",
+                                        "sortOrder":  1,
+                                        "path":  "/admin/search",
+                                        "label":  "Pencarian Global"
+                                    },
+                                    {
+                                        "roles":  [
+                                                      "admin"
+                                                  ],
+                                        "menuKey":  "admin.master.2",
+                                        "icon":  "Ã¢â„¢â„¢",
+                                        "sortOrder":  2,
+                                        "path":  "/admin/customers",
+                                        "label":  "Customer"
+                                    },
+                                    {
+                                        "roles":  [
+                                                      "admin"
+                                                  ],
+                                        "menuKey":  "admin.master.3",
+                                        "icon":  "Ã¢â€“Â¥",
+                                        "sortOrder":  3,
+                                        "path":  "/admin/customer-analytics",
+                                        "label":  "Analitik Pelanggan RFM"
+                                    },
+                                    {
+                                        "roles":  [
+                                                      "admin"
+                                                  ],
+                                        "menuKey":  "admin.master.4",
+                                        "icon":  "Ã¢Å“Â¦",
+                                        "sortOrder":  4,
+                                        "path":  "/admin/crm-campaigns",
+                                        "label":  "CRM \u0026 Kampanye"
+                                    },
+                                    {
+                                        "roles":  [
+                                                      "admin"
+                                                  ],
+                                        "menuKey":  "admin.master.5",
+                                        "icon":  "Ã¢â€”â€¡",
+                                        "sortOrder":  5,
+                                        "path":  "/admin/customer-privacy",
+                                        "label":  "Privasi Pelanggan"
+                                    },
+                                    {
+                                        "roles":  [
+                                                      "admin"
+                                                  ],
+                                        "menuKey":  "admin.master.6",
+                                        "icon":  "Ã¢â„¢Â§",
+                                        "sortOrder":  6,
+                                        "path":  "/admin/salesmen",
+                                        "label":  "Salesman"
+                                    },
+                                    {
+                                        "roles":  [
+                                                      "admin"
+                                                  ],
+                                        "menuKey":  "admin.master.7",
+                                        "icon":  "Ã¢â€”Â«",
+                                        "sortOrder":  7,
+                                        "path":  "/admin/products",
+                                        "label":  "Produk"
+                                    },
+                                    {
+                                        "roles":  [
+                                                      "admin"
+                                                  ],
+                                        "menuKey":  "admin.master.8",
+                                        "icon":  "Ã¢â€”â€¡",
+                                        "sortOrder":  8,
+                                        "path":  "/admin/product-variants",
+                                        "label":  "Product Variant"
+                                    },
+                                    {
+                                        "roles":  [
+                                                      "admin"
+                                                  ],
+                                        "menuKey":  "admin.master.9",
+                                        "icon":  "Ã¢â€°Â¡",
+                                        "sortOrder":  9,
+                                        "path":  "/admin/units",
+                                        "label":  "Satuan \u0026 Konversi"
+                                    },
+                                    {
+                                        "roles":  [
+                                                      "admin"
+                                                  ],
+                                        "menuKey":  "admin.master.10",
+                                        "icon":  "Ã¢â€“Â¦",
+                                        "sortOrder":  10,
+                                        "path":  "/admin/product-categories",
+                                        "label":  "Kategori Produk"
+                                    },
+                                    {
+                                        "roles":  [
+                                                      "admin"
+                                                  ],
+                                        "menuKey":  "admin.master.11",
+                                        "icon":  "Ã¢â„¢â„¢",
+                                        "sortOrder":  11,
+                                        "path":  "/admin/users",
+                                        "label":  "Pengguna"
+                                    },
+                                    {
+                                        "roles":  [
+                                                      "admin"
+                                                  ],
+                                        "menuKey":  "admin.master.12",
+                                        "icon":  "Ã¢Å’â€š",
+                                        "sortOrder":  12,
+                                        "path":  "/admin/branches",
+                                        "label":  "Cabang"
+                                    },
+                                    {
+                                        "roles":  [
+                                                      "admin"
+                                                  ],
+                                        "menuKey":  "admin.master.13",
+                                        "icon":  "Ã¢â€“Â¦",
+                                        "sortOrder":  13,
+                                        "path":  "/branch-dashboard",
+                                        "label":  "Dashboard Cabang"
+                                    },
+                                    {
+                                        "roles":  [
+                                                      "admin"
+                                                  ],
+                                        "menuKey":  "admin.master.14",
+                                        "icon":  "Ã¢Å¡â„¢",
+                                        "sortOrder":  14,
+                                        "path":  "/admin/roles",
+                                        "label":  "Role"
+                                    }
+                                ],
+                      "collapsible":  true
+                  },
+                  {
+                      "label":  "PERSEDIAAN \u0026 GUDANG",
+                      "sortOrder":  2,
+                      "groupKey":  "admin.inventory",
+                      "items":  [
+                                    {
+                                        "roles":  [
+                                                      "admin"
+                                                  ],
+                                        "menuKey":  "admin.inventory.1",
+                                        "icon":  "I",
+                                        "sortOrder":  1,
+                                        "path":  "/admin/inventory",
+                                        "label":  "Stok \u0026 Multi-Gudang"
+                                    },
+                                    {
+                                        "roles":  [
+                                                      "admin"
+                                                  ],
+                                        "menuKey":  "admin.inventory.2",
+                                        "icon":  "B",
+                                        "sortOrder":  2,
+                                        "path":  "/admin/raw-materials",
+                                        "label":  "Bahan Baku"
+                                    },
+                                    {
+                                        "roles":  [
+                                                      "admin"
+                                                  ],
+                                        "menuKey":  "admin.inventory.3",
+                                        "icon":  "B",
+                                        "sortOrder":  3,
+                                        "path":  "/admin/inventory-scanner",
+                                        "label":  "Scanner Barcode"
+                                    },
+                                    {
+                                        "roles":  [
+                                                      "admin"
+                                                  ],
+                                        "menuKey":  "admin.inventory.4",
+                                        "icon":  "F",
+                                        "sortOrder":  4,
+                                        "path":  "/admin/inventory-planning/forecast",
+                                        "label":  "Perencanaan \u0026 Forecast"
+                                    },
+                                    {
+                                        "roles":  [
+                                                      "admin"
+                                                  ],
+                                        "menuKey":  "admin.inventory.5",
+                                        "icon":  "R",
+                                        "sortOrder":  5,
+                                        "path":  "/admin/inventory-planning/reservations",
+                                        "label":  "Reservasi / Backorder"
+                                    },
+                                    {
+                                        "roles":  [
+                                                      "admin"
+                                                  ],
+                                        "menuKey":  "admin.inventory.6",
+                                        "icon":  "B",
+                                        "sortOrder":  6,
+                                        "path":  "/admin/inventory-planning/bins",
+                                        "label":  "Bin / Putaway"
+                                    },
+                                    {
+                                        "roles":  [
+                                                      "admin"
+                                                  ],
+                                        "menuKey":  "admin.inventory.7",
+                                        "icon":  "P",
+                                        "sortOrder":  7,
+                                        "path":  "/inventory-approvals",
+                                        "label":  "Persetujuan Stok"
+                                    },
+                                    {
+                                        "roles":  [
+                                                      "admin"
+                                                  ],
+                                        "menuKey":  "admin.inventory.8",
+                                        "icon":  "Q",
+                                        "sortOrder":  8,
+                                        "path":  "/admin/inventory-operations/quality-control",
+                                        "label":  "QC \u0026 Karantina"
+                                    },
+                                    {
+                                        "roles":  [
+                                                      "admin"
+                                                  ],
+                                        "menuKey":  "admin.inventory.9",
+                                        "icon":  "T",
+                                        "sortOrder":  9,
+                                        "path":  "/admin/inventory-operations/transfer-orders",
+                                        "label":  "Transfer Antar-Gudang"
+                                    },
+                                    {
+                                        "roles":  [
+                                                      "admin"
+                                                  ],
+                                        "menuKey":  "admin.inventory.10",
+                                        "icon":  "C",
+                                        "sortOrder":  10,
+                                        "path":  "/admin/inventory-operations/cycle-count",
+                                        "label":  "Cycle Count"
+                                    },
+                                    {
+                                        "roles":  [
+                                                      "admin"
+                                                  ],
+                                        "menuKey":  "admin.inventory.11",
+                                        "icon":  "L",
+                                        "sortOrder":  11,
+                                        "path":  "/admin/inventory-operations/recall",
+                                        "label":  "Lot / Serial \u0026 Recall"
+                                    },
+                                    {
+                                        "roles":  [
+                                                      "admin"
+                                                  ],
+                                        "menuKey":  "admin.inventory.12",
+                                        "icon":  "P",
+                                        "sortOrder":  12,
+                                        "path":  "/admin/inventory-operations/fulfillment",
+                                        "label":  "Picking / Pengiriman"
+                                    },
+                                    {
+                                        "roles":  [
+                                                      "admin"
+                                                  ],
+                                        "menuKey":  "admin.inventory.13",
+                                        "icon":  "R",
+                                        "sortOrder":  13,
+                                        "path":  "/admin/inventory-losses",
+                                        "label":  "Barang Rusak / Kedaluwarsa"
+                                    }
+                                ],
+                      "collapsible":  true
+                  },
+                  {
+                      "label":  "PEMBELIAN \u0026 PEMASOK",
+                      "sortOrder":  3,
+                      "groupKey":  "admin.procurement",
+                      "items":  [
+                                    {
+                                        "roles":  [
+                                                      "admin"
+                                                  ],
+                                        "menuKey":  "admin.procurement.1",
+                                        "icon":  "P",
+                                        "sortOrder":  1,
+                                        "path":  "/admin/purchases",
+                                        "label":  "Pembelian Bahan Baku"
+                                    },
+                                    {
+                                        "roles":  [
+                                                      "admin"
+                                                  ],
+                                        "menuKey":  "admin.procurement.2",
+                                        "icon":  "O",
+                                        "sortOrder":  2,
+                                        "path":  "/admin/inventory-operations/purchase-orders",
+                                        "label":  "Pengadaan / PO"
+                                    },
+                                    {
+                                        "roles":  [
+                                                      "admin"
+                                                  ],
+                                        "menuKey":  "admin.procurement.3",
+                                        "icon":  "V",
+                                        "sortOrder":  3,
+                                        "path":  "/admin/vendors",
+                                        "label":  "Vendor \u0026 Pemasok"
+                                    },
+                                    {
+                                        "roles":  [
+                                                      "admin"
+                                                  ],
+                                        "menuKey":  "admin.procurement.4",
+                                        "icon":  "R",
+                                        "sortOrder":  4,
+                                        "path":  "/admin/inventory-operations/supplier-returns",
+                                        "label":  "Retur Supplier"
+                                    },
+                                    {
+                                        "roles":  [
+                                                      "admin"
+                                                  ],
+                                        "menuKey":  "admin.procurement.5",
+                                        "icon":  "S",
+                                        "sortOrder":  5,
+                                        "path":  "/admin/inventory-planning/suppliers",
+                                        "label":  "Scorecard Supplier"
+                                    }
+                                ],
+                      "collapsible":  true
+                  },
+                  {
+                      "label":  "PRODUKSI",
+                      "sortOrder":  4,
+                      "groupKey":  "admin.production",
+                      "items":  [
+                                    {
+                                        "roles":  [
+                                                      "admin"
+                                                  ],
+                                        "menuKey":  "admin.production.1",
+                                        "icon":  "P",
+                                        "sortOrder":  1,
+                                        "path":  "/admin/production",
+                                        "label":  "Jadwal \u0026 Batch Produksi"
+                                    },
+                                    {
+                                        "roles":  [
+                                                      "admin"
+                                                  ],
+                                        "menuKey":  "admin.production.2",
+                                        "icon":  "R",
+                                        "sortOrder":  2,
+                                        "path":  "/admin/production-recipes",
+                                        "label":  "Resep Produksi"
+                                    },
+                                    {
+                                        "roles":  [
+                                                      "admin"
+                                                  ],
+                                        "menuKey":  "admin.production.3",
+                                        "icon":  "A",
+                                        "sortOrder":  3,
+                                        "path":  "/admin/equipment",
+                                        "label":  "Peralatan Produksi"
+                                    }
+                                ],
+                      "collapsible":  true
+                  },
+                  {
+                      "label":  "KARYAWAN \u0026 REKRUTMEN",
+                      "sortOrder":  5,
+                      "groupKey":  "admin.hris-people",
+                      "items":  [
+                                    {
+                                        "roles":  [
+                                                      "admin"
+                                                  ],
+                                        "menuKey":  "admin.hris-people.1",
+                                        "icon":  "K",
+                                        "sortOrder":  1,
+                                        "path":  "/admin/hris/employees",
+                                        "label":  "Data Karyawan"
+                                    },
+                                    {
+                                        "roles":  [
+                                                      "admin"
+                                                  ],
+                                        "menuKey":  "admin.hris-people.2",
+                                        "icon":  "D",
+                                        "sortOrder":  2,
+                                        "path":  "/admin/hris/employee-experience",
+                                        "label":  "Direktori \u0026 Layanan Karyawan"
+                                    },
+                                    {
+                                        "roles":  [
+                                                      "admin"
+                                                  ],
+                                        "menuKey":  "admin.hris-people.3",
+                                        "icon":  "R",
+                                        "sortOrder":  3,
+                                        "path":  "/admin/hris/recruitment",
+                                        "label":  "Rekrutmen"
+                                    },
+                                    {
+                                        "roles":  [
+                                                      "admin"
+                                                  ],
+                                        "menuKey":  "admin.hris-people.4",
+                                        "icon":  "O",
+                                        "sortOrder":  4,
+                                        "path":  "/admin/hris/lifecycle",
+                                        "label":  "Onboarding / Offboarding"
+                                    },
+                                    {
+                                        "roles":  [
+                                                      "admin"
+                                                  ],
+                                        "menuKey":  "admin.hris-people.5",
+                                        "icon":  "D",
+                                        "sortOrder":  5,
+                                        "path":  "/admin/hris/documents",
+                                        "label":  "Dokumen Karyawan"
+                                    },
+                                    {
+                                        "roles":  [
+                                                      "admin"
+                                                  ],
+                                        "menuKey":  "admin.hris-people.6",
+                                        "icon":  "O",
+                                        "sortOrder":  6,
+                                        "path":  "/admin/hris/organization",
+                                        "label":  "Organisasi"
+                                    }
+                                ],
+                      "collapsible":  true
+                  },
+                  {
+                      "label":  "ABSENSI \u0026 SHIFT",
+                      "sortOrder":  6,
+                      "groupKey":  "admin.hris-attendance",
+                      "items":  [
+                                    {
+                                        "roles":  [
+                                                      "admin"
+                                                  ],
+                                        "menuKey":  "admin.hris-attendance.1",
+                                        "icon":  "A",
+                                        "sortOrder":  1,
+                                        "path":  "/admin/hris/attendance",
+                                        "label":  "Absensi"
+                                    },
+                                    {
+                                        "roles":  [
+                                                      "admin"
+                                                  ],
+                                        "menuKey":  "admin.hris-attendance.2",
+                                        "icon":  "S",
+                                        "sortOrder":  2,
+                                        "path":  "/admin/hris/shifts",
+                                        "label":  "Shift Kerja"
+                                    },
+                                    {
+                                        "roles":  [
+                                                      "admin"
+                                                  ],
+                                        "menuKey":  "admin.hris-attendance.3",
+                                        "icon":  "P",
+                                        "sortOrder":  3,
+                                        "path":  "/admin/hris/workforce",
+                                        "label":  "Perencanaan \u0026 Coverage Shift"
+                                    },
+                                    {
+                                        "roles":  [
+                                                      "admin"
+                                                  ],
+                                        "menuKey":  "admin.hris-attendance.4",
+                                        "icon":  "T",
+                                        "sortOrder":  4,
+                                        "path":  "/hris/shift-swaps",
+                                        "label":  "Tukar Shift / Persetujuan Tim"
+                                    },
+                                    {
+                                        "roles":  [
+                                                      "admin"
+                                                  ],
+                                        "menuKey":  "admin.hris-attendance.5",
+                                        "icon":  "C",
+                                        "sortOrder":  5,
+                                        "path":  "/admin/hris/leave",
+                                        "label":  "Cuti"
+                                    },
+                                    {
+                                        "roles":  [
+                                                      "admin"
+                                                  ],
+                                        "menuKey":  "admin.hris-attendance.6",
+                                        "icon":  "S",
+                                        "sortOrder":  6,
+                                        "path":  "/admin/hris/balances",
+                                        "label":  "Saldo Cuti"
+                                    },
+                                    {
+                                        "roles":  [
+                                                      "admin"
+                                                  ],
+                                        "menuKey":  "admin.hris-attendance.7",
+                                        "icon":  "L",
+                                        "sortOrder":  7,
+                                        "path":  "/admin/hris/overtime",
+                                        "label":  "Lembur"
+                                    },
+                                    {
+                                        "roles":  [
+                                                      "admin"
+                                                  ],
+                                        "menuKey":  "admin.hris-attendance.8",
+                                        "icon":  "P",
+                                        "sortOrder":  8,
+                                        "path":  "/admin/hris/approvals",
+                                        "label":  "Persetujuan HR"
+                                    }
+                                ],
+                      "collapsible":  true
+                  },
+                  {
+                      "label":  "PAYROLL \u0026 KLAIM",
+                      "sortOrder":  7,
+                      "groupKey":  "admin.hris-payroll",
+                      "items":  [
+                                    {
+                                        "roles":  [
+                                                      "admin"
+                                                  ],
+                                        "menuKey":  "admin.hris-payroll.1",
+                                        "icon":  "P",
+                                        "sortOrder":  1,
+                                        "path":  "/admin/hris/payroll",
+                                        "label":  "Payroll"
+                                    },
+                                    {
+                                        "roles":  [
+                                                      "admin"
+                                                  ],
+                                        "menuKey":  "admin.hris-payroll.2",
+                                        "icon":  "A",
+                                        "sortOrder":  2,
+                                        "path":  "/admin/hris/payroll-finance",
+                                        "label":  "Payroll \u0026 Akuntansi"
+                                    },
+                                    {
+                                        "roles":  [
+                                                      "admin"
+                                                  ],
+                                        "menuKey":  "admin.hris-payroll.3",
+                                        "icon":  "R",
+                                        "sortOrder":  3,
+                                        "path":  "/admin/hris/claims",
+                                        "label":  "Reimbursement"
+                                    }
+                                ],
+                      "collapsible":  true
+                  },
+                  {
+                      "label":  "KINERJA \u0026 LAPORAN",
+                      "sortOrder":  8,
+                      "groupKey":  "admin.hris-development",
+                      "items":  [
+                                    {
+                                        "roles":  [
+                                                      "admin"
+                                                  ],
+                                        "menuKey":  "admin.hris-development.1",
+                                        "icon":  "K",
+                                        "sortOrder":  1,
+                                        "path":  "/admin/hris/kpi",
+                                        "label":  "KPI"
+                                    },
+                                    {
+                                        "roles":  [
+                                                      "admin"
+                                                  ],
+                                        "menuKey":  "admin.hris-development.2",
+                                        "icon":  "P",
+                                        "sortOrder":  2,
+                                        "path":  "/admin/hris/training",
+                                        "label":  "Pelatihan"
+                                    },
+                                    {
+                                        "roles":  [
+                                                      "admin"
+                                                  ],
+                                        "menuKey":  "admin.hris-development.3",
+                                        "icon":  "P",
+                                        "sortOrder":  3,
+                                        "path":  "/admin/hris/development",
+                                        "label":  "Pengembangan"
+                                    },
+                                    {
+                                        "roles":  [
+                                                      "admin"
+                                                  ],
+                                        "menuKey":  "admin.hris-development.4",
+                                        "icon":  "T",
+                                        "sortOrder":  4,
+                                        "path":  "/admin/hris/governance",
+                                        "label":  "Pengembangan \u0026 Tata Kelola HR"
+                                    },
+                                    {
+                                        "roles":  [
+                                                      "admin"
+                                                  ],
+                                        "menuKey":  "admin.hris-development.5",
+                                        "icon":  "L",
+                                        "sortOrder":  5,
+                                        "path":  "/admin/hris/reports",
+                                        "label":  "Laporan HR"
+                                    },
+                                    {
+                                        "roles":  [
+                                                      "admin"
+                                                  ],
+                                        "menuKey":  "admin.hris-development.6",
+                                        "icon":  "A",
+                                        "sortOrder":  6,
+                                        "path":  "/admin/hris/audit",
+                                        "label":  "Audit HR"
+                                    }
+                                ],
+                      "collapsible":  true
+                  },
+                  {
+                      "label":  "RETUR \u0026 LAYANAN",
+                      "sortOrder":  9,
+                      "groupKey":  "admin.returns-service",
+                      "items":  [
+                                    {
+                                        "roles":  [
+                                                      "admin"
+                                                  ],
+                                        "menuKey":  "admin.returns-service.1",
+                                        "icon":  "R",
+                                        "sortOrder":  1,
+                                        "path":  "/admin/sales-returns",
+                                        "label":  "Retur Penjualan"
+                                    },
+                                    {
+                                        "roles":  [
+                                                      "admin"
+                                                  ],
+                                        "menuKey":  "admin.returns-service.2",
+                                        "icon":  "G",
+                                        "sortOrder":  2,
+                                        "path":  "/admin/warranty-claims",
+                                        "label":  "Garansi \u0026 Servis"
+                                    }
+                                ],
+                      "collapsible":  true
+                  },
+                  {
+                      "label":  "OPERASIONAL TOKO",
+                      "sortOrder":  10,
+                      "groupKey":  "admin.store-operations",
+                      "items":  [
+                                    {
+                                        "roles":  [
+                                                      "admin"
+                                                  ],
+                                        "menuKey":  "admin.store-operations.1",
+                                        "icon":  "Ã¢â€”â€°",
+                                        "sortOrder":  1,
+                                        "path":  "/admin/store-operations",
+                                        "label":  "Pusat Operasional"
+                                    },
+                                    {
+                                        "roles":  [
+                                                      "admin"
+                                                  ],
+                                        "menuKey":  "admin.store-operations.2",
+                                        "icon":  "Ã¢Å“Â¦",
+                                        "sortOrder":  2,
+                                        "path":  "/admin/internal-workflows",
+                                        "label":  "Kasus Layanan \u0026 Pengumuman"
+                                    },
+                                    {
+                                        "roles":  [
+                                                      "admin"
+                                                  ],
+                                        "menuKey":  "admin.store-operations.3",
+                                        "icon":  "Ã¢Å â€“",
+                                        "sortOrder":  3,
+                                        "path":  "/admin/branch-operating-costs",
+                                        "label":  "Biaya Operasional Cabang"
+                                    }
+                                ],
+                      "collapsible":  true
+                  },
+                  {
+                      "label":  "PENJUALAN \u0026 KASIR",
+                      "sortOrder":  11,
+                      "groupKey":  "admin.sales-operations",
+                      "items":  [
+                                    {
+                                        "roles":  [
+                                                      "admin"
+                                                  ],
+                                        "menuKey":  "admin.sales-operations.1",
+                                        "icon":  "A",
+                                        "sortOrder":  1,
+                                        "path":  "/admin/pos/analytics",
+                                        "label":  "Analitik Operasional POS"
+                                    },
+                                    {
+                                        "roles":  [
+                                                      "admin"
+                                                  ],
+                                        "menuKey":  "admin.sales-operations.2",
+                                        "icon":  "S",
+                                        "sortOrder":  2,
+                                        "path":  "/admin/pos/shifts",
+                                        "label":  "Shift Kasir"
+                                    },
+                                    {
+                                        "roles":  [
+                                                      "admin"
+                                                  ],
+                                        "menuKey":  "admin.sales-operations.3",
+                                        "icon":  "R",
+                                        "sortOrder":  3,
+                                        "path":  "/admin/pos/settlements",
+                                        "label":  "Rekonsiliasi Pembayaran"
+                                    },
+                                    {
+                                        "roles":  [
+                                                      "admin"
+                                                  ],
+                                        "menuKey":  "admin.sales-operations.4",
+                                        "icon":  "K",
+                                        "sortOrder":  4,
+                                        "path":  "/admin/pos-controls",
+                                        "label":  "Kas \u0026 Rekonsiliasi Bank"
+                                    },
+                                    {
+                                        "roles":  [
+                                                      "admin"
+                                                  ],
+                                        "menuKey":  "admin.sales-operations.5",
+                                        "icon":  "O",
+                                        "sortOrder":  5,
+                                        "path":  "/admin/pos/offline",
+                                        "label":  "Antrean Offline"
+                                    },
+                                    {
+                                        "roles":  [
+                                                      "admin"
+                                                  ],
+                                        "menuKey":  "admin.sales-operations.6",
+                                        "icon":  "P",
+                                        "sortOrder":  6,
+                                        "path":  "/admin/pos-productivity",
+                                        "label":  "Produktivitas Staf POS"
+                                    }
+                                ],
+                      "collapsible":  true
+                  },
+                  {
+                      "label":  "PROMOSI \u0026 KANAL PENJUALAN",
+                      "sortOrder":  12,
+                      "groupKey":  "admin.sales-channels",
+                      "items":  [
+                                    {
+                                        "roles":  [
+                                                      "admin"
+                                                  ],
+                                        "menuKey":  "admin.sales-channels.1",
+                                        "icon":  "%",
+                                        "sortOrder":  1,
+                                        "path":  "/admin/pos/promotions",
+                                        "label":  "Promosi \u0026 Kupon"
+                                    },
+                                    {
+                                        "roles":  [
+                                                      "admin"
+                                                  ],
+                                        "menuKey":  "admin.sales-channels.2",
+                                        "icon":  "L",
+                                        "sortOrder":  2,
+                                        "path":  "/admin/pos/policies",
+                                        "label":  "Kebijakan Loyalty"
+                                    },
+                                    {
+                                        "roles":  [
+                                                      "admin"
+                                                  ],
+                                        "menuKey":  "admin.sales-channels.3",
+                                        "icon":  "H",
+                                        "sortOrder":  3,
+                                        "path":  "/admin/pos/pricing",
+                                        "label":  "Harga per Kanal/Cabang"
+                                    },
+                                    {
+                                        "roles":  [
+                                                      "admin"
+                                                  ],
+                                        "menuKey":  "admin.sales-channels.4",
+                                        "icon":  "K",
+                                        "sortOrder":  4,
+                                        "path":  "/admin/pos/readiness",
+                                        "label":  "Kesiapan Layanan"
+                                    },
+                                    {
+                                        "roles":  [
+                                                      "admin"
+                                                  ],
+                                        "menuKey":  "admin.sales-channels.5",
+                                        "icon":  "M",
+                                        "sortOrder":  5,
+                                        "path":  "/admin/pos-merchandising",
+                                        "label":  "Merchandising \u0026 Katalog POS"
+                                    },
+                                    {
+                                        "roles":  [
+                                                      "admin"
+                                                  ],
+                                        "menuKey":  "admin.sales-channels.6",
+                                        "icon":  "P",
+                                        "sortOrder":  6,
+                                        "path":  "/admin/pos-service-orders",
+                                        "label":  "Pesanan Layanan, Sewa \u0026 Layaway"
+                                    }
+                                ],
+                      "collapsible":  true
+                  },
+                  {
+                      "label":  "LAPORAN",
+                      "sortOrder":  13,
+                      "groupKey":  "admin.reports",
+                      "items":  [
+                                    {
+                                        "roles":  [
+                                                      "admin"
+                                                  ],
+                                        "menuKey":  "admin.reports.1",
+                                        "icon":  "Ã¢â€”Â«",
+                                        "sortOrder":  1,
+                                        "path":  "/admin/business-planning",
+                                        "label":  "Perencanaan Bisnis"
+                                    },
+                                    {
+                                        "roles":  [
+                                                      "admin"
+                                                  ],
+                                        "menuKey":  "admin.reports.2",
+                                        "icon":  "Ã¢Å¡Â ",
+                                        "sortOrder":  2,
+                                        "path":  "/admin/business-risk",
+                                        "label":  "Peta Risiko Bisnis"
+                                    },
+                                    {
+                                        "roles":  [
+                                                      "admin"
+                                                  ],
+                                        "menuKey":  "admin.reports.3",
+                                        "icon":  "Ã¢â€ â€”",
+                                        "sortOrder":  3,
+                                        "path":  "/admin/reports/sales",
+                                        "label":  "Penjualan"
+                                    },
+                                    {
+                                        "roles":  [
+                                                      "admin"
+                                                  ],
+                                        "menuKey":  "admin.reports.4",
+                                        "icon":  "Ã¢â€ â„¢",
+                                        "sortOrder":  4,
+                                        "path":  "/admin/reports/purchases",
+                                        "label":  "Pembelian"
+                                    },
+                                    {
+                                        "roles":  [
+                                                      "admin"
+                                                  ],
+                                        "menuKey":  "admin.reports.5",
+                                        "icon":  "Ã¢â€”Ë†",
+                                        "sortOrder":  5,
+                                        "path":  "/admin/reports/raw-materials",
+                                        "label":  "Bahan Baku"
+                                    },
+                                    {
+                                        "roles":  [
+                                                      "admin"
+                                                  ],
+                                        "menuKey":  "admin.reports.6",
+                                        "icon":  "Ã¢â€“Â¤",
+                                        "sortOrder":  6,
+                                        "path":  "/admin/reports/equipment",
+                                        "label":  "Peralatan"
+                                    },
+                                    {
+                                        "roles":  [
+                                                      "admin"
+                                                  ],
+                                        "menuKey":  "admin.reports.7",
+                                        "icon":  "Ã¢â€”Â·",
+                                        "sortOrder":  7,
+                                        "path":  "/admin/reports/inventory-history",
+                                        "label":  "Inventory Historis"
+                                    },
+                                    {
+                                        "roles":  [
+                                                      "admin"
+                                                  ],
+                                        "menuKey":  "admin.reports.8",
+                                        "icon":  "Ã¢â€°Â¡",
+                                        "sortOrder":  8,
+                                        "path":  "/admin/inventory-planning/audit",
+                                        "label":  "Audit Inventory"
+                                    },
+                                    {
+                                        "roles":  [
+                                                      "admin"
+                                                  ],
+                                        "menuKey":  "admin.reports.9",
+                                        "icon":  "Ã¢â€°â€¹",
+                                        "sortOrder":  9,
+                                        "path":  "/admin/reports/profit-loss",
+                                        "label":  "Laba Rugi"
+                                    },
+                                    {
+                                        "roles":  [
+                                                      "admin"
+                                                  ],
+                                        "menuKey":  "admin.reports.10",
+                                        "icon":  "Ã¢â€”Â·",
+                                        "sortOrder":  10,
+                                        "path":  "/admin/reports/scheduled",
+                                        "label":  "Laporan Terjadwal"
+                                    }
+                                ],
+                      "collapsible":  true
+                  },
+                  {
+                      "label":  "ACCOUNTING",
+                      "sortOrder":  14,
+                      "groupKey":  "admin.accounting",
+                      "items":  [
+                                    {
+                                        "roles":  [
+                                                      "admin"
+                                                  ],
+                                        "menuKey":  "admin.accounting.1",
+                                        "icon":  "Ã¢â€“Â¦",
+                                        "sortOrder":  1,
+                                        "path":  "/admin/accounting/dashboard",
+                                        "label":  "Dashboard Akuntansi"
+                                    },
+                                    {
+                                        "roles":  [
+                                                      "admin"
+                                                  ],
+                                        "menuKey":  "admin.accounting.2",
+                                        "icon":  "Ã¢â€°Â¡",
+                                        "sortOrder":  2,
+                                        "path":  "/admin/accounting/accounts",
+                                        "label":  "Daftar Akun"
+                                    },
+                                    {
+                                        "roles":  [
+                                                      "admin"
+                                                  ],
+                                        "menuKey":  "admin.accounting.3",
+                                        "icon":  "Ã¢â€“Â¤",
+                                        "sortOrder":  3,
+                                        "path":  "/admin/accounting/journals",
+                                        "label":  "Jurnal Umum"
+                                    },
+                                    {
+                                        "roles":  [
+                                                      "admin"
+                                                  ],
+                                        "menuKey":  "admin.accounting.4",
+                                        "icon":  "Ã¢â€”Â·",
+                                        "sortOrder":  4,
+                                        "path":  "/admin/accounting/recurring-journals",
+                                        "label":  "Jurnal Berulang"
+                                    },
+                                    {
+                                        "roles":  [
+                                                      "admin"
+                                                  ],
+                                        "menuKey":  "admin.accounting.5",
+                                        "icon":  "Ã¢â€”â€°",
+                                        "sortOrder":  5,
+                                        "path":  "/admin/accounting/cash-bank",
+                                        "label":  "Kas \u0026 Bank"
+                                    },
+                                    {
+                                        "roles":  [
+                                                      "admin"
+                                                  ],
+                                        "menuKey":  "admin.accounting.6",
+                                        "icon":  "Ã¢â€ â€”",
+                                        "sortOrder":  6,
+                                        "path":  "/admin/accounting/sales",
+                                        "label":  "Penjualan"
+                                    },
+                                    {
+                                        "roles":  [
+                                                      "admin"
+                                                  ],
+                                        "menuKey":  "admin.accounting.7",
+                                        "icon":  "Ã¢â€ â„¢",
+                                        "sortOrder":  7,
+                                        "path":  "/admin/accounting/purchases",
+                                        "label":  "Pembelian"
+                                    },
+                                    {
+                                        "roles":  [
+                                                      "admin"
+                                                  ],
+                                        "menuKey":  "admin.accounting.8",
+                                        "icon":  "Ã¢â€”Ë†",
+                                        "sortOrder":  8,
+                                        "path":  "/admin/accounting/inventory",
+                                        "label":  "Persediaan \u0026 HPP"
+                                    },
+                                    {
+                                        "roles":  [
+                                                      "admin"
+                                                  ],
+                                        "menuKey":  "admin.accounting.9",
+                                        "icon":  "Ã¢â€ â€”",
+                                        "sortOrder":  9,
+                                        "path":  "/admin/accounting/receivables",
+                                        "label":  "Piutang Usaha"
+                                    },
+                                    {
+                                        "roles":  [
+                                                      "admin"
+                                                  ],
+                                        "menuKey":  "admin.accounting.10",
+                                        "icon":  "Ã¢â€ â„¢",
+                                        "sortOrder":  10,
+                                        "path":  "/admin/accounting/payables",
+                                        "label":  "Utang Usaha"
+                                    },
+                                    {
+                                        "roles":  [
+                                                      "admin"
+                                                  ],
+                                        "menuKey":  "admin.accounting.11",
+                                        "icon":  "Ã¢â€¡â€ž",
+                                        "sortOrder":  11,
+                                        "path":  "/admin/accounting/supplier-finance",
+                                        "label":  "Rekonsiliasi Supplier"
+                                    },
+                                    {
+                                        "roles":  [
+                                                      "admin"
+                                                  ],
+                                        "menuKey":  "admin.accounting.12",
+                                        "icon":  "Ã¢Å â€“",
+                                        "sortOrder":  12,
+                                        "path":  "/admin/accounting/expenses",
+                                        "label":  "Beban Operasional"
+                                    },
+                                    {
+                                        "roles":  [
+                                                      "admin"
+                                                  ],
+                                        "menuKey":  "admin.accounting.13",
+                                        "icon":  "Ã¢â€“Â£",
+                                        "sortOrder":  13,
+                                        "path":  "/admin/accounting/assets",
+                                        "label":  "Aset Tetap"
+                                    },
+                                    {
+                                        "roles":  [
+                                                      "admin"
+                                                  ],
+                                        "menuKey":  "admin.accounting.14",
+                                        "icon":  "%",
+                                        "sortOrder":  14,
+                                        "path":  "/admin/accounting/tax",
+                                        "label":  "Pajak"
+                                    },
+                                    {
+                                        "roles":  [
+                                                      "admin"
+                                                  ],
+                                        "menuKey":  "admin.accounting.15",
+                                        "icon":  "Ã¢â€“Â§",
+                                        "sortOrder":  15,
+                                        "path":  "/admin/accounting/reports",
+                                        "label":  "Laporan Keuangan"
+                                    },
+                                    {
+                                        "roles":  [
+                                                      "admin"
+                                                  ],
+                                        "menuKey":  "admin.accounting.16",
+                                        "icon":  "Ã¢â€°â€¹",
+                                        "sortOrder":  16,
+                                        "path":  "/admin/accounting/income-statement",
+                                        "label":  "Laba Rugi"
+                                    },
+                                    {
+                                        "roles":  [
+                                                      "admin"
+                                                  ],
+                                        "menuKey":  "admin.accounting.17",
+                                        "icon":  "Ã¢Å¡â€“",
+                                        "sortOrder":  17,
+                                        "path":  "/admin/accounting/balance-sheet",
+                                        "label":  "Neraca"
+                                    },
+                                    {
+                                        "roles":  [
+                                                      "admin"
+                                                  ],
+                                        "menuKey":  "admin.accounting.18",
+                                        "icon":  "Ã¢â€¡â€ž",
+                                        "sortOrder":  18,
+                                        "path":  "/admin/accounting/cash-flow",
+                                        "label":  "Arus Kas"
+                                    },
+                                    {
+                                        "roles":  [
+                                                      "admin"
+                                                  ],
+                                        "menuKey":  "admin.accounting.19",
+                                        "icon":  "Ã¢â€”Â·",
+                                        "sortOrder":  19,
+                                        "path":  "/admin/accounting/cash-flow-forecast",
+                                        "label":  "Prakiraan Arus Kas"
+                                    },
+                                    {
+                                        "roles":  [
+                                                      "admin"
+                                                  ],
+                                        "menuKey":  "admin.accounting.20",
+                                        "icon":  "Ã¢â€“Â¤",
+                                        "sortOrder":  20,
+                                        "path":  "/admin/accounting/general-ledger",
+                                        "label":  "Buku Besar"
+                                    },
+                                    {
+                                        "roles":  [
+                                                      "admin"
+                                                  ],
+                                        "menuKey":  "admin.accounting.21",
+                                        "icon":  "Ã¢Å Å¾",
+                                        "sortOrder":  21,
+                                        "path":  "/admin/accounting/trial-balance",
+                                        "label":  "Neraca Saldo"
+                                    },
+                                    {
+                                        "roles":  [
+                                                      "admin"
+                                                  ],
+                                        "menuKey":  "admin.accounting.22",
+                                        "icon":  "Ã¢â€ Â¥",
+                                        "sortOrder":  22,
+                                        "path":  "/admin/accounting/opening-balances",
+                                        "label":  "Saldo Awal"
+                                    },
+                                    {
+                                        "roles":  [
+                                                      "admin"
+                                                  ],
+                                        "menuKey":  "admin.accounting.23",
+                                        "icon":  "Ã¢â€“Â£",
+                                        "sortOrder":  23,
+                                        "path":  "/admin/accounting/close",
+                                        "label":  "Tutup Buku"
+                                    },
+                                    {
+                                        "roles":  [
+                                                      "admin"
+                                                  ],
+                                        "menuKey":  "admin.accounting.24",
+                                        "icon":  "Ã¢Å¡â„¢",
+                                        "sortOrder":  24,
+                                        "path":  "/admin/accounting/settings",
+                                        "label":  "Pengaturan Akuntansi"
+                                    }
+                                ],
+                      "collapsible":  true
+                  },
+                  {
+                      "label":  "KUALITAS \u0026 IMPOR",
+                      "sortOrder":  15,
+                      "groupKey":  "admin.governance",
+                      "items":  [
+                                    {
+                                        "roles":  [
+                                                      "admin"
+                                                  ],
+                                        "menuKey":  "admin.governance.1",
+                                        "icon":  "Ã¢Å¡â„¢",
+                                        "sortOrder":  1,
+                                        "path":  "/admin/platform-governance",
+                                        "label":  "Platform \u0026 Tata Kelola"
+                                    },
+                                    {
+                                        "roles":  [
+                                                      "admin"
+                                                  ],
+                                        "menuKey":  "admin.governance.2",
+                                        "icon":  "Ã¢â€ â€”",
+                                        "sortOrder":  2,
+                                        "path":  "/admin/integrations",
+                                        "label":  "Integrasi \u0026 Webhook"
+                                    },
+                                    {
+                                        "roles":  [
+                                                      "admin"
+                                                  ],
+                                        "menuKey":  "admin.governance.3",
+                                        "icon":  "Ã¢â€“Â£",
+                                        "sortOrder":  3,
+                                        "path":  "/admin/marketplace",
+                                        "label":  "Marketplace \u0026 Kanal"
+                                    },
+                                    {
+                                        "roles":  [
+                                                      "admin"
+                                                  ],
+                                        "menuKey":  "admin.governance.4",
+                                        "icon":  "Ã¢Å“â€œ",
+                                        "sortOrder":  4,
+                                        "path":  "/admin/data-quality",
+                                        "label":  "Pusat Kualitas Data"
+                                    },
+                                    {
+                                        "roles":  [
+                                                      "admin"
+                                                  ],
+                                        "menuKey":  "admin.governance.5",
+                                        "icon":  "Ã¢â€ Â»",
+                                        "sortOrder":  5,
+                                        "path":  "/admin/import-history",
+                                        "label":  "Riwayat Impor"
+                                    }
+                                ],
+                      "collapsible":  true
+                  }
+              ],
+    "Count":  16
+}

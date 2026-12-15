@@ -16,10 +16,16 @@
     "admin:create": "node scripts/create-admin.js",
     "db:migrate": "node scripts/migrate.js",
     "db:seed-roles": "node scripts/seed-roles.js",
+    "db:seed-menus": "node scripts/seed-navigation-menus.js",
+    "db:seed-units": "node scripts/seed-units.js",
+    "db:seed-24h-shifts": "node scripts/seed-24-hour-shifts.js",
+    "db:seed-24h-roster": "node scripts/seed-24h-office-roster.js",
     "db:seed-erp": "node scripts/seed-erp.js",
     "db:seed-demo": "node scripts/seed-erp.js",
+    "db:seed-real-names": "node scripts/rename-demo-records.js",
     "db:seed-products": "node scripts/seed-products.js",
     "db:seed-product-stock": "node scripts/seed-product-stock.js",
+    "db:seed-unit-sales": "node scripts/seed-unit-sales-products.js",
     "inventory:load-test": "node scripts/inventory-load-runner.js"
   },
   "dependencies": {

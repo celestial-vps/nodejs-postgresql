@@ -7,6 +7,7 @@ export const listRequirements = asyncHandler(async (request, response) => respon
 export const setRequirement = asyncHandler(async (request, response) => response.json(successResponse(await hrWorkforcePlanningService.setRequirement(request.body, request.user.id))));
 export const coverageReport = asyncHandler(async (request, response) => response.json(successResponse(await hrWorkforcePlanningService.coverageReport(request.validatedQuery))));
 export const createShiftAssignment = asyncHandler(async (request, response) => response.status(201).json(successResponse(await hrWorkforcePlanningService.createShiftAssignment(request.body, request.user.id))));
+export const generateRecurringRoster = asyncHandler(async (request, response) => response.status(201).json(successResponse(await hrWorkforcePlanningService.generateRecurringRoster(request.body, request.user.id))));
 export const listMySchedule = asyncHandler(async (request, response) => response.json(successResponse(await hrWorkforcePlanningService.listMySchedule(request.user.id, request.validatedQuery))));
 export const listSwapOptions = asyncHandler(async (request, response) => response.json(successResponse(await hrWorkforcePlanningService.listSwapOptions(request.user.id, request.validatedQuery))));
 export const listMySwapRequests = asyncHandler(async (request, response) => response.json(successResponse(await hrWorkforcePlanningService.listSwapRequests(request.user.id))));

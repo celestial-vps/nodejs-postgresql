@@ -146,7 +146,21 @@ const migrations = [
   '141-sso-and-governance',
   '142-internal-workflows',
   '143-product-list-active-name-index',
-  '144-product-list-cursor-index'
+  '144-product-list-cursor-index',
+  '145-product-unit-conversions',
+  '146-vendor-product-prices',
+  '147-units-of-measure',
+  '148-seed-units-of-measure',
+  '149-product-variants-table',
+  '150-sales-unit-options',
+  '151-production-runs',
+  '152-production-traceability-qc',
+  '153-crm-campaigns',
+  '154-production-recipes',
+  '155-production-workflows',
+  '156-production-mrp-stage-qc',
+  '157-support-ticket-workflow',
+  '158-navigation-menu-catalog'
 ];
 
 try {

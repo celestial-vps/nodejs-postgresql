@@ -5,6 +5,7 @@ import {
   confirmMfaEnrollment,
   disableMfa,
   getMfaStatus,
+  getMyRolePermissions,
   listSessions,
   login,
   logout,
@@ -48,6 +49,7 @@ router.post('/sso/exchange', redisRateLimit({ keyPrefix: 'rate:sso:exchange', li
 router.post('/refresh', redisRateLimit({ keyPrefix: 'rate:refresh', limit: 20, windowSeconds: 60 }), validate(requestSchemas.refresh), refresh);
 router.post('/logout', authenticate, logout);
 router.get('/mfa', authenticate, getMfaStatus);
+router.get('/me/permissions', authenticate, getMyRolePermissions);
 router.post('/mfa/enrollment', authenticate, redisRateLimit({ keyPrefix: 'rate:mfa:enroll', limit: 5, windowSeconds: 300 }), validate(requestSchemas.mfaEnrollmentStart), startMfaEnrollment);
 router.post('/mfa/enrollment/confirm', authenticate, redisRateLimit({ keyPrefix: 'rate:mfa:confirm', limit: 5, windowSeconds: 300 }), validate(requestSchemas.mfaCode), confirmMfaEnrollment);
 router.post('/mfa/recovery-codes', authenticate, redisRateLimit({ keyPrefix: 'rate:mfa:recovery', limit: 3, windowSeconds: 300 }), validate(requestSchemas.mfaRecoveryCodes), regenerateMfaRecoveryCodes);
