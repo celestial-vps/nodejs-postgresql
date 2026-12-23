@@ -1,5 +1,6 @@
+import { pageOptions } from './resource-list-query.js';
 import { Customer, User, UserRole } from '../config/models.js';
-import { pageOptions, pagedResult, searchWhere } from '../utils/resource-list-query.js';
+import { pagedResult, searchWhere } from './resource-list-query.js';
 
 export class CustomerRepository {
   findActiveSalesman(id, transaction) {

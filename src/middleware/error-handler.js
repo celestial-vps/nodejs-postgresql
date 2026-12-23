@@ -1,4 +1,4 @@
-import { UniqueConstraintError, ValidationError as SequelizeValidationError } from 'sequelize';
+import { isDatabaseValidationError, isUniqueConstraintError } from '../repositories/database-errors.js';
 import multer from 'multer';
 import { logger } from '../config/logger.js';
 import { writeErrorLog } from '../utils/error-logger.js';
@@ -30,10 +30,10 @@ export async function errorHandler(error, request, response, next) {
   if (error.name === 'JsonWebTokenError' || error.name === 'TokenExpiredError') {
     return response.status(401).json({ message: 'Invalid or expired access token', code: 'UNAUTHORIZED' });
   }
-  if (error instanceof UniqueConstraintError) {
+  if (isUniqueConstraintError(error)) {
     return response.status(409).json({ message: 'A record with the supplied unique value already exists', code: 'CONFLICT' });
   }
-  if (error instanceof SequelizeValidationError) {
+  if (isDatabaseValidationError(error)) {
     return response.status(400).json({ message: error.message, code: 'VALIDATION_ERROR' });
   }
   const status = Number.isInteger(error.status) ? error.status : 500;

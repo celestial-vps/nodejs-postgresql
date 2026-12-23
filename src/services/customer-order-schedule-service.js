@@ -1,15 +1,8 @@
-import { randomUUID } from 'node:crypto';
-import { Op } from 'sequelize';
-import { sequelize } from '../config/database.js';
-import {
-  Customer,
-  CustomerOrderDraft,
-  CustomerOrderSchedule,
-  Sale,
-  SaleItem,
-  UserNotification
-} from '../config/models.js';
 import { AppError } from '../utils/errors.js';
+import { TransactionManager } from '../repositories/transaction-manager.js';
+import { CustomerOrderScheduleDataRepository } from '../repositories/customer-order-schedule-data-repository.js';
+import { records } from '../repositories/record-repository.js';
+const dataRepository = new CustomerOrderScheduleDataRepository();
 
 function advanceSchedule(dateValue, frequency, intervalCount, anchorDay) {
   const date = new Date(dateValue);
@@ -30,17 +23,17 @@ function plain(row) {
 }
 
 export function createCustomerOrderScheduleService({
-  database = sequelize,
-  customerModel = Customer,
-  scheduleModel = CustomerOrderSchedule,
-  draftModel = CustomerOrderDraft,
-  saleModel = Sale,
-  saleItemModel = SaleItem,
-  notificationModel = UserNotification,
+  database,
+  customerModel = CustomerOrderScheduleDataRepository.models.Customer,
+  scheduleModel = CustomerOrderScheduleDataRepository.models.CustomerOrderSchedule,
+  draftModel = CustomerOrderScheduleDataRepository.models.CustomerOrderDraft,
+  saleModel = CustomerOrderScheduleDataRepository.models.Sale,
+  saleItemModel = CustomerOrderScheduleDataRepository.models.SaleItem,
+  notificationModel = CustomerOrderScheduleDataRepository.models.UserNotification,
   clock = () => new Date()
 } = {}) {
   async function findCustomer(userId) {
-    const customer = await customerModel.findOne({ where: { userId, active: true } });
+    const customer = await dataRepository.findCustomerCustomerFindOne(customerModel, userId);
     if (!customer) throw new AppError(404, 'CUSTOMER_PROFILE_NOT_FOUND', 'Profil pelanggan tidak ditemukan');
     return customer;
   }
@@ -48,41 +41,29 @@ export function createCustomerOrderScheduleService({
   return {
     async listMine(userId) {
       const customer = await findCustomer(userId);
-      const schedules = await scheduleModel.findAll({
-        where: { customerId: customer.id },
-        order: [['active', 'DESC'], ['nextRunAt', 'ASC'], ['id', 'ASC']]
-      });
+      const schedules = await dataRepository.listMineCustomerOrderScheduleFindAll(scheduleModel, customer);
       return schedules.map(plain);
     },
 
     async listMyDrafts(userId) {
       const customer = await findCustomer(userId);
-      const drafts = await draftModel.findAll({
-        where: { customerId: customer.id },
-        order: [['createdAt', 'DESC'], ['id', 'DESC']],
-        limit: 100
-      });
+      const drafts = await dataRepository.listMyDraftsCustomerOrderDraftFindAll(draftModel, customer);
       return drafts.map(plain);
     },
 
     async markDraftReviewed(userId, draftId) {
       const customer = await findCustomer(userId);
-      const draft = await draftModel.findOne({
-        where: { id: draftId, customerId: customer.id }
-      });
+      const draft = await dataRepository.markDraftReviewedCustomerOrderDraftFindOne(draftModel, draftId, customer);
       if (!draft) throw new AppError(404, 'ORDER_DRAFT_NOT_FOUND', 'Draft pesanan tidak ditemukan');
       if (draft.status !== 'reviewed') {
-        await draft.update({ status: 'reviewed' });
+        await records.update(draft, { status: 'reviewed' });
       }
       return plain(draft);
     },
 
     async createFromSale(userId, { saleId, name, frequency, intervalCount }) {
       const customer = await findCustomer(userId);
-      const sale = await saleModel.findOne({
-        where: { id: saleId, customerId: customer.id, status: 'done' },
-        include: [{ model: saleItemModel, as: 'items' }]
-      });
+      const sale = await dataRepository.createFromSaleSaleFindOne(saleModel, saleId, customer, saleItemModel);
       if (!sale) throw new AppError(404, 'SALE_NOT_REUSABLE', 'Transaksi lunas milik pelanggan tidak ditemukan');
       const items = (sale.items ?? []).map((item) => ({
         productId: item.productId,
@@ -93,65 +74,32 @@ export function createCustomerOrderScheduleService({
       const now = clock();
       const anchorDay = now.getUTCDate();
       const nextRunAt = advanceSchedule(now, frequency, intervalCount, anchorDay);
-      const schedule = await scheduleModel.create({
-        id: randomUUID(),
-        customerId: customer.id,
-        name: name.trim(),
-        frequency,
-        intervalCount,
-        anchorDay,
-        items,
-        active: true,
-        nextRunAt
-      });
+      const schedule = await dataRepository.createFromSaleCustomerOrderScheduleCreate(scheduleModel, customer, name, frequency, intervalCount, anchorDay, items, nextRunAt);
       return plain(schedule);
     },
 
     async setActive(userId, scheduleId, active) {
       const customer = await findCustomer(userId);
-      const schedule = await scheduleModel.findOne({
-        where: { id: scheduleId, customerId: customer.id }
-      });
+      const schedule = await dataRepository.setActiveCustomerOrderScheduleFindOne(scheduleModel, scheduleId, customer);
       if (!schedule) throw new AppError(404, 'ORDER_SCHEDULE_NOT_FOUND', 'Jadwal pesanan tidak ditemukan');
       if (active && !schedule.active) {
         schedule.nextRunAt = advanceSchedule(clock(), schedule.frequency, schedule.intervalCount, schedule.anchorDay);
       }
       schedule.active = active;
-      await schedule.save();
+      await records.save(schedule);
       return plain(schedule);
     },
 
     async notifyDueSchedules() {
       const now = clock();
-      return database.transaction(async (transaction) => {
-        const dueSchedules = await scheduleModel.findAll({
-          where: { active: true, nextRunAt: { [Op.lte]: now } },
-          order: [['nextRunAt', 'ASC'], ['id', 'ASC']],
-          limit: 100,
-          transaction,
-          lock: transaction.LOCK.UPDATE,
-          skipLocked: true
-        });
+      return new TransactionManager(database).run(async (transaction) => {
+        const dueSchedules = await dataRepository.notifyDueSchedulesCustomerOrderScheduleFindAll(scheduleModel, now, transaction);
         let notified = 0;
         for (const schedule of dueSchedules) {
-          const customer = await customerModel.findByPk(schedule.customerId, { transaction });
-          const draft = await draftModel.create({
-            id: randomUUID(),
-            scheduleId: schedule.id,
-            customerId: schedule.customerId,
-            scheduledFor: schedule.nextRunAt,
-            items: schedule.items,
-            status: 'pending'
-          }, { transaction });
+          const customer = await dataRepository.notifyDueSchedulesCustomerFindByPk(customerModel, schedule, transaction);
+          const draft = await dataRepository.notifyDueSchedulesCustomerOrderDraftCreate(draftModel, schedule, transaction);
           if (customer?.userId) {
-            await notificationModel.create({
-              id: randomUUID(),
-              userId: customer.userId,
-              category: 'order',
-              title: 'Jadwal pesanan berulang',
-              body: `Draft pesanan "${schedule.name}" siap ditinjau. Periksa stok dan harga sebelum checkout.`,
-              data: { orderScheduleId: schedule.id, orderDraftId: draft.id, action: 'review_recurring_order' }
-            }, { transaction });
+            await dataRepository.notifyDueSchedulesUserNotificationCreate(notificationModel, customer, schedule, draft, transaction);
             notified += 1;
           }
           let nextRunAt = advanceSchedule(
@@ -168,7 +116,7 @@ export function createCustomerOrderScheduleService({
               schedule.anchorDay
             );
           }
-          await schedule.update({ nextRunAt }, { transaction });
+          await records.update(schedule, { nextRunAt }, { transaction });
         }
         return { processed: dueSchedules.length, notified };
       });

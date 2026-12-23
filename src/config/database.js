@@ -1,6 +1,7 @@
 import { Sequelize } from 'sequelize';
 import { config } from './env.js';
 import { logger } from './logger.js';
+import { withSafeEmptyInLists } from '../utils/sql-replacements.js';
 
 const options = {
   logging: config.NODE_ENV === 'production'
@@ -31,3 +32,6 @@ export const sequelize = typeof config.databaseConfig === 'string'
         port: config.databaseConfig.port
       }
     );
+// Raw queries with `IN (:list)` would fail on an empty list; see withSafeEmptyInLists.
+const runQuery = sequelize.query.bind(sequelize);
+sequelize.query = (sql, options) => runQuery(sql, withSafeEmptyInLists(sql, options));

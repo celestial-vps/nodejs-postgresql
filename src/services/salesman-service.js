@@ -1,9 +1,10 @@
+import { salesmanUpdateMapper } from '../mappers/salesman-mapper.js';
 import {
   createSalesman,
   deactivateSalesman,
   updateSalesman
 } from './user-service.js';
-import { salesmanCreateMapper, salesmanUpdateMapper } from '../mappers/salesman-mapper.js';
+import { salesmanCreateMapper } from '../mappers/salesman-mapper.js';
 import { SalesmanRepository } from '../repositories/salesman-repository.js';
 import { AppError } from '../utils/errors.js';
 import { createEntityImageService } from './entity-image-service.js';

@@ -23,6 +23,19 @@ const quantityString = Joi.any().custom((value, helpers) => {
   return String(value);
 }).messages({ 'any.invalid': 'must be a positive quantity with at most three decimals' });
 const optionalText = (max) => text(max).allow(null);
+/** Taxpayer numbers accept dots, dashes and spaces and are normalised to digits; '' clears the value. */
+const taxDigits = (lengths, message) => Joi.string().trim().allow('', null).custom((value, helpers) => {
+  const digits = value.replace(/[\s.\-]/g, '');
+  return /^\d+$/.test(digits) && lengths.includes(digits.length) ? digits : helpers.message(message);
+});
+const taxIdentityFields = {
+  npwp: taxDigits([15, 16], '"npwp" harus 15 digit (format lama) atau 16 digit'),
+  nik: taxDigits([16], '"nik" harus 16 digit'),
+  nitku: taxDigits([22], '"nitku" harus 22 digit (NPWP 16 digit + 6 digit kode tempat usaha)'),
+  taxName: optionalText(160).allow(''),
+  taxAddress: optionalText(500).allow(''),
+  isPkp: Joi.boolean()
+};
 const phoneNumber = Joi.string().trim().pattern(/^\+[1-9]\d{7,14}$/)
   .messages({ 'string.pattern.base': '"phone" must use international format, e.g. +6281234567890' });
 const isoDate = Joi.string().pattern(/^\d{4}-\d{2}-\d{2}$/).custom((value, helpers) => {
@@ -125,6 +138,9 @@ export const requestSchemas = {
     name: text(160).required(),
     address: optionalText(500).allow(null),
     phone: phoneNumber.allow(null),
+    geofenceLatitude: Joi.number().min(-90).max(90).allow(null),
+    geofenceLongitude: Joi.number().min(-180).max(180).allow(null),
+    geofenceRadiusMeters: Joi.number().integer().min(25).max(5000).allow(null),
     timezone: Joi.string().trim().min(1).max(80).default('Asia/Jakarta').custom((value, helpers) => {
       try {
         new Intl.DateTimeFormat('en-US', { timeZone: value });
@@ -133,12 +149,15 @@ export const requestSchemas = {
         return helpers.error('string.timezone');
       }
     }).messages({ 'string.timezone': '"timezone" must be a valid IANA timezone' })
-  }),
+  }).and('geofenceLatitude', 'geofenceLongitude', 'geofenceRadiusMeters'),
   branchUpdate: Joi.object({
     code: text(40).pattern(/^[A-Za-z0-9][A-Za-z0-9_-]{1,39}$/),
     name: text(160),
     address: optionalText(500).allow(null),
     phone: phoneNumber.allow(null),
+    geofenceLatitude: Joi.number().min(-90).max(90).allow(null),
+    geofenceLongitude: Joi.number().min(-180).max(180).allow(null),
+    geofenceRadiusMeters: Joi.number().integer().min(25).max(5000).allow(null),
     timezone: Joi.string().trim().min(1).max(80).custom((value, helpers) => {
       try {
         new Intl.DateTimeFormat('en-US', { timeZone: value });
@@ -148,7 +167,7 @@ export const requestSchemas = {
       }
     }).messages({ 'string.timezone': '"timezone" must be a valid IANA timezone' }),
     active: Joi.boolean()
-  }).min(1),
+  }).and('geofenceLatitude', 'geofenceLongitude', 'geofenceRadiusMeters').min(1),
   branchBudgetCreate: Joi.object({
     branchId: uuid.required(),
     month: Joi.string().pattern(/^\d{4}-(0[1-9]|1[0-2])$/).required(),
@@ -397,7 +416,9 @@ export const requestSchemas = {
   productionRecipeApproval: Joi.object({ status: Joi.string().valid('approved', 'rejected').required(), note: Joi.string().trim().max(500).allow('', null) }),
   productionWorkOrderCreate: Joi.object({
     recipeId: uuid.required(), locationId: uuid.required(), targetQuantity: quantityString.required(), scheduledAt: Joi.date().iso().required(),
-    operatorId: uuid.allow(null), notes: Joi.string().trim().max(500).allow(null, '')
+    estimatedDurationMinutes: Joi.number().integer().min(15).max(720).default(60),
+    operatorId: uuid.allow(null), equipmentIds: Joi.array().items(uuid).unique().max(30).default([]),
+    notes: Joi.string().trim().max(500).allow(null, '')
   }),
   productionWorkOrderComplete: Joi.object({
     actualQuantity: quantityString.required(), actualMaterials: Joi.array().items(Joi.object({ rawMaterialId: uuid.required(), quantity: quantityString.required() })).max(100),
@@ -834,7 +855,8 @@ export const requestSchemas = {
     creditTermDays: Joi.number().integer().min(0).max(365),
     latitude: Joi.number().min(-90).max(90).allow(null),
     longitude: Joi.number().min(-180).max(180).allow(null),
-    salesmanId: uuid.required(), active: Joi.boolean().default(true)
+    salesmanId: uuid.required(), active: Joi.boolean().default(true),
+    ...taxIdentityFields
   }),
   customerUpdate: Joi.object({
     name: text(160), phone: phoneNumber, email: Joi.string().trim().lowercase().email().max(254).allow(null),
@@ -846,7 +868,8 @@ export const requestSchemas = {
     creditTermDays: Joi.number().integer().min(0).max(365),
     latitude: Joi.number().min(-90).max(90).allow(null),
     longitude: Joi.number().min(-180).max(180).allow(null),
-    salesmanId: uuid, active: Joi.boolean()
+    salesmanId: uuid, active: Joi.boolean(),
+    ...taxIdentityFields
   }).min(1),
   customerOrderScheduleCreate: Joi.object({
     saleId: uuid.required(),
@@ -859,11 +882,13 @@ export const requestSchemas = {
   }),
   vendorCreate: Joi.object({
     name: text(160).required(), phone: phoneNumber.allow(null), email: Joi.string().trim().lowercase().email().max(254).allow(null),
-    address: optionalText(500), notes: Joi.string().trim().max(4000).allow(null), active: Joi.boolean().default(true)
+    address: optionalText(500), notes: Joi.string().trim().max(4000).allow(null), active: Joi.boolean().default(true),
+    ...taxIdentityFields
   }),
   vendorUpdate: Joi.object({
     name: text(160), phone: phoneNumber.allow(null), email: Joi.string().trim().lowercase().email().max(254).allow(null),
-    address: optionalText(500), notes: Joi.string().trim().max(4000).allow(null), active: Joi.boolean()
+    address: optionalText(500), notes: Joi.string().trim().max(4000).allow(null), active: Joi.boolean(),
+    ...taxIdentityFields
   }).min(1),
   rawMaterialCreate: Joi.object({
     sku: text(80).required(), barcode: optionalText(120), name: text(160).required(), category: text(100).required(), unit: text(30).required(),
@@ -895,6 +920,89 @@ export const requestSchemas = {
       serialNumbers: Joi.array().items(text(160)).unique().max(10000).default([])
     })).min(1).max(100).required()
   }),
+  purchaseRequisitionCreate: Joi.object({
+    neededBy: isoDate.optional(),
+    purpose: text(1000).required(),
+    lines: Joi.array().items(Joi.object({
+      rawMaterialId: uuid.required(),
+      quantity: quantityString.required(),
+      estimatedUnitCost: decimalString().allow(null),
+      notes: optionalText(500).allow('')
+    })).min(1).max(100).required().unique((a, b) => a.rawMaterialId === b.rawMaterialId)
+  }),
+  purchaseRequisitionReview: Joi.object({
+    status: Joi.string().valid('approved', 'rejected').required(),
+    note: Joi.string().trim().max(1000).allow('', null)
+  }),
+  purchaseRfqQuote: Joi.object({
+    vendorId: uuid.required(),
+    quoteReference: text(120).required(),
+    quotedAmount: decimalString({ maximum: 99999999999999.99 }).required(),
+    validUntil: isoDate.optional(),
+    notes: Joi.string().trim().max(1000).allow('', null),
+    attachmentUrl: Joi.string().uri({ scheme: ['https', 'http'] }).max(1000).allow('', null)
+  }),
+  manualTaxSubmissionCreate: Joi.object({
+    documentType: Joi.string().valid('e_faktur', 'e_bupot').required(),
+    periodStart: isoDate.required(), periodEnd: isoDate.required(),
+    documentCount: Joi.number().integer().min(0).max(1000000).required(),
+    taxAmount: Joi.number().precision(2).min(0).max(99999999999999.99).required(),
+    externalReference: optionalText(120).allow('', null),
+    notes: Joi.string().trim().max(1000).allow('', null)
+  }),
+  manualTaxSubmissionUpdate: Joi.object({
+    status: Joi.string().valid('exported', 'submitted', 'accepted', 'rejected').required(),
+    externalReference: optionalText(120).allow('', null),
+    notes: Joi.string().trim().max(1000).allow('', null)
+  }),
+  notificationRoutingRuleUpdate: Joi.object({ active: Joi.boolean().required() }),
+  accountingLegalEntity: Joi.object({
+    code: Joi.string().trim().uppercase().pattern(/^[A-Z0-9_-]{2,40}$/).required(),
+    name: text(160).required(), taxId: optionalText(40).allow('', null),
+    functionalCurrency: Joi.string().trim().uppercase().length(3).default('IDR'),
+    branchIds: Joi.array().items(uuid).unique().max(200).required()
+  }),
+  accountingConsolidatedTrialBalance: Joi.object({ entityId: uuid.required(), from: isoDate.required(), to: isoDate.required() }),
+  accountingIntercompanyElimination: Joi.object({
+    entityId: uuid.required(), counterpartyEntityId: uuid.required(), entryDate: isoDate.required(),
+    reference: text(120).required(), description: text(500).required(), amount: positiveAmount.required(),
+    debitAccountId: uuid.required(), creditAccountId: uuid.required()
+  }),
+  accountingIntercompanyEliminationList: Joi.object({ entityId: uuid.required() }),
+  supplierInvoiceCaptureCreate: Joi.object({
+    supplierName: text(180).required(), invoiceNumber: text(120).required(), invoiceDate: isoDate.required(),
+    dueDate: isoDate.allow(null, ''), currency: Joi.string().uppercase().length(3).default('IDR'),
+    subtotal: decimalString({ maximum: 99999999999999.99 }).required(),
+    taxAmount: decimalString({ maximum: 99999999999999.99 }).default('0'),
+    totalAmount: decimalString({ maximum: 99999999999999.99 }).required()
+  }),
+  supplierInvoiceCaptureReview: Joi.object({
+    decision: Joi.string().valid('approved','rejected').required(), note: Joi.string().trim().max(1000).allow('', null)
+  }),
+  supplierInvoiceMatchCandidates: Joi.object({ supplierName: text(180).allow('') }),
+  supplierInvoiceThreeWayMatch: Joi.object({ purchaseOrderId: uuid.required() }),
+  sustainabilityEmissionList: Joi.object({
+    from: isoDate.required(), to: isoDate.required(), branchId: uuid.optional(),
+    category: Joi.string().valid('all','electricity','fuel','refrigerant','freight','waste','other').default('all')
+  }).custom((value, helpers) => value.from <= value.to ? value : helpers.error('date.invalidRange')),
+  sustainabilityEmissionCreate: Joi.object({
+    branchId: uuid.required(), activityDate: isoDate.required(),
+    category: Joi.string().valid('electricity','fuel','refrigerant','freight','waste','other').required(),
+    description: text(240).required(), quantity: Joi.number().positive().max(999999999999.9999).precision(4).required(), unit: text(24).required(),
+    emissionFactor: Joi.number().min(0).max(99999999.99999999).precision(8).required(), factorSource: text(240).required()
+  }),
+  operationalRegisterList: Joi.object({
+    status: Joi.string().valid('all','pending_review','approved','rejected','closed').default('all')
+  }),
+  operationalRegisterCreate: Joi.object({ title: text(180).required(), data: Joi.object().required() }),
+  operationalRegisterReview: Joi.object({
+    decision: Joi.string().valid('approved','rejected','closed').required(),
+    note: Joi.string().trim().max(1000).allow('', null)
+  }),
+  hrisAttendanceGeolocation: Joi.object({
+    latitude: Joi.number().min(-90).max(90),
+    longitude: Joi.number().min(-180).max(180)
+  }).and('latitude', 'longitude'),
   accountingAccountCreate: Joi.object({
     code: Joi.string().trim().uppercase().pattern(/^[A-Z0-9._-]{2,20}$/).required(),
     name: text(120).required(),
@@ -938,6 +1046,10 @@ export const requestSchemas = {
       debit: decimalString().required(),
       credit: decimalString().required()
     })).min(2).max(100).required()
+  }),
+  accountingJournalReverse: Joi.object({
+    entryDate: isoDate.required(),
+    reason: Joi.string().trim().min(5).max(300).required()
   }),
   accountingRecurringJournalCreate: Joi.object({
     name: text(160).required(),
@@ -1009,13 +1121,45 @@ export const requestSchemas = {
   accountingOpenItemPayment: Joi.object({
     paidAt: isoDate.required(),
     amount: positiveAmount.required(),
-    paymentMethod: Joi.string().valid('cash', 'bank_transfer', 'card', 'qris', 'edc').required()
+    paymentMethod: Joi.string().valid('cash', 'bank_transfer', 'card', 'qris', 'edc').required(),
+    // PPh 23 withheld from a supplier payment; baseAmount (DPP, excl. VAT) defaults to the payment amount.
+    withholding: Joi.object({
+      category: Joi.string().valid('services', 'rent', 'dividend', 'interest', 'royalty', 'prize').required(),
+      baseAmount: positiveAmount,
+      objectCode: Joi.string().trim().pattern(/^\d{2}-\d{3}-\d{2}$/).allow('', null)
+        .messages({ 'string.pattern.base': '"objectCode" harus berformat kode objek pajak e-Bupot, misalnya 24-104-01' })
+    }).allow(null)
+  }),
+  vatPeriodQuery: Joi.object({
+    period: Joi.string().pattern(/^\d{4}-(0[1-9]|1[0-2])$/).required(),
+    includeVoid: Joi.boolean().default(false)
+  }),
+  vatInputInvoiceCreate: Joi.object({
+    vendorId: uuid.required(),
+    taxInvoiceNumber: Joi.string().trim().max(30).required(),
+    taxInvoiceDate: isoDate.required(),
+    dpp: positiveAmount.required(),
+    vatAmount: positiveAmount.required(),
+    creditPeriod: Joi.string().pattern(/^\d{4}-(0[1-9]|1[0-2])$/).allow('', null),
+    reference: Joi.string().trim().max(120).allow('', null)
+  }),
+  vatInputInvoiceVoid: Joi.object({ reason: Joi.string().trim().min(5).max(300).required() }),
+  accountingTaxWithholdingList: Joi.object({
+    period: Joi.string().pattern(/^\d{4}-(0[1-9]|1[0-2])$/).required(),
+    vendorId: uuid
+  }),
+  accountingTaxWithholdingCertificate: Joi.object({
+    certificateNumber: Joi.string().trim().max(40).allow('', null).required()
   }),
   accountingReceivableFollowUp: Joi.object({
     contactMethod: Joi.string().valid('phone', 'email', 'whatsapp', 'in_person', 'other').required(),
     note: text(1000).required(),
     contactedAt: Joi.date().iso().optional(),
     nextFollowUpAt: Joi.date().iso().allow(null).optional()
+  }),
+  accountingPayableAging: Joi.object({
+    asOf: isoDate.optional(),
+    vendorId: uuid.optional()
   }),
   accountingReceivableAging: Joi.object({
     asOf: isoDate.optional()
@@ -1054,6 +1198,7 @@ export const requestSchemas = {
     retainedEarnings: Joi.string().trim().uppercase().pattern(/^[A-Z0-9._-]{2,20}$/),
     giftCardsLiability: Joi.string().trim().uppercase().pattern(/^[A-Z0-9._-]{2,20}$/),
     customerStoreCreditLiability: Joi.string().trim().uppercase().pattern(/^[A-Z0-9._-]{2,20}$/),
+  pph23Payable: Joi.string().trim().uppercase().pattern(/^[A-Z0-9._-]{2,20}$/),
     taxRate: decimalString({ maximum: 100 }),
     paymentMethods: Joi.object({
       cash: Joi.string().trim().uppercase().pattern(/^[A-Z0-9._-]{2,20}$/).required(),
@@ -1681,6 +1826,17 @@ export const requestSchemas = {
   publicOrderTrackingToken: Joi.object({
     token: Joi.string().trim().pattern(/^[A-Za-z0-9_-]{40,64}$/).required()
   }),
+  publicCareerApplication: Joi.object({
+    openingId: uuid.required(),
+    fullName: text(160).required(),
+    email: Joi.string().trim().lowercase().email().max(254).required(),
+    phone: Joi.string().trim().max(30).allow('', null),
+    privacyConsent: Joi.boolean().valid(true).required(),
+    website: Joi.string().max(200).allow('')
+  }),
+  publicCareerToken: Joi.object({
+    token: Joi.string().pattern(/^[A-Za-z0-9_-]{43}$/).required()
+  }),
   publicQueueEstimateParams: Joi.object({ branchId: uuid.required() }),
   saleSearch: Joi.object({
     q: Joi.string().trim().min(3).max(120).required(),
@@ -2143,6 +2299,17 @@ export const requestSchemas = {
   hrisEmployeeBenefit: Joi.object({ employeeId: uuid.required(), benefitPlanId: uuid.required(), dependentCount: Joi.number().integer().min(0).max(20).default(0), effectiveFrom: isoDate.required(), metadata: Joi.object().unknown(true).default({}) }),
   hrisBenefitInvoice: Joi.object({ benefitPlanId: uuid.required(), periodStart: isoDate.required(), periodEnd: isoDate.required(), vendorReference: text(160).required(), billedAmount: Joi.number().min(0).precision(2).required() }).custom((value, helpers) => value.periodStart > value.periodEnd ? helpers.error('date.range') : value),
   hrisMarkInvoicePaid: Joi.object({ reference: text(160).allow(null,'') }),
+  hrisTeamLeaveBlock: Joi.object({ branchId: uuid.allow(null, ''), department: text(120).allow(null, ''), startsOn: isoDate.required(), endsOn: isoDate.required(), name: text(160).required() })
+    .custom((value, helpers) => (value.endsOn < value.startsOn ? helpers.message('Tanggal selesai tidak boleh sebelum tanggal mulai') : value)),
+  hrisLeaveCarryoverRule: Joi.object({ leavePolicyId: uuid.required(), maxDays: Joi.number().min(0).max(366).required(), expiryMonths: Joi.number().integer().min(1).max(24).required() }),
+  hrisOfferTemplate: Joi.object({ code: Joi.string().trim().pattern(/^[A-Za-z0-9_.-]{2,60}$/).required(), name: text(140).required(), body: Joi.string().trim().min(1).max(20000).required(), fields: Joi.array().items(text(80)).max(50).default([]) }),
+  hrisRecruitmentOffer: Joi.object({ candidateId: uuid.required(), templateId: uuid.allow(null), offerData: Joi.object().unknown(true).default({}) }),
+  hrisRecruitmentOfferDecision: Joi.object({ decision: Joi.string().valid('approved', 'declined', 'withdrawn').required(), note: Joi.string().trim().max(2000).allow(null, '') }),
+  hrisPerformanceCalibration: Joi.object({
+    cycleId: uuid.required(), employeeId: uuid.required(), department: text(120).allow(null, ''),
+    originalScore: Joi.number().min(0).max(100).required(), calibratedScore: Joi.number().min(0).max(100).required(), reason: Joi.string().trim().min(3).max(4000).required()
+  }),
+  hrisCandidateReference: Joi.object({ candidateId: uuid.required(), referenceName: text(160).required(), relationship: text(120).required(), contactNote: Joi.string().trim().max(2000).allow(null, ''), notes: Joi.string().trim().max(4000).allow(null, ''), result: Joi.string().valid('pending', 'satisfactory', 'concern', 'unavailable').default('pending') }),
   hrisTaxDocument: Joi.object({ employeeId: uuid.required(), documentType: text(60).required(), documentNumber: text(80).allow(null,''), documentDate: isoDate.allow(null), expiresAt: isoDate.allow(null), storageKey: text(500).allow(null,'') }),
 
   hrisKpiReviewCreate: Joi.object({

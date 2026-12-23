@@ -1,3 +1,4 @@
+import { taxIdentityValues } from '../utils/tax-identity.js';
 function mapCustomerFields(input) {
   return Object.fromEntries(
     Object.entries({
@@ -14,7 +15,8 @@ function mapCustomerFields(input) {
       latitude: input.latitude,
       longitude: input.longitude,
       salesmanId: input.salesmanId,
-      active: input.active
+      active: input.active,
+      ...taxIdentityValues(input)
     }).filter(([, value]) => value !== undefined)
   );
 }

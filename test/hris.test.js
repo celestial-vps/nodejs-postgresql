@@ -6,6 +6,7 @@ import test from 'node:test';
 import { calculateAnnualPph21, calculatePayrollLine } from '../src/services/hris-payroll-calculator.js';
 import { createHrisService } from '../src/services/hris-service.js';
 import { createHrisDocumentStorage } from '../src/services/hris-document-storage.js';
+import { HREmployeePayoutAccount as PayoutAccountModel, HRPayoutAccountHistory } from '../src/config/models.js';
 
 const taxRules = {
   bpjsHealthEmployeeRate: 0.01,
@@ -256,18 +257,23 @@ test('HR document storage accepts only verified file signatures and keeps keys p
   }
 });
 
-test('payout account numbers are encrypted at rest and masked in the response', async () => {
+test('payout account numbers are encrypted at rest and masked in the response', async (t) => {
   const previousKey = process.env.HR_BANK_ACCOUNT_ENCRYPTION_KEY;
   process.env.HR_BANK_ACCOUNT_ENCRYPTION_KEY = Buffer.alloc(32, 7).toString('base64');
   let stored;
+  let storedInTransaction;
+  const history = t.mock.method(HRPayoutAccountHistory, 'create', async (values) => values);
+  // No other employee uses the same bank account.
+  t.mock.method(PayoutAccountModel, 'findAll', async () => []);
   const service = createHrisService({
-    db: { query: async () => [] },
+    db: { query: async () => [], transaction: async (work) => work('tx-1') },
     models: {
       HREmployee: { findByPk: async () => ({ id: 'employee-1' }) },
       HREmployeePayoutAccount: {
         findByPk: async () => null,
-        findOrCreate: async ({ defaults }) => {
+        findOrCreate: async ({ defaults, transaction }) => {
           stored = defaults;
+          storedInTransaction = transaction;
           return [defaults, true];
         }
       }
@@ -285,6 +291,10 @@ test('payout account numbers are encrypted at rest and masked in the response', 
     assert.notEqual(stored.encryptedAccountNumber, '1234567890');
     assert.ok(stored.encryptionIv);
     assert.ok(stored.encryptionTag);
+    assert.equal(storedInTransaction, 'tx-1', 'the account and its history are written in one transaction');
+    assert.equal(history.mock.callCount(), 1);
+    assert.equal(history.mock.calls[0].arguments[1].transaction, 'tx-1');
+    assert.equal(history.mock.calls[0].arguments[0].maskedNumber, '****7890');
   } finally {
     if (previousKey === undefined) delete process.env.HR_BANK_ACCOUNT_ENCRYPTION_KEY;
     else process.env.HR_BANK_ACCOUNT_ENCRYPTION_KEY = previousKey;

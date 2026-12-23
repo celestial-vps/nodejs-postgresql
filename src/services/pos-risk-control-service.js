@@ -1,24 +1,9 @@
-import { randomUUID } from 'node:crypto';
-import { Op } from 'sequelize';
-import { sequelize } from '../config/database.js';
-import {
-  FulfillmentOrder,
-  InventoryWarehouse,
-  InventoryEvent,
-  InventoryMovement,
-  InventorySerial,
-  PosTransactionReview,
-  PosTransactionReviewEvent,
-  Sale,
-  SaleItem,
-  SaleReturn,
-  SaleReturnLine,
-  SaleVoidRequest,
-  SaleVoidApprovalStep,
-  User
-} from '../config/models.js';
 import { AppError } from '../utils/errors.js';
 import { createSalesReturn } from './sales-return-service.js';
+import { TransactionManager } from '../repositories/transaction-manager.js';
+import { PosRiskControlDataRepository } from '../repositories/pos-risk-control-data-repository.js';
+import { records } from '../repositories/record-repository.js';
+const dataRepository = new PosRiskControlDataRepository();
 
 const plain = (value) => value?.get ? value.get({ plain: true }) : value;
 const highDiscountThreshold = 10;
@@ -53,61 +38,32 @@ function money(value) {
 }
 
 export function createPosRiskControlService({
-  db = sequelize,
-  models = {
-    Sale,
-    SaleItem,
-    SaleReturn,
-    SaleReturnLine,
-    SaleVoidRequest,
-    SaleVoidApprovalStep,
-    PosTransactionReview,
-    PosTransactionReviewEvent,
-    User,
-    InventoryEvent,
-    InventoryMovement,
-    InventorySerial,
-    FulfillmentOrder,
-    InventoryWarehouse
-  },
+  db,
+  models = PosRiskControlDataRepository.modelsDefaults,
   returnService = { create: createSalesReturn }
 } = {}) {
+  const transactionManager = new TransactionManager(db);
   async function assertSaleBranchAccess(saleId, branchIds, transaction) {
     if (!Array.isArray(branchIds)) return;
-    const sale = await models.Sale.findByPk(saleId, {
-      include: [{ model: models.InventoryWarehouse, as: 'warehouse', attributes: ['id', 'branchId'], required: false }],
-      transaction
-    });
+    const sale = await dataRepository.assertSaleBranchAccessSaleFindByPk(models, saleId, transaction);
     if (!sale || !branchIds.some((id) => String(id).toLowerCase() === String(sale.warehouse?.branchId).toLowerCase())) {
       throw new AppError(404, 'SALE_NOT_FOUND', 'Transaksi tidak ditemukan');
     }
   }
 
   async function loadSaleForVoid(saleId, transaction) {
-    const sale = await models.Sale.findByPk(saleId, {
-      include: [{ model: models.SaleItem, as: 'items' }],
-      transaction,
-      lock: transaction ? { level: transaction.LOCK.UPDATE, of: models.Sale } : undefined
-    });
+    const sale = await dataRepository.loadSaleForVoidSaleFindByPk(models, saleId, transaction);
     if (!sale || sale.status !== 'done') {
       throw new AppError(409, 'SALE_NOT_VOIDABLE', 'Hanya transaksi selesai yang belum pernah diretur yang dapat diajukan untuk void');
     }
     if (sale.paymentMethod === 'on_account') {
       throw new AppError(409, 'SALE_VOID_CREDIT_UNSUPPORTED', 'Transaksi tempo harus diselesaikan melalui proses piutang, bukan void POS');
     }
-    const priorReturn = await models.SaleReturn.findOne({
-      where: { saleId },
-      transaction,
-      lock: transaction?.LOCK?.UPDATE
-    });
+    const priorReturn = await dataRepository.loadSaleForVoidSaleReturnFindOne(models, saleId, transaction);
     if (priorReturn) {
       throw new AppError(409, 'SALE_ALREADY_RETURNED', 'Transaksi yang sudah memiliki retur tidak dapat di-void');
     }
-    const fulfillment = await models.FulfillmentOrder.findOne({
-      where: { saleId },
-      transaction,
-      lock: transaction?.LOCK?.UPDATE
-    });
+    const fulfillment = await dataRepository.loadSaleForVoidFulfillmentOrderFindOne(models, saleId, transaction);
     if (fulfillment && !['pending', 'cancelled'].includes(fulfillment.status)) {
       throw new AppError(409, 'SALE_FULFILLMENT_STARTED', 'Void tidak tersedia setelah proses pengiriman atau pengambilan dimulai');
     }
@@ -115,17 +71,8 @@ export function createPosRiskControlService({
   }
 
   async function buildFullReturn(sale, transaction) {
-    const event = await models.InventoryEvent.findOne({
-      where: { eventType: 'sale', reference: sale.id },
-      transaction,
-      lock: transaction.LOCK.UPDATE
-    });
-    const movements = event ? await models.InventoryMovement.findAll({
-      where: { eventId: event.id, itemType: 'product' },
-      include: [{ model: models.InventorySerial, as: 'serial', attributes: ['serialNumber'] }],
-      transaction,
-      lock: transaction.LOCK.UPDATE
-    }) : [];
+    const event = await dataRepository.buildFullReturnInventoryEventFindOne(models, sale, transaction);
+    const movements = event ? await dataRepository.buildFullReturnInventoryMovementFindAll(models, event, transaction) : [];
     const items = sale.items.map((item) => {
       const itemMovements = movements.filter((movement) => movement.productId === item.productId);
       const serialMovements = itemMovements.filter((movement) => movement.serialId);
@@ -150,24 +97,14 @@ export function createPosRiskControlService({
       if (typeof reason !== 'string' || reason.trim().length < 3) {
         throw new AppError(400, 'SALE_VOID_REASON_REQUIRED', 'Alasan void minimal 3 karakter');
       }
-      return db.transaction(async (transaction) => {
+      return transactionManager.run(async (transaction) => {
         const sale = await loadSaleForVoid(saleId, transaction);
         if (actor.role !== 'admin' && sale.userId !== actor.id) {
           throw new AppError(404, 'SALE_NOT_FOUND', 'Transaksi tidak ditemukan');
         }
-        const pending = await models.SaleVoidRequest.findOne({
-          where: { saleId, status: 'pending' },
-          transaction,
-          lock: transaction.LOCK.UPDATE
-        });
+        const pending = await dataRepository.requestSaleVoidSaleVoidRequestFindOne(models, saleId, transaction);
         if (pending) throw new AppError(409, 'SALE_VOID_ALREADY_PENDING', 'Transaksi ini sudah memiliki pengajuan void yang menunggu persetujuan');
-        const request = await models.SaleVoidRequest.create({
-          id: randomUUID(),
-          saleId,
-          reason: reason.trim(),
-          status: 'pending',
-          requestedBy: actor.id
-        }, { transaction });
+        const request = await dataRepository.requestSaleVoidSaleVoidRequestCreate(models, saleId, reason, actor, transaction);
         return mapVoidRequest({
           ...plain(request),
           sale: { id: sale.id, status: sale.status, total: sale.total }
@@ -178,21 +115,9 @@ export function createPosRiskControlService({
     async listSaleVoidRequests({ page = 1, limit = 20, status = 'pending' } = {}, branchIds = null) {
       if (Array.isArray(branchIds) && !branchIds.length) return { data: [], pagination: { page, limit, total: 0, totalPages: 0 } };
       const warehouseIds = Array.isArray(branchIds)
-        ? (await models.InventoryWarehouse.findAll({ where: { branchId: { [Op.in]: branchIds } }, attributes: ['id'] })).map((row) => row.id)
+        ? (await dataRepository.listSaleVoidRequestsInventoryWarehouseFindAll(models, branchIds)).map((row) => row.id)
         : null;
-      const result = await models.SaleVoidRequest.findAndCountAll({
-        ...(status === 'all' ? {} : { where: { status } }),
-        include: [
-          { model: models.Sale, as: 'sale', attributes: ['id', 'status', 'total', 'warehouseId'], ...(Array.isArray(branchIds) ? { required: true, where: { warehouseId: { [Op.in]: warehouseIds } } } : {}) },
-          { model: models.User, as: 'requester', attributes: ['id', 'name'] },
-          { model: models.User, as: 'decider', attributes: ['id', 'name'], required: false },
-          { model: models.User, as: 'firstApprover', attributes: ['id', 'name'], required: false }
-        ],
-        order: [['createdAt', 'DESC'], ['id', 'DESC']],
-        limit,
-        offset: (page - 1) * limit,
-        distinct: true
-      });
+      const result = await dataRepository.listSaleVoidRequestsSaleVoidRequestFindAndCountAll(models, status, branchIds, warehouseIds, limit, page);
       return {
         data: result.rows.map(mapVoidRequest),
         pagination: { page, limit, total: result.count, totalPages: Math.ceil(result.count / limit) }
@@ -200,11 +125,8 @@ export function createPosRiskControlService({
     },
 
     async decideSaleVoid({ id, status, decisionNote, actorId, branchIds = null }) {
-      return db.transaction(async (transaction) => {
-        const request = await models.SaleVoidRequest.findByPk(id, {
-          transaction,
-          lock: transaction.LOCK.UPDATE
-        });
+      return transactionManager.run(async (transaction) => {
+        const request = await dataRepository.decideSaleVoidSaleVoidRequestFindByPk(models, id, transaction);
         if (!request) throw new AppError(404, 'SALE_VOID_REQUEST_NOT_FOUND', 'Pengajuan void tidak ditemukan');
         await assertSaleBranchAccess(request.saleId, branchIds, transaction);
         if (request.status !== 'pending') {
@@ -219,11 +141,8 @@ export function createPosRiskControlService({
 
         const approvalStep = Number(request.approvalStep ?? 0);
         if (status === 'approved' && approvalStep === 0) {
-          await models.SaleVoidApprovalStep.create({
-            id: randomUUID(), requestId: request.id, step: 1, decision: 'approved',
-            actorId, note: decisionNote.trim()
-          }, { transaction });
-          await request.update({ approvalStep: 1, firstApprovedBy: actorId, firstApprovedAt: new Date() }, { transaction });
+          await dataRepository.decideSaleVoidSaleVoidApprovalStepCreate(models, request, actorId, decisionNote, transaction);
+          await records.update(request, { approvalStep: 1, firstApprovedBy: actorId, firstApprovedAt: new Date() }, { transaction });
           return mapVoidRequest(request);
         }
         if (status === 'approved' && request.firstApprovedBy === actorId) {
@@ -242,25 +161,18 @@ export function createPosRiskControlService({
             transaction
           });
           saleReturnId = saleReturn.id;
-          const fulfillment = await models.FulfillmentOrder.findOne({
-            where: { saleId: sale.id },
-            transaction,
-            lock: transaction.LOCK.UPDATE
-          });
+          const fulfillment = await dataRepository.decideSaleVoidFulfillmentOrderFindOne(models, sale, transaction);
           if (fulfillment?.status === 'pending') {
-            await fulfillment.update({ status: 'cancelled' }, { transaction });
+            await records.update(fulfillment, { status: 'cancelled' }, { transaction });
           }
-          await sale.update({ status: 'voided', finishedAt: new Date() }, { transaction });
+          await records.update(sale, { status: 'voided', finishedAt: new Date() }, { transaction });
         } else if (status !== 'rejected') {
           throw new AppError(400, 'INVALID_SALE_VOID_DECISION', 'Keputusan void tidak valid');
         }
 
-        await models.SaleVoidApprovalStep.create({
-          id: randomUUID(), requestId: request.id, step: Math.min(approvalStep + 1, 2), decision: status,
-          actorId, note: decisionNote.trim()
-        }, { transaction });
+        await dataRepository.decideSaleVoidSaleVoidApprovalStepCreate2(models, request, approvalStep, status, actorId, decisionNote, transaction);
 
-        await request.update({
+        await records.update(request, {
           status,
           decisionBy: actorId,
           decisionNote: decisionNote.trim(),
@@ -274,29 +186,13 @@ export function createPosRiskControlService({
     async listAnomalies({ page = 1, limit = 20, status = 'open' } = {}, branchIds = null) {
       if (Array.isArray(branchIds) && !branchIds.length) return { data: [], pagination: { page, limit, total: 0, totalPages: 0 } };
       const warehouseIds = Array.isArray(branchIds)
-        ? (await models.InventoryWarehouse.findAll({ where: { branchId: { [Op.in]: branchIds } }, attributes: ['id'] })).map((row) => row.id)
+        ? (await dataRepository.listAnomaliesInventoryWarehouseFindAll(models, branchIds)).map((row) => row.id)
         : null;
-      const saleScope = Array.isArray(branchIds) ? { warehouseId: { [Op.in]: warehouseIds } } : {};
+      const saleScope = dataRepository.listAnomaliesCondition(branchIds, warehouseIds);
       const [returns, voidRequests, sales] = await Promise.all([
-        models.SaleReturn.findAll({
-          include: [{ model: models.Sale, as: 'sale', attributes: ['id', 'total', 'warehouseId'], ...(Array.isArray(branchIds) ? { required: true, where: saleScope } : {}) }],
-          order: [['createdAt', 'DESC']],
-          limit: 500
-        }),
-        models.SaleVoidRequest.findAll({
-          include: [{ model: models.Sale, as: 'sale', attributes: ['id', 'total', 'warehouseId'], ...(Array.isArray(branchIds) ? { required: true, where: saleScope } : {}) }],
-          order: [['createdAt', 'DESC']],
-          limit: 500
-        }),
-        models.Sale.findAll({
-          where: { status: 'done', discountAmount: { [Op.gt]: 0 }, ...(Array.isArray(branchIds) ? saleScope : {}) },
-          attributes: [
-            'id', 'userId', 'subtotal', 'discountAmount', 'discountType', 'discountValue',
-            'promotionId', 'couponCode', 'createdAt'
-          ],
-          order: [['createdAt', 'DESC']],
-          limit: 1000
-        })
+        dataRepository.listAnomaliesSaleReturnFindAll(models, branchIds, saleScope),
+        dataRepository.listAnomaliesSaleVoidRequestFindAll(models, branchIds, saleScope),
+        dataRepository.listAnomaliesSaleFindAll(models, branchIds, saleScope)
       ]);
 
       const entries = [
@@ -346,11 +242,7 @@ export function createPosRiskControlService({
           }];
         })
       ];
-      const reviewRows = entries.length ? await models.PosTransactionReview.findAll({
-        where: {
-          [Op.or]: entries.map((entry) => ({ eventType: entry.eventType, eventId: entry.eventId }))
-        }
-      }) : [];
+      const reviewRows = entries.length ? await dataRepository.listAnomaliesPosTransactionReviewFindAll(models, entries) : [];
       const reviewsByKey = new Map(reviewRows.map((value) => {
         const row = plain(value);
         return [`${row.eventType}:${row.eventId}`, row];
@@ -383,40 +275,22 @@ export function createPosRiskControlService({
       if (!sourceModel || !['open', 'reviewed'].includes(status)) {
         throw new AppError(400, 'INVALID_ANOMALY_REVIEW', 'Jenis atau status review transaksi tidak valid');
       }
-      return db.transaction(async (transaction) => {
+      return transactionManager.run(async (transaction) => {
         const source = await sourceModel.findByPk(eventId, { transaction, lock: transaction.LOCK.SHARE });
         if (!source) throw new AppError(404, 'TRANSACTION_ANOMALY_NOT_FOUND', 'Peristiwa transaksi tidak ditemukan');
         await assertSaleBranchAccess(eventType === 'discount' ? source.id : source.saleId, branchIds, transaction);
-        let review = await models.PosTransactionReview.findOne({
-          where: { eventType, eventId },
-          transaction,
-          lock: transaction.LOCK.UPDATE
-        });
+        let review = await dataRepository.reviewAnomalyPosTransactionReviewFindOne(models, eventType, eventId, transaction);
         if (review) {
-          await review.update({
+          await records.update(review, {
             status,
             note: note.trim(),
             reviewedBy: status === 'reviewed' ? actorId : null,
             reviewedAt: status === 'reviewed' ? new Date() : null
           }, { transaction });
         } else {
-          review = await models.PosTransactionReview.create({
-            id: randomUUID(),
-            eventType,
-            eventId,
-            status,
-            note: note.trim(),
-            reviewedBy: status === 'reviewed' ? actorId : null,
-            reviewedAt: status === 'reviewed' ? new Date() : null
-          }, { transaction });
+          review = await dataRepository.reviewAnomalyPosTransactionReviewCreate(models, eventType, eventId, status, note, actorId, transaction);
         }
-        await models.PosTransactionReviewEvent.create({
-          id: randomUUID(),
-          reviewId: review.id,
-          status,
-          note: note.trim(),
-          actorId
-        }, { transaction });
+        await dataRepository.reviewAnomalyPosTransactionReviewEventCreate(models, review, status, note, actorId, transaction);
         return {
           eventType: review.eventType,
           eventId: review.eventId,

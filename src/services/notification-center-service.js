@@ -1,19 +1,15 @@
-import { Op } from 'sequelize';
-import { UserNotification } from '../config/models.js';
 import { AppError } from '../utils/errors.js';
+import { NotificationCenterDataRepository } from '../repositories/notification-center-data-repository.js';
+import { records } from '../repositories/record-repository.js';
+const dataRepository = new NotificationCenterDataRepository();
 
-export function createNotificationCenterService({ notificationModel = UserNotification, clock = () => new Date() } = {}) {
+export function createNotificationCenterService({ notificationModel = NotificationCenterDataRepository.models.UserNotification, clock = () => new Date() } = {}) {
   return {
     async listMine(userId, { page = 1, limit = 20, unreadOnly = false } = {}) {
       const where = { userId, ...(unreadOnly ? { readAt: null } : {}) };
       const [result, unreadCount] = await Promise.all([
-        notificationModel.findAndCountAll({
-          where,
-          order: [['createdAt', 'DESC'], ['id', 'DESC']],
-          limit,
-          offset: (page - 1) * limit
-        }),
-        notificationModel.count({ where: { userId, readAt: null } })
+        dataRepository.listMineUserNotificationFindAndCountAll(notificationModel, where, limit, page),
+        dataRepository.listMineUserNotificationCount(notificationModel, userId)
       ]);
       return {
         data: result.rows,
@@ -23,17 +19,14 @@ export function createNotificationCenterService({ notificationModel = UserNotifi
     },
 
     async markRead(userId, notificationId) {
-      const notification = await notificationModel.findOne({ where: { id: notificationId, userId } });
+      const notification = await dataRepository.markReadUserNotificationFindOne(notificationModel, notificationId, userId);
       if (!notification) throw new AppError(404, 'NOTIFICATION_NOT_FOUND', 'Notifikasi tidak ditemukan');
-      if (!notification.readAt) await notification.update({ readAt: clock() });
+      if (!notification.readAt) await records.update(notification, { readAt: clock() });
       return notification;
     },
 
     async markAllRead(userId) {
-      const [updated] = await notificationModel.update(
-        { readAt: clock() },
-        { where: { userId, readAt: { [Op.is]: null } } }
-      );
+      const [updated] = await dataRepository.markAllReadUserNotificationUpdate(notificationModel, clock, userId);
       return { updated };
     }
   };

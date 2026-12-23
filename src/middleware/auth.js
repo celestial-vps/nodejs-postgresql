@@ -1,13 +1,16 @@
 import { verifyAccessToken } from '../services/auth-service.js';
 import { asyncHandler } from '../utils/async-handler.js';
 import { AppError } from '../utils/errors.js';
-import { InventoryApproval, InventoryWarehouse, Sale, UserBranchPermission, UserRole } from '../config/models.js';
 import { listUserBranchIds } from '../services/branch-access-service.js';
+import { assertNavigationCrudAccess } from '../services/navigation-menu-service.js';
+import { AuthDataRepository } from '../repositories/auth-data-repository.js';
+const dataRepository = new AuthDataRepository();
 
 export const authenticate = asyncHandler(async (request, response, next) => {
   const authorization = request.get('authorization');
   if (!authorization?.startsWith('Bearer ')) throw new AppError(401, 'UNAUTHORIZED', 'Bearer token is required');
   request.user = await verifyAccessToken(authorization.slice(7));
+  await assertNavigationCrudAccess(request.user, request);
   next();
 });
 
@@ -18,6 +21,7 @@ export const optionalAuthenticate = asyncHandler(async (request, response, next)
     throw new AppError(401, 'UNAUTHORIZED', 'Bearer token is required');
   }
   request.user = await verifyAccessToken(authorization.slice(7));
+  await assertNavigationCrudAccess(request.user, request);
   return next();
 });
 
@@ -32,10 +36,7 @@ export const authorizePermission = (permission) => asyncHandler(async (request, 
   if (!request.user) throw new AppError(403, 'FORBIDDEN', 'Insufficient permissions');
   if (request.user.role === 'admin') return next();
 
-  const role = await UserRole.findOne({
-    where: { code: request.user.role, active: true },
-    attributes: ['permissions']
-  });
+  const role = await dataRepository.findActiveRolePermissions(request.user.role);
   const permissions = Array.isArray(role?.permissions) ? role.permissions : [];
   const canViewApprovals = permission === 'inventory.approvals.view'
     && permissions.includes('inventory.approvals.decide');
@@ -74,10 +75,7 @@ export const authorizeBranchAction = (action, { resolveBranchIds } = {}) => asyn
   }
 
   const policies = branchIds.length
-    ? await UserBranchPermission.findAll({
-      where: { userId: request.user.id, branchId: branchIds },
-      attributes: ['branchId', 'actions']
-    })
+    ? await dataRepository.listBranchPermissions(request.user.id, branchIds)
     : [];
   const policyByBranch = new Map(policies.map((policy) => [String(policy.branchId).toLowerCase(), policy.actions]));
   const allowedBranchIds = branchIds.filter((branchId) => {
@@ -101,7 +99,7 @@ export const authorizeBranchAction = (action, { resolveBranchIds } = {}) => asyn
 
 export const authorizeInventoryApprovalBranchAction = (action) => authorizeBranchAction(action, {
   resolveBranchIds: async (request) => {
-    const approval = await InventoryApproval.findByPk(request.params.id, { attributes: ['id', 'branchId'] });
+    const approval = await dataRepository.findInventoryApprovalBranch(request.params.id);
     if (!approval) throw new AppError(404, 'INVENTORY_APPROVAL_NOT_FOUND', 'Permintaan persetujuan tidak ditemukan');
     return approval.branchId ? [approval.branchId] : [];
   }
@@ -112,7 +110,7 @@ export const authorizeWarehouseBranchAction = (action, warehouseIdResolver = (re
   resolveBranchIds: async (request) => {
     const warehouseId = await warehouseIdResolver(request);
     const warehouse = warehouseId
-      ? await InventoryWarehouse.findByPk(warehouseId, { attributes: ['id', 'branchId'] })
+      ? await dataRepository.findWarehouseBranch(warehouseId)
       : null;
     if (!warehouse) throw new AppError(404, 'WAREHOUSE_NOT_FOUND', 'Gudang tidak ditemukan');
     return [warehouse.branchId];
@@ -121,9 +119,9 @@ export const authorizeWarehouseBranchAction = (action, warehouseIdResolver = (re
 
 export const authorizeSaleBranchAction = (action) => authorizeBranchAction(action, {
   resolveBranchIds: async (request) => {
-    const sale = await Sale.findByPk(request.params.id, { attributes: ['id', 'warehouseId'] });
+    const sale = await dataRepository.findSaleWarehouse(request.params.id);
     if (!sale) throw new AppError(404, 'SALE_NOT_FOUND', 'Transaksi tidak ditemukan');
-    const warehouse = await InventoryWarehouse.findByPk(sale.warehouseId, { attributes: ['id', 'branchId'] });
+    const warehouse = await dataRepository.findWarehouseBranch(sale.warehouseId);
     if (!warehouse) throw new AppError(404, 'WAREHOUSE_NOT_FOUND', 'Gudang transaksi tidak ditemukan');
     return [warehouse.branchId];
   }

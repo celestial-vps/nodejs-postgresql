@@ -1,6 +1,4 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { UniqueConstraintError } from 'sequelize';
-import { sequelize } from '../config/database.js';
 import { logger } from '../config/logger.js';
 import { ProductRepository } from '../repositories/product-repository.js';
 import { SaleRepository } from '../repositories/sale-repository.js';
@@ -8,17 +6,6 @@ import { calculateSale } from '../utils/money.js';
 import { saleCreateMapper, saleItemCreateMapper } from '../mappers/sale-mapper.js';
 import { AppError } from '../utils/errors.js';
 import { config } from '../config/env.js';
-import {
-  CashierShift,
-  Customer,
-  CustomerStoreCreditTransaction,
-  PosPriceRule,
-  PosPromotion,
-  PosGiftCard,
-  PosGiftCardTransaction,
-  UserNotification,
-  User
-} from '../config/models.js';
 import { getPosAccountingSettings } from './accounting-service.js';
 import { assertCustomerCreditAvailable } from './customer-credit-service.js';
 import { getPosBusinessPolicy } from './pos-business-policy.js';
@@ -29,7 +16,10 @@ import { inventoryService as defaultInventoryService } from './inventory-service
 import { inventoryAlertService as defaultInventoryAlertService } from './inventory-alert-service.js';
 import { storeShippingService as defaultStoreShippingService } from './store-shipping-service.js';
 import { fromCents, percentageBasisPoints, toCents } from '../utils/money.js';
-import { Op } from 'sequelize';
+import { TransactionManager, transactions } from '../repositories/transaction-manager.js';
+import { SaleDataRepository } from '../repositories/sale-data-repository.js';
+import { records as modelRecords } from '../repositories/record-repository.js';
+const dataRepository = new SaleDataRepository();
 
 const products = new ProductRepository();
 const sales = new SaleRepository();
@@ -125,7 +115,7 @@ function selectPromotions({ offers, quantities, basePrices, productsById, coupon
 }
 
 export function createSaleService({
-  sequelizeClient = sequelize,
+  sequelizeClient,
   productRepository = products,
   saleRepository = sales,
   emailEnabled = Boolean(config.smtp),
@@ -137,11 +127,8 @@ export function createSaleService({
   inventoryAlerts = defaultInventoryAlertService,
   shipping = defaultStoreShippingService,
   merchandising = defaultPosMerchandisingService,
-  userNotificationModel = UserNotification,
-  models = {
-    CashierShift, Customer, CustomerStoreCreditTransaction, PosPriceRule, PosPromotion,
-    PosGiftCard, PosGiftCardTransaction, User
-  }
+  userNotificationModel = SaleDataRepository.models.UserNotification,
+  models = SaleDataRepository.modelsDefaults
 } = {}) {
   return {
     async createSale({ input, userId, requester, idempotencyKey, transaction: parentTransaction }) {
@@ -169,11 +156,7 @@ export function createSaleService({
         const execute = async (transaction) => {
           let customer = null;
           if (requester?.role === 'customer') {
-            customer = await models.Customer.findOne({
-              where: { userId, active: true },
-              transaction,
-              lock: transaction.LOCK.UPDATE
-            });
+            customer = await dataRepository.executeCustomerFindOne(models, userId, transaction);
             if (!customer) throw new AppError(404, 'CUSTOMER_PROFILE_NOT_FOUND', 'Customer profile not found');
             if (input.customerId && input.customerId !== customer.id) {
               throw new AppError(403, 'CUSTOMER_PROFILE_MISMATCH', 'Customer account cannot use another customer profile');
@@ -183,7 +166,7 @@ export function createSaleService({
             input.customerPhone = customer.phone;
           }
           if (input.customerId) {
-            customer ??= await models.Customer.findByPk(input.customerId, { transaction, lock: transaction.LOCK.UPDATE });
+            customer ??= await dataRepository.executeCustomerFindByPk(models, input, transaction);
             if (!customer || !customer.active) throw new AppError(400, 'INVALID_CUSTOMER', 'Customer does not exist or is inactive');
             if (requester?.role === 'salesman' && customer.salesmanId !== requester.id) {
               throw new AppError(403, 'CUSTOMER_NOT_ASSIGNED', 'Customer is not assigned to this salesman');
@@ -191,13 +174,7 @@ export function createSaleService({
           }
           let giftCard = null;
           if (input.giftCardCode) {
-            giftCard = await models.PosGiftCard.findOne({
-              where: {
-                codeHash: createHash('sha256').update(input.giftCardCode.toUpperCase()).digest('hex')
-              },
-              transaction,
-              lock: transaction.LOCK.UPDATE
-            });
+            giftCard = await dataRepository.executePosGiftCardFindOne(models, input, transaction);
             if (!giftCard || giftCard.status !== 'active' ||
                 Number(giftCard.balance) <= 0 ||
                 (giftCard.expiresAt && new Date(giftCard.expiresAt) <= new Date())) {
@@ -215,11 +192,7 @@ export function createSaleService({
           }
           let cashierShift = null;
           if (input.cashierShiftId) {
-            cashierShift = await models.CashierShift.findOne({
-              where: { id: input.cashierShiftId, userId, status: 'open' },
-              transaction,
-              lock: transaction.LOCK.UPDATE
-            });
+            cashierShift = await dataRepository.executeCashierShiftFindOne(models, input, userId, transaction);
             if (!cashierShift) throw new AppError(409, 'CASHIER_SHIFT_CLOSED', 'Selected cashier shift is not open for this user');
           }
           const productRows = await productRepository.findByIds([...quantities.keys()], transaction);
@@ -235,15 +208,7 @@ export function createSaleService({
 
           const now = new Date();
           const appliedPriceRules = models.PosPriceRule
-            ? await resolveCurrentPriceRules({
-                productIds: [...quantities.keys()],
-                channel: input.channel ?? 'in_store',
-                customerId: customer?.id ?? input.customerId,
-                warehouseId: input.warehouseId,
-                transaction,
-                model: models.PosPriceRule,
-                now
-              })
+            ? await resolveCurrentPriceRules(dataRepository.executeCondition(quantities, input, customer, transaction, models, now))
             : new Map();
           for (const [productId, rule] of appliedPriceRules) {
             if (quantities.get(productId) < (rule.minimumQuantity ?? 1)) {
@@ -264,34 +229,11 @@ export function createSaleService({
             }
           }
           const activeOffers = input.applyOffers === true
-            ? await models.PosPromotion.findAll({
-                where: {
-                  active: true,
-                  [Op.or]: [
-                    { promotionType: 'fixed_price', productId: { [Op.in]: [...quantities.keys()] } },
-                    { promotionType: 'bundle_amount' }
-                  ],
-                  startsAt: { [Op.lte]: now },
-                  endsAt: { [Op.gt]: now }
-                },
-                transaction,
-                lock: transaction.LOCK.UPDATE,
-                order: [['value', 'ASC'], ['id', 'ASC']]
-              })
+            ? await dataRepository.executePosPromotionFindAll(models, quantities, now, transaction)
             : [];
           let coupon = null;
           if (input.couponCode) {
-            coupon = await models.PosPromotion.findOne({
-              where: {
-                code: input.couponCode,
-                active: true,
-                promotionType: { [Op.in]: ['percent', 'amount'] },
-                startsAt: { [Op.lte]: now },
-                endsAt: { [Op.gt]: now }
-              },
-              transaction,
-              lock: transaction.LOCK.UPDATE
-            });
+            coupon = await dataRepository.executePosPromotionFindOne(models, input, now, transaction);
             if (!coupon || (coupon.maxRedemptions && coupon.redemptionCount >= coupon.maxRedemptions)) {
               throw new AppError(409, 'COUPON_NOT_AVAILABLE', 'Coupon is invalid, expired or fully redeemed');
             }
@@ -441,9 +383,7 @@ export function createSaleService({
           totals.subtotal = fromCents(grossSubtotalCents);
           totals.discountAmount = fromCents(toCents(totals.discountAmount) + offerSavingsCents);
 
-          const transactionLimitUser = await models.User?.findByPk(userId, {
-            attributes: ['maxTransactionAmount'], transaction
-          });
+          const transactionLimitUser = await dataRepository.executeUserFindByPk(models, userId, transaction);
           const transactionLimit = transactionLimitUser?.maxTransactionAmount;
           if (transactionLimit !== null && transactionLimit !== undefined &&
               toCents(totals.total) > toCents(transactionLimit)) {
@@ -500,13 +440,7 @@ export function createSaleService({
             )
           }, transaction);
           if (customer?.userId) {
-            await userNotificationModel.create({
-              userId: customer.userId,
-              category: 'order',
-              title: 'Pesanan diterima',
-              body: `Pesanan ${sale.id} diterima dan menunggu konfirmasi pembayaran.`,
-              data: { saleId: sale.id, status: sale.status }
-            }, { transaction });
+            await dataRepository.executeUserNotificationCreate(userNotificationModel, customer, sale, transaction);
           }
           if (input.loyaltyPoints) {
             await loyaltyPoints.redeem({
@@ -516,46 +450,29 @@ export function createSaleService({
               transaction
             });
           }
-          if (selectedCoupon) await selectedCoupon.increment('redemptionCount', { by: 1, transaction });
-          if (selectedBundle) await selectedBundle.increment('redemptionCount', { by: 1, transaction });
+          if (selectedCoupon) await modelRecords.increment(selectedCoupon, 'redemptionCount', { by: 1, transaction });
+          if (selectedBundle) await modelRecords.increment(selectedBundle, 'redemptionCount', { by: 1, transaction });
           for (const offer of new Set(appliedPromotions.values())) {
-            await offer.increment('redemptionCount', { by: 1, transaction });
+            await modelRecords.increment(offer, 'redemptionCount', { by: 1, transaction });
           }
           if (giftCardAmountCents > 0) {
             const balanceAfter = toCents(String(giftCard.balance)) - giftCardAmountCents;
-            await giftCard.update({
+            await modelRecords.update(giftCard, {
               balance: fromCents(balanceAfter),
               status: balanceAfter === 0 ? 'depleted' : 'active'
             }, { transaction });
-            await models.PosGiftCardTransaction.create({
-              id: randomUUID(),
-              giftCardId: giftCard.id,
-              transactionType: 'redeem',
-              amount: fromCents(giftCardAmountCents),
-              balanceAfter: fromCents(balanceAfter),
-              saleId,
-              createdBy: userId
-            }, { transaction });
+            await dataRepository.executePosGiftCardTransactionCreate(models, giftCard, giftCardAmountCents, balanceAfter, saleId, userId, transaction);
           }
           if (storeCreditAmountCents > 0) {
             const balanceAfter = toCents(String(customer.storeCreditBalance)) - storeCreditAmountCents;
-            await customer.update({ storeCreditBalance: fromCents(balanceAfter) }, { transaction });
-            await models.CustomerStoreCreditTransaction.create({
-              id: randomUUID(),
-              customerId: customer.id,
-              transactionType: 'redeem',
-              amount: fromCents(storeCreditAmountCents),
-              balanceAfter: fromCents(balanceAfter),
-              saleId,
-              createdBy: userId,
-              createdAt: new Date()
-            }, { transaction });
+            await modelRecords.update(customer, { storeCreditBalance: fromCents(balanceAfter) }, { transaction });
+            await dataRepository.executeCustomerStoreCreditTransactionCreate(models, customer, storeCreditAmountCents, balanceAfter, saleId, userId, transaction);
           }
           return sale;
         };
         return await (parentTransaction
           ? execute(parentTransaction)
-          : sequelizeClient.transaction(execute));
+          : new TransactionManager(sequelizeClient).run(execute));
       } catch (error) {
         if (!parentTransaction && error.posBlockedCheckoutItems?.length) {
           try {
@@ -573,7 +490,7 @@ export function createSaleService({
             logger.error({ err: recordError }, 'Failed to record blocked POS checkout attempt');
           }
         }
-        if (idempotencyKey && error instanceof UniqueConstraintError) {
+        if (dataRepository.createSaleCondition(idempotencyKey, error)) {
           const existing = await saleRepository.findByIdempotencyKey(idempotencyKey);
           if (existing) {
             if (existing.userId && existing.userId !== userId) throw new AppError(409, 'IDEMPOTENCY_CONFLICT', 'Idempotency key belongs to another user');
@@ -612,7 +529,7 @@ export async function createSplitBill({ input, userId, requester, idempotencyKey
     throw new AppError(400, 'INVALID_SPLIT_BILL', 'Tender breakdown is only valid for mixed payment');
   }
 
-  return sequelize.transaction(async (transaction) => {
+  return transactions.run(async (transaction) => {
     const splitKey = (index) => createHash('sha256').update(`${idempotencyKey}:bill:${index + 1}`).digest('hex');
     const firstKey = splitKey(0);
     const priorFirstSale = await sales.findByIdempotencyKey(firstKey);

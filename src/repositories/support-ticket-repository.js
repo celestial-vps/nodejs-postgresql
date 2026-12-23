@@ -1,6 +1,8 @@
 import { randomUUID } from 'node:crypto';
-import { QueryTypes } from 'sequelize';
+import { QueryTypes, Op, Transaction, col, fn } from 'sequelize';
 import { sequelize } from '../config/database.js';
+import { SupportTicket, SupportTicketEvent, SupportTicketMessage, SupportTicketRead, User } from '../config/models.js';
+import { insertReturning, updateReturning } from './model-rows.js';
 
 export class SupportTicketRepository {
   async listChatContacts({ search = '', userId }) {
@@ -31,44 +33,20 @@ export class SupportTicketRepository {
 
   async createContactConversation({ id, requesterId, authorId, subject, message, messageId }) {
     return sequelize.transaction(async (transaction) => {
-      const [ticket] = await sequelize.query(`INSERT INTO support_tickets(id,requester_id,subject,assigned_to,response_due_at)
-        VALUES($id,$requesterId,$subject,$authorId,NULL)
-        RETURNING id,requester_id AS "requesterId",subject,status,assigned_to AS "assignedTo",created_at AS "createdAt",updated_at AS "updatedAt"`,
-        { bind: { id, requesterId, subject, authorId }, transaction, type: QueryTypes.SELECT });
-      const [firstMessage] = await sequelize.query(`INSERT INTO support_ticket_messages(id,ticket_id,author_id,message)
-        VALUES($messageId,$id,$authorId,$message)
-        RETURNING id,ticket_id AS "ticketId",author_id AS "authorId",message,created_at AS "createdAt"`,
-        { bind: { messageId, id, authorId, message }, transaction, type: QueryTypes.SELECT });
+      const [ticket] = await insertReturning(SupportTicket, { id, requesterId, subject, assignedTo: authorId, responseDueAt: null }, { transaction },
+        ['id', 'requesterId', 'subject', 'status', 'assignedTo', 'createdAt', 'updatedAt']);
+      const [firstMessage] = await insertReturning(SupportTicketMessage, { id: messageId, ticketId: id, authorId, message }, { transaction },
+        ['id', 'ticketId', 'authorId', 'message', 'createdAt']);
       return { ...ticket, messages: [firstMessage] };
     });
   }
 
   async create({ id, requesterId, subject, message, messageId, articleId = null }) {
     return sequelize.transaction(async (transaction) => {
-      const [ticket] = await sequelize.query(
-        `INSERT INTO support_tickets (id, requester_id, subject, article_id)
-         VALUES ($id, $requesterId, $subject, $articleId)
-         RETURNING id, requester_id AS "requesterId", subject, status,
-                   article_id AS "articleId",
-                   assigned_to AS "assignedTo", response_due_at AS "responseDueAt",
-                   created_at AS "createdAt", updated_at AS "updatedAt"`,
-        {
-          bind: { id, requesterId, subject, articleId },
-          transaction,
-          type: QueryTypes.SELECT
-        }
-      );
-      const [firstMessage] = await sequelize.query(
-        `INSERT INTO support_ticket_messages (id, ticket_id, author_id, message)
-         VALUES ($id, $ticketId, $authorId, $message)
-         RETURNING id, ticket_id AS "ticketId", author_id AS "authorId",
-                   message, created_at AS "createdAt"`,
-        {
-          bind: { id: messageId, ticketId: id, authorId: requesterId, message },
-          transaction,
-          type: QueryTypes.SELECT
-        }
-      );
+      const [ticket] = await insertReturning(SupportTicket, { id, requesterId, subject, articleId }, { transaction },
+        ['id', 'requesterId', 'subject', 'status', 'articleId', 'assignedTo', 'responseDueAt', 'createdAt', 'updatedAt']);
+      const [firstMessage] = await insertReturning(SupportTicketMessage, { id: messageId, ticketId: id, authorId: requesterId, message }, { transaction },
+        ['id', 'ticketId', 'authorId', 'message', 'createdAt']);
       return { ...ticket, messages: [firstMessage] };
     });
   }
@@ -113,127 +91,144 @@ export class SupportTicketRepository {
         { bind, type: QueryTypes.SELECT }
       ),
       sequelize.query(
-        `SELECT count(*)::int AS total FROM support_tickets t ${where}`,
+        `SELECT count(*)::int AS total FROM support_tickets t JOIN users u ON u.id = t.requester_id ${where}`,
         { bind, type: QueryTypes.SELECT }
       )
     ]);
     return { data: tickets, total: countRows[0]?.total ?? 0 };
   }
 
+  /** The ticket, locked for update when called inside a transaction; null when it does not exist. */
   async findTicket(id, transaction) {
-    const [ticket] = await sequelize.query(
-        `SELECT id, requester_id AS "requesterId", subject, status,
-              assigned_to AS "assignedTo", response_due_at AS "responseDueAt",
-              article_id AS "articleId",
-              created_at AS "createdAt", updated_at AS "updatedAt"
-       FROM support_tickets WHERE id = $id ${transaction ? 'FOR UPDATE' : ''}`,
-      { bind: { id }, transaction, type: QueryTypes.SELECT }
-    );
-    return ticket ?? null;
+    return SupportTicket.findOne({
+      attributes: ['id', 'requesterId', 'subject', 'status', 'assignedTo', 'responseDueAt', 'articleId', 'createdAt', 'updatedAt'],
+      where: { id },
+      ...(transaction ? { lock: true, transaction } : {}),
+      raw: true
+    });
   }
 
   listMessages(ticketId) {
-    return sequelize.query(
-      `SELECT m.id, m.ticket_id AS "ticketId", m.author_id AS "authorId",
-              u.name AS "authorName", m.message, m.attachment_url AS "attachmentUrl",
-              m.attachment_name AS "attachmentName", m.attachment_mime AS "attachmentMime",
-              m.attachment_size AS "attachmentSize", m.created_at AS "createdAt"
-       FROM support_ticket_messages m
-       JOIN users u ON u.id = m.author_id
-       WHERE m.ticket_id = $ticketId
-       ORDER BY m.created_at ASC, m.id ASC
-       LIMIT 500`,
-      { bind: { ticketId }, type: QueryTypes.SELECT }
-    );
+    return SupportTicketMessage.findAll({
+      attributes: ['id', 'ticketId', 'authorId', [col('author.name'), 'authorName'], 'message', 'attachmentUrl', 'attachmentName', 'attachmentMime', 'attachmentSize', 'createdAt'],
+      include: [{ model: User, as: 'author', attributes: [], required: true }],
+      where: { ticketId },
+      order: [['createdAt', 'ASC'], ['id', 'ASC']],
+      limit: 500,
+      raw: true
+    });
   }
 
   async findAttachment(ticketId, filename) {
-    const rows = await sequelize.query(`SELECT attachment_mime AS "mimeType",attachment_name AS "name" FROM support_ticket_messages WHERE ticket_id=$ticketId AND attachment_url=$url LIMIT 1`, { bind: { ticketId, url: `/api/v1/chat/tickets/${ticketId}/attachments/${filename}` }, type: QueryTypes.SELECT });
-    return rows[0] ?? null;
+    return SupportTicketMessage.findOne({
+      attributes: [['attachment_mime', 'mimeType'], ['attachment_name', 'name']],
+      where: { ticketId, attachmentUrl: `/api/v1/chat/tickets/${ticketId}/attachments/${filename}` },
+      raw: true
+    });
   }
 
   async addMessage({ id, ticketId, authorId, message, isAdmin, isSupport = false, attachment = null }) {
     return sequelize.transaction(async (transaction) => {
-      const [ticket] = await sequelize.query(
-        `SELECT id, requester_id AS "requesterId", assigned_to AS "assignedTo", status
-         FROM support_tickets WHERE id = $ticketId FOR UPDATE`,
-        { bind: { ticketId }, transaction, type: QueryTypes.SELECT }
-      );
+      const ticket = await SupportTicket.findOne({
+        attributes: ['id', 'requesterId', 'assignedTo', 'status'], where: { id: ticketId }, lock: true, raw: true, transaction
+      });
       if (!ticket || (!isAdmin && ticket.requesterId !== authorId && !(isSupport && ticket.assignedTo === authorId))) return null;
       if (ticket.status === 'closed') return { ticket, blocked: true };
-      const [entry] = await sequelize.query(
-        `INSERT INTO support_ticket_messages (id, ticket_id, author_id, message, attachment_url, attachment_name, attachment_mime, attachment_size)
-         VALUES ($id, $ticketId, $authorId, $message, $attachmentUrl, $attachmentName, $attachmentMime, $attachmentSize)
-         RETURNING id, ticket_id AS "ticketId", author_id AS "authorId",
-                   message, attachment_url AS "attachmentUrl", attachment_name AS "attachmentName",
-                   attachment_mime AS "attachmentMime", attachment_size AS "attachmentSize", created_at AS "createdAt"`,
-        { bind: { id, ticketId, authorId, message, attachmentUrl: attachment?.url ?? null, attachmentName: attachment?.name ?? null, attachmentMime: attachment?.mimeType ?? null, attachmentSize: attachment?.size ?? null }, transaction, type: QueryTypes.SELECT }
-      );
-      await sequelize.query(
-        `UPDATE support_tickets SET updated_at = now(),
-           status = CASE WHEN status = 'resolved' THEN 'open' ELSE status END,
-           response_due_at = CASE WHEN $isAdmin THEN NULL ELSE now() + interval '24 hours' END,
-           sla_notified_at = NULL
-         WHERE id = $ticketId`,
-        { bind: { ticketId, isAdmin }, transaction }
-      );
+      const [entry] = await insertReturning(SupportTicketMessage, {
+        id, ticketId, authorId, message,
+        attachmentUrl: attachment?.url ?? null, attachmentName: attachment?.name ?? null,
+        attachmentMime: attachment?.mimeType ?? null, attachmentSize: attachment?.size ?? null
+      }, { transaction }, ['id', 'ticketId', 'authorId', 'message', 'attachmentUrl', 'attachmentName', 'attachmentMime', 'attachmentSize', 'createdAt']);
+      // A reply reopens a resolved ticket; a customer message restarts the 24-hour response clock.
+      await SupportTicket.update({
+        status: ticket.status === 'resolved' ? 'open' : ticket.status,
+        responseDueAt: isAdmin ? null : new Date(Date.now() + 24 * 60 * 60 * 1000),
+        slaNotifiedAt: null
+      }, { where: { id: ticketId }, transaction });
       return { ticket, message: entry, blocked: false };
     });
   }
 
   updateStatus(id, status) {
-    return sequelize.query(
-      `UPDATE support_tickets
-       SET status = $status, updated_at = now()
-       WHERE id = $id
-       RETURNING id, requester_id AS "requesterId", subject, status,
-                 assigned_to AS "assignedTo", response_due_at AS "responseDueAt",
-                 created_at AS "createdAt", updated_at AS "updatedAt"`,
-      { bind: { id, status }, type: QueryTypes.SELECT }
-    ).then((rows) => rows[0] ?? null);
+    return updateReturning(SupportTicket, { status }, { where: { id } },
+      ['id', 'requesterId', 'subject', 'status', 'assignedTo', 'responseDueAt', 'createdAt', 'updatedAt']).then((rows) => rows[0] ?? null);
   }
 
   async assign(id, assignedTo, actorId) {
     return sequelize.transaction(async (transaction) => {
-      const [ticket] = await sequelize.query('SELECT assigned_to AS "assignedTo" FROM support_tickets WHERE id=$id FOR UPDATE', { bind: { id }, transaction, type: QueryTypes.SELECT });
+      const ticket = await SupportTicket.findOne({ attributes: ['assignedTo'], where: { id }, lock: true, raw: true, transaction });
       if (!ticket) return null;
-      await sequelize.query('UPDATE support_tickets SET assigned_to=$assignedTo, updated_at=now() WHERE id=$id', { bind: { id, assignedTo }, transaction });
-      await sequelize.query(`INSERT INTO support_ticket_events (id,ticket_id,actor_id,event_type,details) VALUES ($eventId,$id,$actorId,$eventType,$details)`, { bind: { eventId: randomUUID(), id, actorId, eventType: assignedTo ? 'assigned' : 'unassigned', details: JSON.stringify({ previousAssigneeId: ticket.assignedTo, assignedTo }) }, transaction });
+      await SupportTicket.update({ assignedTo }, { where: { id }, transaction });
+      await SupportTicketEvent.create({
+        id: randomUUID(), ticketId: id, actorId, eventType: assignedTo ? 'assigned' : 'unassigned',
+        details: { previousAssigneeId: ticket.assignedTo, assignedTo }
+      }, { transaction });
       return this.findTicket(id, transaction);
     });
   }
 
   async recordStatusEvent(id, actorId, previousStatus, status) {
-    await sequelize.query(`INSERT INTO support_ticket_events (id,ticket_id,actor_id,event_type,details) VALUES ($eventId,$id,$actorId,'status_changed',$details)`, { bind: { eventId: randomUUID(), id, actorId, details: JSON.stringify({ previousStatus, status }) } });
+    await SupportTicketEvent.create({ id: randomUUID(), ticketId: id, actorId, eventType: 'status_changed', details: { previousStatus, status } });
   }
 
   async recordSlaEvent(id) {
-    await sequelize.query(`INSERT INTO support_ticket_events (id,ticket_id,event_type,details) VALUES ($eventId,$id,'sla_overdue','{}'::jsonb)`, { bind: { eventId: randomUUID(), id } });
+    await SupportTicketEvent.create({ id: randomUUID(), ticketId: id, eventType: 'sla_overdue', details: {} });
   }
 
   async listEvents(ticketId) {
-    return sequelize.query(`SELECT e.id,e.ticket_id AS "ticketId",e.actor_id AS "actorId",u.name AS "actorName",e.event_type AS "eventType",e.details,e.created_at AS "createdAt" FROM support_ticket_events e LEFT JOIN users u ON u.id=e.actor_id WHERE e.ticket_id=$ticketId ORDER BY e.created_at DESC LIMIT 200`, { bind: { ticketId }, type: QueryTypes.SELECT });
+    return SupportTicketEvent.findAll({
+      attributes: ['id', 'ticketId', 'actorId', [col('actor.name'), 'actorName'], 'eventType', 'details', 'createdAt'],
+      include: [{ model: User, as: 'actor', attributes: [], required: false }],
+      where: { ticketId },
+      order: [['createdAt', 'DESC']],
+      limit: 200,
+      raw: true
+    });
   }
 
   async markRead(ticketId, userId) {
-    await sequelize.query(`INSERT INTO support_ticket_reads(ticket_id,user_id,last_read_at) VALUES($ticketId,$userId,now()) ON CONFLICT(ticket_id,user_id) DO UPDATE SET last_read_at=now()`, { bind: { ticketId, userId } });
-    return sequelize.query(`SELECT last_read_at AS "readAt" FROM support_ticket_reads WHERE ticket_id=$ticketId AND user_id=$userId`, { bind: { ticketId, userId }, type: QueryTypes.SELECT }).then(rows => rows[0]);
+    await SupportTicketRead.bulkCreate([{ ticketId, userId, lastReadAt: fn('now') }], {
+      conflictAttributes: ['ticketId', 'userId'], updateOnDuplicate: ['lastReadAt']
+    });
+    return SupportTicketRead.findOne({ attributes: [['last_read_at', 'readAt']], where: { ticketId, userId }, raw: true });
   }
 
   async listAgents() {
-    return sequelize.query(`SELECT id,name,email FROM users WHERE active=true AND role IN ('admin','support') ORDER BY name`, { type: QueryTypes.SELECT });
+    return User.findAll({ attributes: ['id', 'name', 'email'], where: { active: true, role: ['admin', 'support'] }, order: [['name', 'ASC']], raw: true });
   }
 
+  /** Users who requested at least one ticket. */
   async listRequesters() {
-    return sequelize.query(`SELECT DISTINCT u.id,u.name FROM support_tickets t JOIN users u ON u.id=t.requester_id ORDER BY u.name`, { type: QueryTypes.SELECT });
+    return User.findAll({
+      attributes: ['id', 'name'],
+      include: [{ model: SupportTicket, as: 'requestedTickets', attributes: [], required: true }],
+      group: ['User.id', 'User.name'],
+      order: [['name', 'ASC']],
+      raw: true
+    });
   }
 
   async getLastReadByOther(ticketId, userId) {
-    const rows = await sequelize.query(`SELECT max(last_read_at) AS "readAt" FROM support_ticket_reads WHERE ticket_id=$ticketId AND user_id <> $userId`, { bind: { ticketId, userId }, type: QueryTypes.SELECT });
-    return rows[0]?.readAt ?? null;
+    return (await SupportTicketRead.max('lastReadAt', { where: { ticketId, userId: { [Op.ne]: userId } } })) ?? null;
   }
 
+  /**
+   * Claims up to 100 open tickets past their response deadline that were not notified yet, marking them notified at
+   * `now`. Rows are locked with SKIP LOCKED in one transaction so concurrent workers claim disjoint tickets.
+   */
   async claimOverdue(now) {
-    return sequelize.query(`UPDATE support_tickets SET sla_notified_at=$now WHERE id IN (SELECT id FROM support_tickets WHERE status IN ('open','in_progress') AND response_due_at <= $now AND sla_notified_at IS NULL LIMIT 100 FOR UPDATE SKIP LOCKED) RETURNING id,requester_id AS "requesterId",assigned_to AS "assignedTo",subject`, { bind: { now }, type: QueryTypes.SELECT });
+    return sequelize.transaction(async (transaction) => {
+      const due = await SupportTicket.findAll({
+        attributes: ['id', 'requesterId', 'assignedTo', 'subject'],
+        where: { status: ['open', 'in_progress'], responseDueAt: { [Op.lte]: now }, slaNotifiedAt: null },
+        limit: 100,
+        lock: Transaction.LOCK.UPDATE,
+        skipLocked: true,
+        raw: true,
+        transaction
+      });
+      if (due.length) await SupportTicket.update({ slaNotifiedAt: now }, { where: { id: due.map((ticket) => ticket.id) }, silent: true, transaction });
+      return due;
+    });
   }
 }

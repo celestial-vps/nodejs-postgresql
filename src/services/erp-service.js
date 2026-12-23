@@ -1,8 +1,8 @@
-import { sequelize } from '../config/database.js';
 import { ErpRepository } from '../repositories/erp-repository.js';
 import { AppError } from '../utils/errors.js';
 import { postInventoryLossJournal, postPurchaseJournal } from './accounting-service.js';
 import { inventoryService as defaultInventoryService } from './inventory-service.js';
+import { TransactionManager } from '../repositories/transaction-manager.js';
 
 const repository = new ErpRepository();
 const cents = (amount) => Math.round(Number(amount) * 100);
@@ -14,12 +14,13 @@ const dateBounds = ({ from, to }) => ({
 });
 
 export function createErpService({
-  db = sequelize,
+  db,
   repo = repository,
   accountingPoster = postPurchaseJournal,
   inventoryLossAccountingPoster = postInventoryLossJournal,
   inventory = defaultInventoryService
 } = {}) {
+  const transactionManager = new TransactionManager(db);
   return {
     async listPurchases(query, branchIds = null) {
       const result = await repo.listPurchases(query, branchIds);
@@ -31,7 +32,7 @@ export function createErpService({
     },
 
     async createPurchase(input, actorId = null, branchIds = null) {
-      return db.transaction(async (transaction) => {
+      return transactionManager.run(async (transaction) => {
         const vendor = await repo.findVendor(input.vendorId, transaction);
         if (!vendor || !vendor.active) throw new AppError(400, 'INVALID_VENDOR', 'Vendor does not exist or is inactive');
         const quantities = [...new Set(input.items.map((item) => item.rawMaterialId))];
@@ -101,7 +102,7 @@ export function createErpService({
         await inventoryLossAccountingPoster(loss, transaction);
         return inventoryLossDto(loss);
       };
-      return existingTransaction ? createInTransaction(existingTransaction) : db.transaction(createInTransaction);
+      return existingTransaction ? createInTransaction(existingTransaction) : transactionManager.run(createInTransaction);
     },
 
     async reportSales(range) {

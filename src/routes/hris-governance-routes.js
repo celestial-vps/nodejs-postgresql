@@ -1,7 +1,8 @@
 import { Router } from 'express';
 import { authenticate, authorize } from '../middleware/auth.js';
 import { hrisAccessAudit } from '../middleware/hris-access-audit.js';
-import { validateUuidParam } from '../middleware/validate.js';
+import { validate, validateUuidParam } from '../middleware/validate.js';
+import { requestSchemas } from '../dto/request-schemas.js';
 import { createGovernanceRecord, createTemporaryAccess, decideGovernanceRecord, decideTemporaryAccess,
   getGovernanceAnalytics, getGovernanceAudit, listGovernanceRecords, listTemporaryAccess, getJobCatalog, postJobLevel,
   postJobFamily, postCompetency, putPositionCompetencies, postCompetencyAssessment, getCompetencyGaps, getWorkPatterns,
@@ -9,7 +10,7 @@ import { createGovernanceRecord, createTemporaryAccess, decideGovernanceRecord, 
   decideAttendanceAdjustment, getTeamLeaveBlocks, postTeamLeaveBlock, getCarryoverRules, putCarryoverRule,
   getOrganizationOverview, simulateOrganization, getOrganizationSnapshots, postOrganizationSnapshot,
   decideOrganizationSnapshot, applyOrganizationSnapshot,
-  getCandidateAssessments, getCandidateReferences, postCandidateReference, postCandidateAssessment, getRecruitmentAnalytics, postOfferTemplate,
+  getCandidateAssessments, getCandidateReferences, postCandidateReference, postCandidateAssessment, getRecruitmentAnalytics, postOfferTemplate, getOfferTemplates, getRecruitmentOffers, getPerformanceCalibrations,
   getInternalCandidates, postInternalInterest, getInternalInterests, decideInternalInterest,
   postRecruitmentOffer, decideRecruitmentOffer, getPerformanceCycles, postPerformanceCycle,
   getPerformanceGoals, postPerformanceGoal, patchPerformanceGoal, postPerformanceCalibration, putPerformanceCycleStatus,
@@ -43,21 +44,24 @@ router.post('/organization/snapshots/:id/apply',validateUuidParam,applyOrganizat
 router.get('/recruitment/analytics',getRecruitmentAnalytics);
 router.get('/candidates/:id/assessments',validateUuidParam,getCandidateAssessments);
 router.get('/candidates/:id/references',validateUuidParam,getCandidateReferences);
-router.post('/candidate-references',postCandidateReference);
+router.post('/candidate-references',validate(requestSchemas.hrisCandidateReference),postCandidateReference);
 router.get('/recruitment/openings/:openingId/internal-candidates',validateUuidParam,getInternalCandidates);
 router.get('/recruitment/internal-interests',getInternalInterests);
 router.post('/recruitment/internal-interests/:id/decision',validateUuidParam,decideInternalInterest);
 router.post('/candidate-assessments',postCandidateAssessment);
-router.post('/recruitment/offer-templates',postOfferTemplate);
-router.post('/recruitment/offers',postRecruitmentOffer);
-router.post('/recruitment/offers/:id/decision',validateUuidParam,decideRecruitmentOffer);
+router.get('/recruitment/offer-templates',getOfferTemplates);
+router.post('/recruitment/offer-templates',validate(requestSchemas.hrisOfferTemplate),postOfferTemplate);
+router.get('/recruitment/offers',getRecruitmentOffers);
+router.post('/recruitment/offers',validate(requestSchemas.hrisRecruitmentOffer),postRecruitmentOffer);
+router.post('/recruitment/offers/:id/decision',validateUuidParam,validate(requestSchemas.hrisRecruitmentOfferDecision),decideRecruitmentOffer);
 router.get('/performance/cycles',getPerformanceCycles);
 router.post('/performance/cycles',postPerformanceCycle);
 router.put('/performance/cycles/:id/status',validateUuidParam,putPerformanceCycleStatus);
 router.get('/performance/goals',getPerformanceGoals);
 router.post('/performance/goals',postPerformanceGoal);
 router.patch('/performance/goals/:id',validateUuidParam,patchPerformanceGoal);
-router.post('/performance/calibrations',postPerformanceCalibration);
+router.get('/performance/calibrations',getPerformanceCalibrations);
+router.post('/performance/calibrations',validate(requestSchemas.hrisPerformanceCalibration),postPerformanceCalibration);
 router.post('/surveys',postSurvey);
 router.get('/surveys',getSurveys);
 router.put('/surveys/:id/status',validateUuidParam,putSurveyStatus);
@@ -91,9 +95,9 @@ router.post('/work-calendar',postWorkCalendar);
 router.get('/attendance-adjustments',getAttendanceAdjustments);
 router.post('/attendance-adjustments/:id/decision',validateUuidParam,decideAttendanceAdjustment);
 router.get('/team-leave-blocks',getTeamLeaveBlocks);
-router.post('/team-leave-blocks',postTeamLeaveBlock);
+router.post('/team-leave-blocks',validate(requestSchemas.hrisTeamLeaveBlock),postTeamLeaveBlock);
 router.get('/leave-carryover-rules',getCarryoverRules);
-router.put('/leave-carryover-rules',putCarryoverRule);
+router.put('/leave-carryover-rules',validate(requestSchemas.hrisLeaveCarryoverRule),putCarryoverRule);
 router.post('/records/:id/decision',validateUuidParam,decideGovernanceRecord);
 router.get('/analytics',getGovernanceAnalytics);
 router.get('/audit',getGovernanceAudit);

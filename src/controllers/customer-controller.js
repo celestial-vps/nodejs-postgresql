@@ -3,13 +3,16 @@ import { customerDto } from '../dto/customer-dto.js';
 import { asyncHandler } from '../utils/async-handler.js';
 import { successResponse } from '../utils/api-response.js';
 import { getCustomerRfm } from '../services/customer-analytics-service.js';
+// Routes using this view are admin-only (see customer-routes.js).
+const ADMIN_VIEW = { includeTaxIdentity: true };
 
 export const listCustomers = asyncHandler(async (request, response, next) => {
   try {
     const result = await customerService.list(request.body, request.user);
     response.json({
       ...result,
-      data: result.data.map(customerDto)
+      // Cashiers and salesmen also list customers; only administrators receive tax numbers.
+      data: result.data.map((customer) => customerDto(customer, { includeTaxIdentity: request.user.role === 'admin' }))
     });
   } catch (error) {
     next(error);
@@ -87,7 +90,7 @@ export const getMyLoyaltyHistory = asyncHandler(async (request, response) => {
 export const createCustomer = asyncHandler(async (request, response, next) => {
   try {
     const customer = await customerService.create(request.body);
-    response.status(201).json(successResponse(customerDto(customer)));
+    response.status(201).json(successResponse(customerDto(customer, ADMIN_VIEW)));
   } catch (error) {
     next(error);
   }
@@ -96,7 +99,7 @@ export const createCustomer = asyncHandler(async (request, response, next) => {
 export const updateCustomer = asyncHandler(async (request, response, next) => {
   try {
     const customer = await customerService.update(request.params.id, request.body);
-    response.json(successResponse(customerDto(customer)));
+    response.json(successResponse(customerDto(customer, ADMIN_VIEW)));
   } catch (error) {
     next(error);
   }
@@ -105,7 +108,7 @@ export const updateCustomer = asyncHandler(async (request, response, next) => {
 export const deactivateCustomer = asyncHandler(async (request, response, next) => {
   try {
     const customer = await customerService.deactivate(request.params.id);
-    response.json(successResponse(customerDto(customer)));
+    response.json(successResponse(customerDto(customer, ADMIN_VIEW)));
   } catch (error) {
     next(error);
   }

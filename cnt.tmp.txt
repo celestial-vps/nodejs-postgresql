@@ -1,0 +1,11 @@
+﻿15	142	accounting
+9	122	bank-reconciliation
+2	26	branch-budget
+4	55	branch-daily-close
+2	27	branch-operating-cost
+6	58	branch-sql
+11	109	business-planning
+4	36	crm-campaign
+3	27	customer-analytics
+12	116	customer-engagement
+17	235	customer-privacy

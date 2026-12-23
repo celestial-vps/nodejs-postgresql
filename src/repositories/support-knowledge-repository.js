@@ -1,124 +1,79 @@
-import { QueryTypes } from 'sequelize';
-import { sequelize } from '../config/database.js';
+import { Op, col, fn } from 'sequelize';
+import { SupportKnowledgeArticle, User } from '../config/models.js';
+import { insertReturning, updateReturning } from './model-rows.js';
+
+const summaryAttributes = ['id', 'title', 'summary', 'category', 'tags', 'status', 'authorId', [col('author.name'), 'authorName'],
+  'publishedAt', 'createdAt', 'updatedAt'];
+const writtenAttributes = ['id', 'title', 'summary', 'content', 'category', 'tags', 'status', 'authorId', 'publishedAt', 'createdAt', 'updatedAt'];
+const withAuthor = { model: User, as: 'author', attributes: [], required: false };
 
 export class SupportKnowledgeRepository {
   async list({ isAdmin, search, category, tag, status, limit, offset }) {
-    const filters = [];
-    const bind = { limit, offset };
-    if (!isAdmin) {
-      filters.push("a.status = 'published'");
-    } else if (status && status !== 'all') {
-      filters.push('a.status = $status');
-      bind.status = status;
-    }
+    const where = {};
+    if (!isAdmin) where.status = 'published';
+    else if (status && status !== 'all') where.status = status;
     if (search) {
-      filters.push('(a.title ILIKE $search OR a.summary ILIKE $search OR a.content ILIKE $search)');
-      bind.search = `%${search}%`;
+      const pattern = { [Op.iLike]: `%${search}%` };
+      where[Op.or] = [{ title: pattern }, { summary: pattern }, { content: pattern }];
     }
-    if (category) {
-      filters.push('a.category = $category');
-      bind.category = category;
-    }
-    if (tag) {
-      filters.push('$tag = ANY(a.tags)');
-      bind.tag = tag;
-    }
-    const where = filters.length ? `WHERE ${filters.join(' AND ')}` : '';
-    const [articles, countRows] = await Promise.all([
-      sequelize.query(
-        `SELECT a.id, a.title, a.summary, a.category, a.tags, a.status,
-                a.author_id AS "authorId", u.name AS "authorName",
-                a.published_at AS "publishedAt", a.created_at AS "createdAt",
-                a.updated_at AS "updatedAt"
-         FROM support_knowledge_articles a
-         LEFT JOIN users u ON u.id = a.author_id
-         ${where}
-         ORDER BY COALESCE(a.published_at, a.updated_at) DESC, a.id DESC
-         LIMIT $limit OFFSET $offset`,
-        { bind, type: QueryTypes.SELECT }
-      ),
-      sequelize.query(
-        `SELECT count(*)::int AS total FROM support_knowledge_articles a ${where}`,
-        { bind, type: QueryTypes.SELECT }
-      )
+    if (category) where.category = category;
+    if (tag) where.tags = { [Op.contains]: [tag] };
+    const [articles, total] = await Promise.all([
+      SupportKnowledgeArticle.findAll({
+        attributes: summaryAttributes,
+        include: [withAuthor],
+        where,
+        order: [[fn('COALESCE', col('SupportKnowledgeArticle.published_at'), col('SupportKnowledgeArticle.updated_at')), 'DESC'], ['id', 'DESC']],
+        limit,
+        offset,
+        raw: true
+      }),
+      SupportKnowledgeArticle.count({ where })
     ]);
-    return { data: articles, total: countRows[0]?.total ?? 0 };
+    return { data: articles, total };
   }
 
   async findById(id, { includeDraft = false } = {}) {
-    const [article] = await sequelize.query(
-      `SELECT a.id, a.title, a.summary, a.content, a.category, a.tags, a.status,
-              a.author_id AS "authorId", u.name AS "authorName",
-              a.published_at AS "publishedAt", a.created_at AS "createdAt",
-              a.updated_at AS "updatedAt"
-       FROM support_knowledge_articles a
-       LEFT JOIN users u ON u.id = a.author_id
-       WHERE a.id = $id AND ($includeDraft OR a.status = 'published')`,
-      { bind: { id, includeDraft }, type: QueryTypes.SELECT }
-    );
-    return article ?? null;
+    return SupportKnowledgeArticle.findOne({
+      attributes: [...summaryAttributes.slice(0, 3), 'content', ...summaryAttributes.slice(3)],
+      include: [withAuthor],
+      where: { id, ...(includeDraft ? {} : { status: 'published' }) },
+      raw: true
+    });
   }
 
   listCategories({ isAdmin }) {
-    return sequelize.query(
-      `SELECT DISTINCT category FROM support_knowledge_articles
-       WHERE $isAdmin OR status = 'published'
-       ORDER BY category`,
-      { bind: { isAdmin }, type: QueryTypes.SELECT }
-    ).then((rows) => rows.map((row) => row.category));
+    return SupportKnowledgeArticle.findAll({
+      attributes: ['category'],
+      where: isAdmin ? {} : { status: 'published' },
+      group: ['category'],
+      order: [['category', 'ASC']],
+      raw: true
+    }).then((rows) => rows.map((row) => row.category));
   }
 
   async create({ id, title, summary, content, category, tags, status, authorId }) {
-    const [article] = await sequelize.query(
-      `INSERT INTO support_knowledge_articles
-         (id, title, summary, content, category, tags, status, author_id, published_at)
-       VALUES ($id, $title, $summary, $content, $category, $tags, $status, $authorId,
-               CASE WHEN $status = 'published' THEN now() ELSE NULL END)
-       RETURNING id, title, summary, content, category, tags, status,
-                 author_id AS "authorId", published_at AS "publishedAt",
-                 created_at AS "createdAt", updated_at AS "updatedAt"`,
-      { bind: { id, title, summary, content, category, tags, status, authorId }, type: QueryTypes.SELECT }
-    );
+    const [article] = await insertReturning(SupportKnowledgeArticle, {
+      id, title, summary, content, category, tags, status, authorId,
+      publishedAt: status === 'published' ? fn('now') : null
+    }, {}, writtenAttributes);
     return article;
   }
 
+  /** Updates the given fields; publishing keeps the first publication time, unpublishing clears it. */
   async update(id, values) {
-    const columns = {
-      title: 'title',
-      summary: 'summary',
-      content: 'content',
-      category: 'category',
-      tags: 'tags',
-      status: 'status'
-    };
-    const assignments = [];
-    const bind = { id };
-    for (const [field, column] of Object.entries(columns)) {
-      if (values[field] !== undefined) {
-        assignments.push(`${column} = $${field}`);
-        bind[field] = values[field];
-      }
+    const changes = {};
+    for (const field of ['title', 'summary', 'content', 'category', 'tags', 'status']) {
+      if (values[field] !== undefined) changes[field] = values[field];
     }
     if (values.status !== undefined) {
-      assignments.push("published_at = CASE WHEN $status = 'published' THEN COALESCE(published_at, now()) ELSE NULL END");
+      changes.publishedAt = values.status === 'published' ? fn('COALESCE', col('published_at'), fn('now')) : null;
     }
-    assignments.push('updated_at = now()');
-    const [article] = await sequelize.query(
-      `UPDATE support_knowledge_articles SET ${assignments.join(', ')}
-       WHERE id = $id
-       RETURNING id, title, summary, content, category, tags, status,
-                 author_id AS "authorId", published_at AS "publishedAt",
-                 created_at AS "createdAt", updated_at AS "updatedAt"`,
-      { bind, type: QueryTypes.SELECT }
-    );
+    const [article] = await updateReturning(SupportKnowledgeArticle, changes, { where: { id } }, writtenAttributes);
     return article ?? null;
   }
 
   async delete(id) {
-    const [article] = await sequelize.query(
-      `DELETE FROM support_knowledge_articles WHERE id = $id RETURNING id`,
-      { bind: { id }, type: QueryTypes.SELECT }
-    );
-    return Boolean(article);
+    return (await SupportKnowledgeArticle.destroy({ where: { id } })) > 0;
   }
 }

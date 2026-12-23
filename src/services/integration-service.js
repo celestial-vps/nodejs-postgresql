@@ -1,7 +1,7 @@
 import { createHash, createHmac, randomBytes, randomUUID } from 'node:crypto';
 import { lookup } from 'node:dns/promises';
 import { isIP } from 'node:net';
-import { sequelize } from '../config/database.js';
+import { IntegrationRepository } from '../repositories/integration-repository.js';
 import { AppError } from '../utils/errors.js';
 
 const hash = (value) => createHash('sha256').update(value).digest('hex');
@@ -29,55 +29,53 @@ const safeEndpoint = async (url) => {
   return parsed.toString();
 };
 
+/** A delivery is retried with exponential backoff (capped at 60 minutes) and marked dead after this many attempts. */
+const MAX_ATTEMPTS = 8;
+const repository = new IntegrationRepository();
+const apiKeyDto = (row) => ({
+  id: row.id, name: row.name, keyPrefix: row.keyPrefix, scopes: row.scopes, rateLimitPerMinute: row.rateLimitPerMinute,
+  lastUsedAt: row.lastUsedAt, expiresAt: row.expiresAt, revokedAt: row.revokedAt, createdAt: row.createdAt
+});
+const deliveryDto = (row) => ({
+  id: row.id, endpointId: row.endpointId, endpointName: row.endpoint?.name ?? null, eventName: row.eventName,
+  status: row.status, attempts: row.attempts, responseStatus: row.responseStatus, responseExcerpt: row.responseExcerpt,
+  nextAttemptAt: row.nextAttemptAt, deliveredAt: row.deliveredAt, createdAt: row.createdAt
+});
+
 export const integrationService = {
+  /** The plain key is returned only here; the database keeps its SHA-256. */
   async createApiKey({ name, scopes = [], rateLimitPerMinute = 120, expiresAt = null, createdBy }) {
     const secret = `rk_${randomBytes(32).toString('base64url')}`;
-    const id = randomUUID();
-    await sequelize.query(`INSERT INTO integration_api_keys (id,name,key_prefix,secret_hash,scopes,rate_limit_per_minute,expires_at,created_by)
-      VALUES (:id,:name,:prefix,:hash,:scopes,:rateLimit,:expiresAt,:createdBy)`, {
-      replacements: { id, name, prefix: secret.slice(0, 11), hash: hash(secret), scopes, rateLimit: rateLimitPerMinute, expiresAt, createdBy }
+    const row = await repository.createApiKey({
+      name, keyPrefix: secret.slice(0, 11), secretHash: hash(secret), scopes, rateLimitPerMinute, expiresAt, createdBy
     });
-    return { id, name, key: secret, keyPrefix: secret.slice(0, 11), scopes, rateLimitPerMinute, expiresAt };
+    return { id: row.id, name, key: secret, keyPrefix: secret.slice(0, 11), scopes, rateLimitPerMinute, expiresAt };
   },
   async listApiKeys() {
-    const [rows] = await sequelize.query(`SELECT id,name,key_prefix AS "keyPrefix",scopes,
-      rate_limit_per_minute AS "rateLimitPerMinute",last_used_at AS "lastUsedAt",expires_at AS "expiresAt",
-      revoked_at AS "revokedAt",created_at AS "createdAt" FROM integration_api_keys ORDER BY created_at DESC`);
-    return rows;
+    return (await repository.listApiKeys()).map(apiKeyDto);
   },
   async revokeApiKey(id) {
-    const [, meta] = await sequelize.query('UPDATE integration_api_keys SET revoked_at=now(),updated_at=now() WHERE id=:id AND revoked_at IS NULL', { replacements: { id } });
-    if (!meta?.rowCount) throw new AppError(404, 'API_KEY_NOT_FOUND', 'API key aktif tidak ditemukan');
+    if (!await repository.revokeApiKey(id)) throw new AppError(404, 'API_KEY_NOT_FOUND', 'API key aktif tidak ditemukan');
   },
   async createWebhook({ name, url, secret, events = [], createdBy }) {
-    const id = randomUUID();
     const safeUrl = await safeEndpoint(url);
     const sharedSecret = secret || randomBytes(32).toString('base64url');
-    await sequelize.query(`INSERT INTO integration_webhook_endpoints (id,name,url,secret,events,created_by)
-      VALUES (:id,:name,:url,:secret,:events,:createdBy)`, { replacements: { id, name, url: safeUrl, secret: sharedSecret, events, createdBy } });
-    return { id, name, url: safeUrl, secret: sharedSecret, events, active: true };
+    const row = await repository.createWebhook({ name, url: safeUrl, secret: sharedSecret, events, createdBy });
+    return { id: row.id, name, url: safeUrl, secret: sharedSecret, events, active: true };
   },
-  async listWebhooks() {
-    const [rows] = await sequelize.query(`SELECT id,name,url,events,active,created_at AS "createdAt" FROM integration_webhook_endpoints ORDER BY created_at DESC`);
-    return rows;
+  listWebhooks() {
+    return repository.listWebhooks();
   },
   async updateWebhook(id, changes) {
-    if (changes.url) changes.url = await safeEndpoint(changes.url);
-    const columns = { name: 'name', url: 'url', events: 'events', active: 'active' };
-    const entries = Object.entries(changes).filter(([key]) => columns[key]);
-    if (!entries.length) throw new AppError(400, 'EMPTY_UPDATE', 'Tidak ada perubahan webhook');
-    const assignments = entries.map(([key]) => `${columns[key]}=:${key}`).join(',');
-    const [, meta] = await sequelize.query(`UPDATE integration_webhook_endpoints SET ${assignments},updated_at=now() WHERE id=:id`, { replacements: { ...Object.fromEntries(entries), id } });
-    if (!meta?.rowCount) throw new AppError(404, 'WEBHOOK_NOT_FOUND', 'Webhook tidak ditemukan');
+    const values = Object.fromEntries(['name', 'url', 'events', 'active'].filter((key) => changes[key] !== undefined).map((key) => [key, changes[key]]));
+    if (!Object.keys(values).length) throw new AppError(400, 'EMPTY_UPDATE', 'Tidak ada perubahan webhook');
+    if (values.url) values.url = await safeEndpoint(values.url);
+    if (!await repository.updateWebhook(id, values)) throw new AppError(404, 'WEBHOOK_NOT_FOUND', 'Webhook tidak ditemukan');
   },
   async listDeliveries(limit = 100) {
-    const [rows] = await sequelize.query(`SELECT d.id,d.endpoint_id AS "endpointId",e.name AS "endpointName",d.event_name AS "eventName",
-      d.status,d.attempts,d.response_status AS "responseStatus",d.response_excerpt AS "responseExcerpt",
-      d.next_attempt_at AS "nextAttemptAt",d.delivered_at AS "deliveredAt",d.created_at AS "createdAt"
-      FROM integration_webhook_deliveries d LEFT JOIN integration_webhook_endpoints e ON e.id=d.endpoint_id
-      ORDER BY d.created_at DESC LIMIT :limit`, { replacements: { limit: Math.min(Math.max(Number(limit) || 100, 1), 500) } });
-    return rows;
+    return (await repository.listDeliveries(Math.min(Math.max(Number(limit) || 100, 1), 500))).map(deliveryDto);
   },
+  /** Posts the signed event once and records the outcome; the URL is re-checked against private networks each time. */
   async deliver({ endpoint, eventName, payload, deliveryId = randomUUID(), attempts = 0 }) {
     const body = JSON.stringify({ id: deliveryId, event: eventName, createdAt: new Date().toISOString(), data: payload });
     const signature = createHmac('sha256', endpoint.secret).update(body).digest('hex');
@@ -92,56 +90,46 @@ export const integrationService = {
       if (response.ok) status = 'delivered';
     } catch (error) { excerpt = redactExcerpt(error?.message ?? 'Delivery failed'); }
     const attemptCount = attempts + 1;
-    const exhausted = status !== 'delivered' && attemptCount >= 8;
-    const finalStatus = exhausted ? 'dead' : status;
-    const nextAttemptAt = new Date(Date.now() + Math.min(60, 2 ** attemptCount) * 60_000);
-    await sequelize.query(`UPDATE integration_webhook_deliveries SET status=:status,attempts=:attempts,response_status=:responseStatus,
-      response_excerpt=:excerpt,next_attempt_at=:nextAttemptAt,delivered_at=:deliveredAt,updated_at=now() WHERE id=:id`, {
-      replacements: { id: deliveryId, status: finalStatus, attempts: attemptCount, responseStatus, excerpt, nextAttemptAt, deliveredAt: finalStatus === 'delivered' ? new Date() : null }
+    const finalStatus = status !== 'delivered' && attemptCount >= MAX_ATTEMPTS ? 'dead' : status;
+    await repository.updateDelivery(deliveryId, {
+      status: finalStatus,
+      attempts: attemptCount,
+      responseStatus,
+      responseExcerpt: excerpt,
+      nextAttemptAt: new Date(Date.now() + Math.min(60, 2 ** attemptCount) * 60_000),
+      deliveredAt: finalStatus === 'delivered' ? new Date() : null
     });
     return { id: deliveryId, status: finalStatus, responseStatus, attempts: attemptCount };
   },
   async dispatch(eventName, payload, endpointId = null) {
-    const endpointClause = endpointId ? ' AND id=:endpointId' : '';
-    const [endpoints] = await sequelize.query(`SELECT id,url,secret FROM integration_webhook_endpoints WHERE active=true AND :eventName=ANY(events)${endpointClause}`, { replacements: { eventName, ...(endpointId ? { endpointId } : {}) } });
-    const deliveries = await Promise.all(endpoints.map(async (endpoint) => {
-      const id = randomUUID();
-      await sequelize.query(`INSERT INTO integration_webhook_deliveries (id,endpoint_id,event_name,payload,status,next_attempt_at)
-        VALUES (:id,:endpointId,:eventName,CAST(:payload AS jsonb),'sending',now())`, {
-        replacements: { id, endpointId: endpoint.id, eventName, payload: JSON.stringify(payload) }
-      });
-      return this.deliver({ endpoint, eventName, payload, deliveryId: id }).catch(() => null);
+    const endpoints = await repository.findSubscribedEndpoints(eventName, endpointId);
+    return Promise.all(endpoints.map(async (endpoint) => {
+      const delivery = await repository.createDelivery({ endpointId: endpoint.id, eventName, payload, status: 'sending' });
+      return this.deliver({ endpoint, eventName, payload, deliveryId: delivery.id }).catch(() => null);
     }));
-    return deliveries;
   },
   async retryDelivery(id) {
-    const [rows] = await sequelize.query(`SELECT d.id,d.endpoint_id AS "endpointId",d.event_name AS "eventName",d.payload,d.attempts,d.status,
-      e.url,e.secret,e.active FROM integration_webhook_deliveries d JOIN integration_webhook_endpoints e ON e.id=d.endpoint_id WHERE d.id=:id`, { replacements: { id } });
-    const item = rows[0];
-    if (!item || !item.active || !['failed','dead','pending'].includes(item.status)) throw new AppError(404, 'DELIVERY_NOT_RETRYABLE', 'Pengiriman atau endpoint aktif tidak ditemukan');
-    if (item.attempts >= 8) throw new AppError(409, 'DELIVERY_ATTEMPTS_EXHAUSTED', 'Pengiriman mencapai batas percobaan');
-    await sequelize.query(`UPDATE integration_webhook_deliveries SET status='sending',next_attempt_at=now(),updated_at=now() WHERE id=:id`, { replacements: { id } });
-    return this.deliver({ endpoint: { id: item.endpointId, url: item.url, secret: item.secret }, eventName: item.eventName, payload: item.payload, deliveryId: item.id, attempts: item.attempts });
-  },
-  async retryDueDeliveries(limit = 20) {
-    await sequelize.query(`UPDATE integration_webhook_deliveries SET status='failed',next_attempt_at=now()
-      WHERE status='sending' AND updated_at<now()-interval '2 minutes' AND attempts<8`);
-    const [rows] = await sequelize.query(`WITH due AS (
-        SELECT d.id FROM integration_webhook_deliveries d
-        JOIN integration_webhook_endpoints e ON e.id=d.endpoint_id AND e.active=true
-        WHERE d.status IN ('pending','failed') AND d.attempts<8 AND d.next_attempt_at<=now()
-        ORDER BY d.next_attempt_at,d.created_at LIMIT :limit FOR UPDATE OF d SKIP LOCKED
-      ) UPDATE integration_webhook_deliveries d SET status='sending',updated_at=now()
-        FROM due WHERE d.id=due.id
-        RETURNING d.id,d.endpoint_id AS "endpointId",d.event_name AS "eventName",d.payload,d.attempts`, {
-      replacements: { limit: Math.min(Math.max(Number(limit) || 20, 1), 100) }
-    });
-    for (const item of rows) {
-      const [endpoints] = await sequelize.query(`SELECT id,url,secret FROM integration_webhook_endpoints WHERE id=:id AND active=true`, { replacements: { id: item.endpointId } });
-      if (!endpoints[0]) continue;
-      await this.deliver({ endpoint: endpoints[0], eventName: item.eventName, payload: item.payload, deliveryId: item.id, attempts: item.attempts });
+    const item = await repository.findDeliveryWithEndpoint(id);
+    if (!item || !item.endpoint.active || !['failed', 'dead', 'pending'].includes(item.status)) {
+      throw new AppError(404, 'DELIVERY_NOT_RETRYABLE', 'Pengiriman atau endpoint aktif tidak ditemukan');
     }
-    await sequelize.query(`UPDATE integration_webhook_deliveries SET status='dead' WHERE status IN ('pending','failed') AND attempts>=8`);
+    if (item.attempts >= MAX_ATTEMPTS) throw new AppError(409, 'DELIVERY_ATTEMPTS_EXHAUSTED', 'Pengiriman mencapai batas percobaan');
+    await repository.updateDelivery(id, { status: 'sending', nextAttemptAt: new Date() });
+    return this.deliver({
+      endpoint: { id: item.endpointId, url: item.endpoint.url, secret: item.endpoint.secret },
+      eventName: item.eventName, payload: item.payload, deliveryId: item.id, attempts: item.attempts
+    });
+  },
+  /** Cron entry point: retries due deliveries and returns how many were claimed. */
+  async retryDueDeliveries(limit = 20) {
+    await repository.releaseStaleSending(MAX_ATTEMPTS);
+    const rows = await repository.claimDueDeliveries(Math.min(Math.max(Number(limit) || 20, 1), 100), MAX_ATTEMPTS);
+    for (const item of rows) {
+      const endpoint = await repository.findActiveEndpoint(item.endpointId);
+      if (!endpoint) continue;
+      await this.deliver({ endpoint, eventName: item.eventName, payload: item.payload, deliveryId: item.id, attempts: item.attempts });
+    }
+    await repository.markExhaustedDead(MAX_ATTEMPTS);
     return rows.length;
   }
 };

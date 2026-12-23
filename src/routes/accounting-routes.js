@@ -23,6 +23,7 @@ import {
   forecastCashFlow,
   getCloseChecklist,
   getPosSettings,
+  getPayablesAging,
   getReceivablesAging,
   getSettings,
   listAccounts,
@@ -34,6 +35,7 @@ import {
   listPeriods,
   postAssetDepreciation,
   postJournalDraft,
+  reverseJournal,
   processDueRecurringJournals,
   listRecurringJournals,
   reopenPeriod,
@@ -43,11 +45,14 @@ import {
   revalueForeignCurrency,
   saveFxRate,
   settleOpenItem,
+  listTaxWithholdings,
+  setWithholdingCertificate,
   simulateFinancialScenario,
   updateAccount,
   updateRecurringJournal,
   updateSettings
 } from '../controllers/accounting-controller.js';
+import { createVatInputInvoice, getVatReturn, listVatInputInvoices, voidVatInputInvoice } from '../controllers/vat-return-controller.js';
 import { attachBranchScope, authenticate, authorize } from '../middleware/auth.js';
 import { validate, validateQuery, validateUuidParam } from '../middleware/validate.js';
 import { requestSchemas } from '../dto/request-schemas.js';
@@ -72,6 +77,7 @@ router.post('/accounts', validate(requestSchemas.accountingAccountCreate), creat
 router.patch('/accounts/:id', validateUuidParam, validate(requestSchemas.accountingAccountUpdate), updateAccount);
 router.get('/journals', attachBranchScope, validateQuery(requestSchemas.accountingRange), listJournals);
 router.post('/journals', attachBranchScope, validate(requestSchemas.accountingJournalCreate), createJournal);
+router.post('/journals/:id/reverse', attachBranchScope, validateUuidParam, validate(requestSchemas.accountingJournalReverse), reverseJournal);
 router.get('/journal-drafts', attachBranchScope, listUnpostedJournalDrafts);
 router.post('/journal-drafts', attachBranchScope, validate(requestSchemas.accountingJournalCreate), createJournalDraft);
 router.post('/journal-drafts/:id/post', attachBranchScope, validateUuidParam, postJournalDraft);
@@ -84,10 +90,17 @@ router.post('/cash-transactions', attachBranchScope, validate(requestSchemas.acc
 router.post('/expenses', attachBranchScope, validate(requestSchemas.accountingExpense), createExpense);
 router.get('/parties/:kind', validate(requestSchemas.accountingPartyKind, 'params'), listParties);
 router.get('/open-items/:kind', validate(requestSchemas.accountingOpenItemKind, 'params'), listOpenItems);
+router.get('/payables/aging', validateQuery(requestSchemas.accountingPayableAging), getPayablesAging);
 router.get('/receivables/aging', validateQuery(requestSchemas.accountingReceivableAging), getReceivablesAging);
 router.post('/open-items/:id/follow-ups', validateUuidParam, validate(requestSchemas.accountingReceivableFollowUp), recordReceivableFollowUp);
 router.post('/receivables', validate(requestSchemas.accountingOpenItemCreate), createReceivable);
 router.post('/open-items/:id/payments', validateUuidParam, validate(requestSchemas.accountingOpenItemPayment), settleOpenItem);
+router.get('/tax-withholdings', validateQuery(requestSchemas.accountingTaxWithholdingList), listTaxWithholdings);
+router.get('/vat/returns', validateQuery(requestSchemas.vatPeriodQuery), getVatReturn);
+router.get('/vat/input-invoices', validateQuery(requestSchemas.vatPeriodQuery), listVatInputInvoices);
+router.post('/vat/input-invoices', validate(requestSchemas.vatInputInvoiceCreate), createVatInputInvoice);
+router.patch('/vat/input-invoices/:id/void', validateUuidParam, validate(requestSchemas.vatInputInvoiceVoid), voidVatInputInvoice);
+router.patch('/tax-withholdings/:id/certificate', validateUuidParam, validate(requestSchemas.accountingTaxWithholdingCertificate), setWithholdingCertificate);
 router.get('/assets', listAssets);
 router.post('/assets/:id/acquisitions', validateUuidParam, validate(requestSchemas.accountingAssetAcquisition), capitalizeAsset);
 router.put('/assets/:id/depreciation-schedule', validateUuidParam, validate(requestSchemas.accountingAssetSchedule), configureAsset);

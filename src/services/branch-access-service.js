@@ -1,52 +1,36 @@
-import { InventoryWarehouse, Sale, StoreBranch, UserBranchAccess } from '../config/models.js';
 import { AppError } from '../utils/errors.js';
-import { Op } from 'sequelize';
+import { BranchAccessDataRepository } from '../repositories/branch-access-data-repository.js';
+const dataRepository = new BranchAccessDataRepository();
 
 export function createBranchAccessService({
-  warehouseModel = InventoryWarehouse,
-  branchModel = StoreBranch,
-  assignmentModel = UserBranchAccess,
-  saleModel = Sale
+  warehouseModel = BranchAccessDataRepository.models.InventoryWarehouse,
+  branchModel = BranchAccessDataRepository.models.StoreBranch,
+  assignmentModel = BranchAccessDataRepository.models.UserBranchAccess,
+  saleModel = BranchAccessDataRepository.models.Sale
 } = {}) {
   return {
     async listUserBranchIds(user) {
-      const assignments = await assignmentModel.findAll({
-        where: { userId: user.id },
-        attributes: ['branchId']
-      });
+      const assignments = await dataRepository.listUserBranchIdsUserBranchAccessFindAll(assignmentModel, user);
       const branchIds = assignments.map((assignment) => assignment.branchId);
       if (!branchIds.length) return user.role === 'admin' ? null : [];
-      const activeBranches = await branchModel.findAll({
-        where: { id: { [Op.in]: branchIds }, active: true },
-        attributes: ['id']
-      });
+      const activeBranches = await dataRepository.listUserBranchIdsStoreBranchFindAll(branchModel, branchIds);
       return activeBranches.map((branch) => branch.id);
     },
 
     async assertUserCanAccessWarehouse(user, warehouseId, options = {}) {
       if (user.role === 'admin') {
-        const assignment = await assignmentModel.findOne({
-          where: { userId: user.id },
-          ...options
-        });
+        const assignment = await dataRepository.assertUserCanAccessWarehouseUserBranchAccessFindOne(assignmentModel, user, options);
         if (!assignment) return;
       }
       if (!warehouseId) {
         throw new AppError(400, 'WAREHOUSE_REQUIRED', 'Pilih gudang untuk operasi cabang');
       }
 
-      const warehouse = await warehouseModel.findByPk(warehouseId, {
-        attributes: ['id', 'branchId', 'active'],
-        include: [{ model: branchModel, as: 'branch', attributes: ['id', 'active'] }],
-        ...options
-      });
+      const warehouse = await dataRepository.assertUserCanAccessWarehouseInventoryWarehouseFindByPk(warehouseModel, warehouseId, branchModel, options);
       if (!warehouse?.active || !warehouse.branch?.active) {
         throw new AppError(404, 'WAREHOUSE_NOT_FOUND', 'Gudang aktif tidak ditemukan');
       }
-      const assignment = await assignmentModel.findOne({
-        where: { userId: user.id, branchId: warehouse.branchId },
-        ...options
-      });
+      const assignment = await dataRepository.assertUserCanAccessWarehouseUserBranchAccessFindOne2(assignmentModel, user, warehouse, options);
       if (!assignment) {
         throw new AppError(403, 'BRANCH_ACCESS_DENIED', 'Akun tidak memiliki akses ke cabang gudang ini');
       }
@@ -54,16 +38,10 @@ export function createBranchAccessService({
 
     async assertUserCanAccessSale(user, saleId, options = {}) {
       if (user.role === 'admin') {
-        const assignment = await assignmentModel.findOne({
-          where: { userId: user.id },
-          ...options
-        });
+        const assignment = await dataRepository.assertUserCanAccessSaleUserBranchAccessFindOne(assignmentModel, user, options);
         if (!assignment) return;
       }
-      const sale = await saleModel.findByPk(saleId, {
-        attributes: ['id', 'warehouseId'],
-        ...options
-      });
+      const sale = await dataRepository.assertUserCanAccessSaleSaleFindByPk(saleModel, saleId, options);
       if (!sale) throw new AppError(404, 'SALE_NOT_FOUND', 'Transaksi tidak ditemukan');
       await this.assertUserCanAccessWarehouse(user, sale.warehouseId, options);
     }

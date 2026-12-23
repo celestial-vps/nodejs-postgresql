@@ -1,27 +1,14 @@
-import { Op, QueryTypes } from 'sequelize';
 import { randomUUID } from 'node:crypto';
-import { sequelize } from '../config/database.js';
-import {
-  AccountingAccount,
-  AccountingAssetDepreciation,
-  AccountingAssetSchedule,
-  AccountingJournal,
-  AccountingJournalLine,
-  AccountingOpenItem,
-  AccountingOpenItemPayment,
-  AccountingReceivableFollowUp,
-  AccountingPeriod,
-  AccountingPeriodEvent,
-  AccountingSetting,
-  Customer,
-  Equipment,
-  Product,
-  RawMaterial,
-  Vendor
-} from '../config/models.js';
 import { AppError } from '../utils/errors.js';
+import { computePph23, PPH23_CATEGORIES, taxPeriodOf } from '../utils/pph23.js';
+import { TaxWithholdingRepository } from '../repositories/tax-withholding-repository.js';
 import { assertCustomerCreditAvailable } from './customer-credit-service.js';
 import { storeOperationsService } from './store-operations-service.js';
+import { AccountingRepository } from '../repositories/accounting-repository.js';
+import { TransactionManager } from '../repositories/transaction-manager.js';
+import { AccountingDataRepository } from '../repositories/accounting-data-repository.js';
+import { records } from '../repositories/record-repository.js';
+const dataRepository = new AccountingDataRepository();
 
 const DEFAULT_MAPPINGS = {
   salesRevenue: '4000',
@@ -39,6 +26,7 @@ const DEFAULT_MAPPINGS = {
   giftCardsLiability: '2200',
   customerStoreCreditLiability: '2210',
   staffTipsLiability: '2220',
+  pph23Payable: '2130',
   taxRate: '0',
   paymentMethods: { cash: '1000', bank_transfer: '1010', card: '1010', qris: '1010', edc: '1010' }
 };
@@ -46,7 +34,10 @@ const DEFAULT_MAPPINGS = {
 const toCents = (amount) => Math.round(Number(amount) * 100);
 const fromCents = (amount) => (amount / 100).toFixed(2);
 const amountForQuantity = (unitCost, quantity) => Math.round(toCents(unitCost) * Number(quantity));
-const rangeWhere = (from, to) => ({ [Op.gte]: from, [Op.lte]: to });
+const rangeWhere = (from, to) => (dataRepository.rangeWhereCondition(from, to));
+const JOURNAL_REVERSAL_SOURCE = 'journal_reversal';
+/** Journals entered by people; null is a journal posted directly through POST /accounting/journals. */
+const REVERSIBLE_JOURNAL_SOURCES = new Set([null, 'manual', 'recurring_journal']);
 const monthStart = (date) => `${date.slice(0, 7)}-01`;
 
 function nextMonth(date) {
@@ -141,12 +132,14 @@ function mapOpenItem(item, asOf = new Date().toISOString().slice(0, 10)) {
 }
 
 export function createAccountingService({
-  db = sequelize,
+  db,
   storeOperations = storeOperationsService,
-  cashFlowModels = { AccountingAccount, AccountingOpenItem, AccountingSetting }
+  cashFlowModels = AccountingDataRepository.cashFlowModelsDefaults,
+  taxWithholdings = new TaxWithholdingRepository()
 } = {}) {
+  const sqlRepository = new AccountingRepository(db);
   async function getMappings(transaction) {
-    const row = await cashFlowModels.AccountingSetting.findByPk('default', { transaction });
+    const row = await dataRepository.getMappingsAccountingSettingFindByPk(cashFlowModels, transaction);
     return {
       ...DEFAULT_MAPPINGS,
       ...(row?.mappings ?? {}),
@@ -159,15 +152,7 @@ export function createAccountingService({
   }
 
   async function ensureOpenPeriod(entryDate, transaction) {
-    const closed = await AccountingPeriod.findOne({
-      where: {
-        status: 'closed',
-        startDate: { [Op.lte]: entryDate },
-        endDate: { [Op.gte]: entryDate }
-      },
-      transaction,
-      ...(transaction ? { lock: transaction.LOCK.UPDATE } : {})
-    });
+    const closed = await dataRepository.ensureOpenPeriodAccountingPeriodFindOne(entryDate, transaction);
     if (closed) {
       throw new AppError(409, 'ACCOUNTING_PERIOD_CLOSED', 'Tanggal jurnal berada pada periode yang sudah ditutup');
     }
@@ -186,17 +171,7 @@ export function createAccountingService({
 
   async function inferJournalBranchId(sourceType, sourceId, transaction) {
     if (!sourceType || !sourceId) return null;
-    const sourceQueries = {
-      pos_sale: `SELECT w.branch_id AS "branchId" FROM sales s JOIN inventory_warehouses w ON w.id = s.warehouse_id WHERE s.id = :sourceId`,
-      pos_sale_return: `SELECT w.branch_id AS "branchId" FROM sale_returns r JOIN sales s ON s.id = r.sale_id JOIN inventory_warehouses w ON w.id = s.warehouse_id WHERE r.id = :sourceId`,
-      po_receipt: `SELECT w.branch_id AS "branchId" FROM purchase_order_receipts r JOIN purchase_orders po ON po.id = r.purchase_order_id JOIN inventory_warehouses w ON w.id = po.warehouse_id WHERE r.id = :sourceId`,
-      inventory_loss: `SELECT w.branch_id AS "branchId" FROM inventory_losses x JOIN inventory_locations l ON l.id = x.location_id JOIN inventory_warehouses w ON w.id = l.warehouse_id WHERE x.id = :sourceId`,
-      fixed_asset_acquisition: `SELECT branch_id AS "branchId" FROM equipment WHERE id = :sourceId`,
-      asset_depreciation: `SELECT e.branch_id AS "branchId" FROM accounting_asset_depreciations d JOIN accounting_asset_schedules s ON s.id = d.schedule_id JOIN equipment e ON e.id = s.equipment_id WHERE d.id = :sourceId`
-    };
-    const query = sourceQueries[sourceType];
-    if (!query) return null;
-    const [row] = await db.query(query, { replacements: { sourceId }, type: QueryTypes.SELECT, transaction });
+    const row = await sqlRepository.findJournalSourceBranch(sourceType, sourceId, transaction);
     return row?.branchId ?? null;
   }
 
@@ -217,12 +192,7 @@ export function createAccountingService({
     const normalizedCurrency = String(currencyCode ?? functionalCurrency).toUpperCase();
     let resolvedRate = exchangeRate;
     if (normalizedCurrency !== functionalCurrency && resolvedRate === undefined) {
-      const [rateRow] = await db.query(
-        `SELECT functional_units_per_unit AS rate FROM accounting_fx_rates
-         WHERE currency_code = :currencyCode AND effective_date <= :entryDate
-         ORDER BY effective_date DESC LIMIT 1`,
-        { replacements: { currencyCode: normalizedCurrency, entryDate }, type: QueryTypes.SELECT, transaction }
-      );
+      const [rateRow] = await sqlRepository.statementAccountingFxRates({ currencyCode: normalizedCurrency, entryDate }, transaction);
       if (!rateRow) {
         throw new AppError(409, 'FX_RATE_MISSING', `Kurs ${normalizedCurrency} belum tersedia pada atau sebelum ${entryDate}`);
       }
@@ -234,10 +204,7 @@ export function createAccountingService({
       throw new AppError(400, 'INVALID_EXCHANGE_RATE', 'Mata uang atau kurs jurnal tidak valid');
     }
     const accountIds = [...new Set(lines.map((line) => line.accountId))];
-    const accounts = await AccountingAccount.findAll({
-      where: { id: { [Op.in]: accountIds }, active: true },
-      transaction
-    });
+    const accounts = await dataRepository.createEntryAccountingAccountFindAll(accountIds, transaction);
     if (accounts.length !== accountIds.length) {
       throw new AppError(400, 'INVALID_ACCOUNT', 'Satu atau lebih akun tidak ditemukan atau tidak aktif');
     }
@@ -265,64 +232,25 @@ export function createAccountingService({
       throw new AppError(400, 'UNBALANCED_JOURNAL', 'Total debit dan kredit jurnal harus sama');
     }
 
-    const journal = await AccountingJournal.create({
-      entryDate,
-      description,
-      sourceType,
-      sourceId,
-      branchId: journalBranchId,
-      currencyCode: normalizedCurrency,
-      exchangeRate: rate.toFixed(8),
-      createdBy
-    }, { transaction });
-    await AccountingJournalLine.bulkCreate(lines.map((line) => ({
-      journalId: journal.id,
-      accountId: line.accountId,
-      description: line.description ?? null,
-      debit: fromCents(line.baseDebit === undefined
-        ? Math.round(toCents(line.debit) * rate)
-        : toCents(line.baseDebit)),
-      credit: fromCents(line.baseCredit === undefined
-        ? Math.round(toCents(line.credit) * rate)
-        : toCents(line.baseCredit)),
-      currencyDebit: fromCents(toCents(line.debit)),
-      currencyCredit: fromCents(toCents(line.credit)),
-      revaluationCurrency: line.revaluationCurrency ?? null
-    })), { transaction });
+    const journal = await dataRepository.createEntryAccountingJournalCreate(entryDate, description, sourceType, sourceId, journalBranchId, normalizedCurrency, rate, createdBy, transaction);
+    await dataRepository.createEntryAccountingJournalLineBulkCreate(lines, journal, fromCents, toCents, rate, transaction);
     return journal.id;
   }
 
   async function findActiveAccountByCode(code, transaction) {
-    const account = await AccountingAccount.findOne({ where: { code, active: true }, transaction });
+    const account = await dataRepository.findActiveAccountByCodeAccountingAccountFindOne(code, transaction);
     if (!account) throw new AppError(500, 'ACCOUNTING_CONFIGURATION_ERROR', `Akun ${code} tidak tersedia atau tidak aktif`);
     return account;
   }
 
   async function findJournal(id, transaction) {
-    const entry = await AccountingJournal.findByPk(id, {
-      transaction,
-      include: [{
-        model: AccountingJournalLine,
-        as: 'lines',
-        include: [{ model: AccountingAccount, as: 'account' }]
-      }]
-    });
+    const entry = await dataRepository.findJournalAccountingJournalFindByPk(id, transaction);
     return mapEntry(entry);
   }
 
   async function reportEntries({ from, to, cumulative = false }) {
-    const where = cumulative
-      ? { entryDate: { [Op.lte]: to } }
-      : { entryDate: rangeWhere(from, to) };
-    return AccountingJournal.findAll({
-      where,
-      include: [{
-        model: AccountingJournalLine,
-        as: 'lines',
-        include: [{ model: AccountingAccount, as: 'account' }]
-      }],
-      order: [['entryDate', 'ASC'], ['createdAt', 'ASC']]
-    });
+    const where = dataRepository.reportEntriesCondition(cumulative, to, rangeWhere, from);
+    return dataRepository.reportEntriesAccountingJournalFindAll(where);
   }
 
   function summarize(entries) {
@@ -355,23 +283,20 @@ export function createAccountingService({
 
   const accountingService = {
     async listAccounts() {
-      return AccountingAccount.findAll({ order: [['code', 'ASC']] });
+      return dataRepository.listAccountsAccountingAccountFindAll();
     },
 
     async createAccount(input) {
-      return AccountingAccount.create(input);
+      return dataRepository.createAccountAccountingAccountCreate(input);
     },
 
     async updateAccount(id, input) {
-      return db.transaction(async (transaction) => {
-        const account = await AccountingAccount.findByPk(id, {
-          transaction,
-          lock: transaction.LOCK.UPDATE
-        });
+      return new TransactionManager(db).run(async (transaction) => {
+        const account = await dataRepository.updateAccountAccountingAccountFindByPk(id, transaction);
         if (!account) throw new AppError(404, 'ACCOUNT_NOT_FOUND', 'Akun tidak ditemukan');
         if (input.active === false && account.active) {
           const [lineCount, mappings] = await Promise.all([
-            AccountingJournalLine.count({ where: { accountId: id }, transaction }),
+            dataRepository.updateAccountAccountingJournalLineCount(id, transaction),
             getMappings(transaction)
           ]);
           const codes = Object.entries(mappings).flatMap(([key, value]) =>
@@ -381,66 +306,100 @@ export function createAccountingService({
             throw new AppError(409, 'ACCOUNT_IN_USE', 'Akun yang sudah dipakai jurnal atau pemetaan tidak dapat dinonaktifkan');
           }
         }
-        await account.update(input, { transaction });
+        await records.update(account, input, { transaction });
         return account;
       });
     },
 
     async listJournals({ from, to }, branchIds = null) {
       if (Array.isArray(branchIds) && !branchIds.length) return [];
-      const entries = await AccountingJournal.findAll({
-        where: {
-          entryDate: rangeWhere(from, to),
-          ...(Array.isArray(branchIds) ? { branchId: { [Op.in]: branchIds } } : {})
-        },
-        include: [{
-          model: AccountingJournalLine,
-          as: 'lines',
-          include: [{ model: AccountingAccount, as: 'account' }]
-        }],
-        order: [['entryDate', 'DESC'], ['createdAt', 'DESC']]
+      const entries = await dataRepository.listJournalsAccountingJournalFindAll(rangeWhere, from, to, branchIds);
+      const mapped = entries.map(mapEntry);
+      if (!mapped.length) return mapped;
+      // A reversal may fall outside the requested range, so look it up by the reversed journal id.
+      const reversals = await dataRepository.listJournalsAccountingJournalFindAll2(JOURNAL_REVERSAL_SOURCE, mapped);
+      const reversalBySource = new Map(reversals.map((row) => [row.sourceId, row]));
+      return mapped.map((entry) => {
+        const reversal = reversalBySource.get(entry.id);
+        return {
+          ...entry,
+          reversible: entry.sourceType !== JOURNAL_REVERSAL_SOURCE && REVERSIBLE_JOURNAL_SOURCES.has(entry.sourceType ?? null),
+          reversedByJournalId: reversal?.id ?? null,
+          reversedOn: reversal?.entryDate ?? null
+        };
       });
-      return entries.map(mapEntry);
     },
 
     async createJournal(input, userId, branchIds = null) {
       const branchId = resolveJournalBranchId(input.branchId, branchIds);
-      return db.transaction(async (transaction) => {
+      return new TransactionManager(db).run(async (transaction) => {
         const id = await createEntry({ ...input, branchId, createdBy: userId }, transaction);
-        const entry = await AccountingJournal.findByPk(id, {
-          transaction,
-          include: [{
-            model: AccountingJournalLine,
-            as: 'lines',
-            include: [{ model: AccountingAccount, as: 'account' }]
-          }]
-        });
+        const entry = await dataRepository.createJournalAccountingJournalFindByPk(id, transaction);
         return mapEntry(entry);
+      });
+    },
+
+    /**
+     * Posts a journal that mirrors a manual journal (debit and credit swapped) so its effect nets to zero.
+     * Journals created by other modules (POS, payroll, assets, ...) are reversed through those modules,
+     * otherwise their subledgers would no longer match the ledger.
+     */
+    async reverseJournal(id, { entryDate, reason }, userId, branchIds = null) {
+      return new TransactionManager(db).run(async (transaction) => {
+        const original = await dataRepository.reverseJournalAccountingJournalFindByPk2(id, transaction);
+        if (!original || (Array.isArray(branchIds) && original.branchId &&
+            !branchIds.some((branchId) => String(branchId).toLowerCase() === String(original.branchId).toLowerCase()))) {
+          throw new AppError(404, 'JOURNAL_NOT_FOUND', 'Jurnal tidak ditemukan');
+        }
+        if (Array.isArray(branchIds) && !original.branchId) {
+          throw new AppError(403, 'BRANCH_ACCESS_DENIED', 'Jurnal tanpa cabang hanya dapat dibalik oleh akun dengan akses semua cabang');
+        }
+        if (original.sourceType === JOURNAL_REVERSAL_SOURCE) {
+          throw new AppError(409, 'JOURNAL_IS_REVERSAL', 'Jurnal pembalik tidak dapat dibalik lagi; buat jurnal baru bila perlu');
+        }
+        if (!REVERSIBLE_JOURNAL_SOURCES.has(original.sourceType ?? null)) {
+          throw new AppError(409, 'JOURNAL_NOT_REVERSIBLE', 'Jurnal otomatis harus dibatalkan melalui modul asalnya agar data pendukungnya tetap sesuai');
+        }
+        if (entryDate < original.entryDate) {
+          throw new AppError(400, 'REVERSAL_DATE_BEFORE_ORIGINAL', 'Tanggal jurnal pembalik tidak boleh sebelum tanggal jurnal asal');
+        }
+        const existing = await dataRepository.reverseJournalAccountingJournalFindOne(JOURNAL_REVERSAL_SOURCE, original, transaction);
+        if (existing) throw new AppError(409, 'JOURNAL_ALREADY_REVERSED', 'Jurnal ini sudah dibalik');
+
+        const lines = (original.lines ?? []).map((line) => {
+          const currencyDebit = toCents(line.currencyDebit ?? line.debit);
+          const currencyCredit = toCents(line.currencyCredit ?? line.credit);
+          // Revaluation lines carry only a functional-currency amount; mirror that amount directly.
+          if (currencyDebit === 0 && currencyCredit === 0) {
+            return { accountId: line.accountId, description: line.description, debit: '0.00', credit: '0.00',
+              baseDebit: line.credit, baseCredit: line.debit, revaluationCurrency: line.revaluationCurrency };
+          }
+          return { accountId: line.accountId, description: line.description,
+            debit: fromCents(currencyCredit), credit: fromCents(currencyDebit), revaluationCurrency: line.revaluationCurrency };
+        });
+        const description = `Pembalik: ${original.description} | Alasan: ${reason}`.slice(0, 500);
+        let reversalId;
+        try {
+          reversalId = await createEntry({
+            entryDate, description, sourceType: JOURNAL_REVERSAL_SOURCE, sourceId: original.id,
+            branchId: original.branchId, createdBy: userId,
+            currencyCode: original.currencyCode, exchangeRate: Number(original.exchangeRate), lines
+          }, transaction);
+        } catch (error) {
+          if (error?.name === 'SequelizeUniqueConstraintError') {
+            throw new AppError(409, 'JOURNAL_ALREADY_REVERSED', 'Jurnal ini sudah dibalik');
+          }
+          throw error;
+        }
+        return mapEntry(await findJournal(reversalId, transaction));
       });
     },
 
     async listUnpostedJournalDrafts(branchIds = null) {
       if (Array.isArray(branchIds) && !branchIds.length) return [];
-      const branchClause = Array.isArray(branchIds) ? 'AND d.branch_id IN (:branchIds)' : '';
-      const drafts = await db.query(
-        `SELECT d.id, d.branch_id AS "branchId", d.entry_date AS "entryDate", d.description,
-                d.currency_code AS "currencyCode", d.exchange_rate AS "exchangeRate",
-                d.created_by AS "createdBy", d.created_at AS "createdAt"
-         FROM accounting_journal_drafts d
-         WHERE d.status = 'draft' ${branchClause}
-         ORDER BY d.entry_date DESC, d.created_at DESC`,
-        { replacements: Array.isArray(branchIds) ? { branchIds } : {}, type: QueryTypes.SELECT }
-      );
+      const drafts = await sqlRepository.listUnpostedJournalDrafts2({ branchIds });
       if (!drafts.length) return [];
-      const lines = await db.query(
-        `SELECT l.draft_id AS "draftId", l.id, l.account_id AS "accountId", a.code AS "accountCode",
-                a.name AS "accountName", l.description, l.debit, l.credit
-         FROM accounting_journal_draft_lines l
-         JOIN accounting_accounts a ON a.id = l.account_id
-         WHERE l.draft_id IN (:draftIds)
-         ORDER BY l.position`,
-        { replacements: { draftIds: drafts.map((draft) => draft.id) }, type: QueryTypes.SELECT }
-      );
+      const lines = await sqlRepository.listUnpostedJournalDrafts({ draftIds: drafts.map((draft) => draft.id) });
       const linesByDraft = new Map();
       for (const line of lines) {
         const group = linesByDraft.get(line.draftId) ?? [];
@@ -458,34 +417,21 @@ export function createAccountingService({
         (toCents(line.debit) > 0) === (toCents(line.credit) > 0))) {
         throw new AppError(400, 'UNBALANCED_JOURNAL', 'Draft jurnal harus memiliki baris debit/kredit yang seimbang');
       }
-      return db.transaction(async (transaction) => {
+      return new TransactionManager(db).run(async (transaction) => {
         const accountIds = [...new Set(input.lines.map((line) => line.accountId))];
-        const accounts = await AccountingAccount.findAll({
-          where: { id: { [Op.in]: accountIds }, active: true }, transaction
-        });
+        const accounts = await dataRepository.createJournalDraftAccountingAccountFindAll(accountIds, transaction);
         if (accounts.length !== accountIds.length) {
           throw new AppError(400, 'INVALID_ACCOUNT', 'Satu atau lebih akun tidak ditemukan atau tidak aktif');
         }
-        const [draft] = await db.query(
-          `INSERT INTO accounting_journal_drafts
-            (branch_id, entry_date, description, currency_code, exchange_rate, created_by)
-           VALUES (:branchId, :entryDate, :description, :currencyCode, :exchangeRate, :createdBy)
-           RETURNING id`,
-          { replacements: {
+        const [draft] = await sqlRepository.statementInsertAccountingJournalDrafts({
             branchId, entryDate: input.entryDate, description: input.description,
             currencyCode: String(input.currencyCode ?? 'IDR').toUpperCase(),
             exchangeRate: input.exchangeRate ?? null, createdBy: userId
-          }, type: QueryTypes.SELECT, transaction }
-        );
-        await db.query(
-          `INSERT INTO accounting_journal_draft_lines(draft_id, account_id, description, debit, credit, position)
-           SELECT :draftId, line.account_id, line.description, line.debit, line.credit, line.position
-           FROM jsonb_to_recordset(CAST(:lines AS jsonb)) AS line(account_id uuid, description text, debit numeric, credit numeric, position integer)`,
-          { replacements: { draftId: draft.id, lines: JSON.stringify(input.lines.map((line, position) => ({
+          }, transaction);
+        await sqlRepository.statementInsertAccountingJournalDraftLines({ draftId: draft.id, lines: JSON.stringify(input.lines.map((line, position) => ({
             account_id: line.accountId, description: line.description ?? null,
             debit: line.debit, credit: line.credit, position
-          }))) }, type: QueryTypes.INSERT, transaction }
-        );
+          }))) }, transaction);
         return {
           id: draft.id, branchId, entryDate: input.entryDate, description: input.description,
           currencyCode: String(input.currencyCode ?? 'IDR').toUpperCase(),
@@ -496,21 +442,14 @@ export function createAccountingService({
     },
 
     async postJournalDraft(draftId, userId, branchIds = null) {
-      return db.transaction(async (transaction) => {
-        const [draft] = await db.query(
-          `SELECT * FROM accounting_journal_drafts WHERE id = :draftId FOR UPDATE`,
-          { replacements: { draftId }, type: QueryTypes.SELECT, transaction }
-        );
+      return new TransactionManager(db).run(async (transaction) => {
+        const [draft] = await sqlRepository.postJournalDraftAccountingJournalDrafts({ draftId }, transaction);
         if (!draft || (Array.isArray(branchIds) && !branchIds.some((id) =>
           String(id).toLowerCase() === String(draft.branch_id ?? '').toLowerCase()))) {
           throw new AppError(404, 'JOURNAL_DRAFT_NOT_FOUND', 'Draft jurnal tidak ditemukan');
         }
         if (draft.status !== 'draft') throw new AppError(409, 'JOURNAL_DRAFT_ALREADY_POSTED', 'Draft jurnal sudah diposting');
-        const lines = await db.query(
-          `SELECT account_id AS "accountId", description, debit, credit
-           FROM accounting_journal_draft_lines WHERE draft_id = :draftId ORDER BY position`,
-          { replacements: { draftId }, type: QueryTypes.SELECT, transaction }
-        );
+        const lines = await sqlRepository.postJournalDraftAccountingJournalDraftLines({ draftId }, transaction);
         const journalId = await createEntry({
           entryDate: draft.entry_date,
           description: draft.description,
@@ -521,12 +460,7 @@ export function createAccountingService({
           exchangeRate: draft.exchange_rate === null ? undefined : Number(draft.exchange_rate),
           lines
         }, transaction);
-        await db.query(
-          `UPDATE accounting_journal_drafts
-           SET status = 'posted', posted_journal_id = :journalId, posted_at = now()
-           WHERE id = :draftId AND status = 'draft'`,
-          { replacements: { journalId, draftId }, type: QueryTypes.UPDATE, transaction }
-        );
+        await sqlRepository.postJournalDraftUpdateAccountingJournalDrafts({ journalId, draftId }, transaction);
         return findJournal(journalId, transaction);
       });
     },
@@ -537,18 +471,7 @@ export function createAccountingService({
 
     async listFxRates(currencyCode) {
       const functionalCurrency = (await getMappings()).functionalCurrency;
-      return db.query(
-        `SELECT id, currency_code AS "currencyCode", effective_date AS "effectiveDate",
-                functional_units_per_unit AS "functionalUnitsPerUnit", source,
-                recorded_by AS "recordedBy", created_at AS "createdAt"
-         FROM accounting_fx_rates
-         WHERE (:currencyCode IS NULL OR currency_code = :currencyCode)
-         ORDER BY effective_date DESC, currency_code`,
-        {
-          replacements: { currencyCode: currencyCode ?? null },
-          type: QueryTypes.SELECT
-        }
-      ).then((rates) => ({ functionalCurrency, data: rates }));
+      return sqlRepository.functionalCurrency({ currencyCode: currencyCode ?? null }).then((rates) => ({ functionalCurrency, data: rates }));
     },
 
     async saveFxRate(input, actorId) {
@@ -557,55 +480,24 @@ export function createAccountingService({
       if (currencyCode === functionalCurrency) {
         throw new AppError(400, 'FX_RATE_NOT_REQUIRED', 'Kurs mata uang fungsional selalu 1');
       }
-      const [rate] = await db.query(
-        `INSERT INTO accounting_fx_rates
-           (id, currency_code, effective_date, functional_units_per_unit, source, recorded_by)
-         VALUES (:id, :currencyCode, :effectiveDate, :rate, :source, :actorId)
-         ON CONFLICT (currency_code, effective_date) DO UPDATE SET
-           functional_units_per_unit = EXCLUDED.functional_units_per_unit,
-           source = EXCLUDED.source, recorded_by = EXCLUDED.recorded_by
-         RETURNING id, currency_code AS "currencyCode", effective_date AS "effectiveDate",
-                   functional_units_per_unit AS "functionalUnitsPerUnit", source,
-                   recorded_by AS "recordedBy", created_at AS "createdAt"`,
-        {
-          replacements: {
+      const [rate] = await sqlRepository.statementInsertAccountingFxRates({
             id: randomUUID(),
             currencyCode,
             effectiveDate: input.effectiveDate,
             rate: input.functionalUnitsPerUnit,
             source: input.source,
             actorId
-          },
-          type: QueryTypes.SELECT
-        }
-      );
+          });
       return rate;
     },
 
     async revalueForeignCurrency(input, actorId) {
-      return db.transaction(async (transaction) => {
-        await db.query(
-          'SELECT pg_advisory_xact_lock(hashtext(:scope), hashtext(:asOf))',
-          { replacements: { scope: 'accounting-fx-revaluation', asOf: input.asOf }, transaction }
-        );
-        const [existing] = await db.query(
-          `SELECT id, as_of_date AS "asOf", journal_id AS "journalId",
-                  exchange_rates AS "exchangeRates"
-           FROM accounting_fx_revaluation_runs WHERE as_of_date = :asOf FOR UPDATE`,
-          { replacements: { asOf: input.asOf }, type: QueryTypes.SELECT, transaction }
-        );
+      return new TransactionManager(db).run(async (transaction) => {
+        await sqlRepository.revalueForeignCurrencyQuery({ scope: 'accounting-fx-revaluation', asOf: input.asOf }, transaction);
+        const [existing] = await sqlRepository.revalueForeignCurrencyAccountingFxRevaluationRuns({ asOf: input.asOf }, transaction);
         if (existing) {
           const mappings = await getMappings(transaction);
-          const [count] = await db.query(
-            `SELECT count(DISTINCT account_id)::integer AS total
-             FROM accounting_journal_lines
-             WHERE journal_id = :journalId AND revaluation_currency IS NOT NULL`,
-            {
-              replacements: { journalId: existing.journalId },
-              type: QueryTypes.SELECT,
-              transaction
-            }
-          );
+          const [count] = await sqlRepository.statementAccountingJournalLines({ journalId: existing.journalId }, transaction);
           return {
             ...existing,
             functionalCurrency: mappings.functionalCurrency,
@@ -615,15 +507,7 @@ export function createAccountingService({
         }
 
         const mappings = await getMappings(transaction);
-        const [accounts] = await Promise.all([
-          AccountingAccount.findAll({
-            where: {
-              id: { [Op.in]: [input.gainAccountId, input.lossAccountId] },
-              active: true
-            },
-            transaction
-          })
-        ]);
+        const [accounts] = await Promise.all(dataRepository.revalueForeignCurrencyCondition(input, transaction));
         const accountById = new Map(accounts.map((account) => [account.id, account]));
         if (accountById.size !== 2 ||
             accountById.get(input.gainAccountId)?.type !== 'revenue' ||
@@ -631,36 +515,14 @@ export function createAccountingService({
           throw new AppError(400, 'INVALID_FX_REVALUATION_ACCOUNTS', 'Pilih akun pendapatan selisih kurs dan beban selisih kurs yang aktif');
         }
 
-        const exposures = await db.query(
-          `SELECT l.account_id AS "accountId", a.code AS "accountCode", a.name AS "accountName",
-                  COALESCE(l.revaluation_currency, j.currency_code) AS "currencyCode",
-                  SUM(l.currency_debit - l.currency_credit)::numeric(18,2)::text AS "foreignBalance",
-                  SUM(l.debit - l.credit)::numeric(18,2)::text AS "functionalBalance"
-           FROM accounting_journal_lines l
-           JOIN accounting_journals j ON j.id = l.journal_id
-           JOIN accounting_accounts a ON a.id = l.account_id
-           WHERE j.entry_date <= :asOf
-             AND (j.currency_code <> :functionalCurrency OR l.revaluation_currency IS NOT NULL)
-           GROUP BY l.account_id, a.code, a.name, COALESCE(l.revaluation_currency, j.currency_code)
-           HAVING SUM(l.currency_debit - l.currency_credit) <> 0`,
-          {
-            replacements: { asOf: input.asOf, functionalCurrency: mappings.functionalCurrency },
-            type: QueryTypes.SELECT,
-            transaction
-          }
-        );
+        const exposures = await sqlRepository.statementAccountingJournalLines2({ asOf: input.asOf, functionalCurrency: mappings.functionalCurrency }, transaction);
         if (!exposures.length) {
           throw new AppError(409, 'NO_FX_EXPOSURES', 'Tidak ada saldo mata uang asing untuk direvaluasi');
         }
 
         const ratesByCurrency = new Map();
         for (const currencyCode of [...new Set(exposures.map((row) => row.currencyCode))]) {
-          const [rateRow] = await db.query(
-            `SELECT functional_units_per_unit AS rate FROM accounting_fx_rates
-             WHERE currency_code = :currencyCode AND effective_date <= :asOf
-             ORDER BY effective_date DESC LIMIT 1`,
-            { replacements: { currencyCode, asOf: input.asOf }, type: QueryTypes.SELECT, transaction }
-          );
+          const [rateRow] = await sqlRepository.statementAccountingFxRates2({ currencyCode, asOf: input.asOf }, transaction);
           if (!rateRow) {
             throw new AppError(409, 'FX_RATE_MISSING', `Kurs ${currencyCode} belum tersedia pada atau sebelum ${input.asOf}`);
           }
@@ -703,21 +565,13 @@ export function createAccountingService({
           exchangeRate: 1,
           lines
         }, transaction);
-        await db.query(
-          `INSERT INTO accounting_fx_revaluation_runs
-             (id, as_of_date, journal_id, exchange_rates, created_by)
-           VALUES (:id, :asOf, :journalId, CAST(:rates AS jsonb), :actorId)`,
-          {
-            replacements: {
+        await sqlRepository.statementInsertAccountingFxRevaluationRuns({
               id: runId,
               asOf: input.asOf,
               journalId,
               rates: JSON.stringify(Object.fromEntries(ratesByCurrency)),
               actorId
-            },
-            transaction
-          }
-        );
+            }, transaction);
         return {
           id: runId,
           asOf: input.asOf,
@@ -745,10 +599,7 @@ export function createAccountingService({
         paymentMethods: { ...current.paymentMethods, ...(input.paymentMethods ?? {}) }
       };
       if (next.functionalCurrency !== current.functionalCurrency) {
-        const [journalCount] = await db.query(
-          'SELECT count(*)::integer AS total FROM accounting_journals',
-          { type: QueryTypes.SELECT }
-        );
+        const [journalCount] = await sqlRepository.statementAccountingJournals();
         if (Number(journalCount.total) > 0) {
           throw new AppError(409, 'FUNCTIONAL_CURRENCY_LOCKED', 'Mata uang fungsional tidak dapat diubah setelah jurnal dibuat');
         }
@@ -769,9 +620,10 @@ export function createAccountingService({
         next.giftCardsLiability,
         next.customerStoreCreditLiability,
         next.staffTipsLiability,
+        next.pph23Payable,
         ...Object.values(next.paymentMethods)
       ])];
-      const accounts = await AccountingAccount.findAll({ where: { code: { [Op.in]: codes }, active: true } });
+      const accounts = await dataRepository.updateSettingsAccountingAccountFindAll(codes);
       if (accounts.length !== codes.length) {
         throw new AppError(400, 'INVALID_ACCOUNT_MAPPING', 'Semua pemetaan harus menunjuk akun aktif');
       }
@@ -791,7 +643,8 @@ export function createAccountingService({
         retainedEarnings: 'equity',
         giftCardsLiability: 'liability',
         customerStoreCreditLiability: 'liability',
-        staffTipsLiability: 'liability'
+        staffTipsLiability: 'liability',
+        pph23Payable: 'liability'
       };
       for (const [key, expected] of Object.entries(expectedTypes)) {
         if (byCode.get(next[key]).type !== expected) {
@@ -803,11 +656,8 @@ export function createAccountingService({
           throw new AppError(400, 'INVALID_ACCOUNT_MAPPING', 'Akun metode pembayaran harus bertipe aset');
         }
       }
-      const [row] = await AccountingSetting.findOrCreate({
-        where: { id: 'default' },
-        defaults: { mappings: next, functionalCurrency: next.functionalCurrency }
-      });
-      await row.update({
+      const [row] = await dataRepository.updateSettingsAccountingSettingFindOrCreate(next);
+      await records.update(row, {
         mappings: next,
         functionalCurrency: next.functionalCurrency
       });
@@ -816,12 +666,8 @@ export function createAccountingService({
 
     async createOpeningBalance(input, userId, branchIds = null) {
       const branchId = resolveJournalBranchId(input.branchId, branchIds);
-      return db.transaction(async (transaction) => {
-        const duplicate = await AccountingJournal.findOne({
-          where: { sourceType: 'opening_balance', entryDate: input.entryDate },
-          transaction,
-          lock: transaction.LOCK.UPDATE
-        });
+      return new TransactionManager(db).run(async (transaction) => {
+        const duplicate = await dataRepository.createOpeningBalanceAccountingJournalFindOne2(input, transaction);
         if (duplicate) {
           throw new AppError(409, 'OPENING_BALANCE_EXISTS', 'Saldo awal untuk tanggal ini sudah pernah dicatat');
         }
@@ -849,14 +695,11 @@ export function createAccountingService({
 
     async createCashTransaction(input, userId, branchIds = null) {
       const branchId = resolveJournalBranchId(input.branchId, branchIds);
-      return db.transaction(async (transaction) => {
+      return new TransactionManager(db).run(async (transaction) => {
         const mappings = await getMappings(transaction);
         const paymentCode = mappings.paymentMethods[input.paymentMethod];
         const paymentAccount = await findActiveAccountByCode(paymentCode, transaction);
-        const counterpart = await AccountingAccount.findByPk(input.counterpartAccountId, {
-          transaction,
-          lock: transaction.LOCK.UPDATE
-        });
+        const counterpart = await dataRepository.createCashTransactionAccountingAccountFindByPk2(input, transaction);
         if (!counterpart?.active) throw new AppError(400, 'INVALID_ACCOUNT', 'Akun lawan tidak ditemukan atau tidak aktif');
         if (counterpart.id === paymentAccount.id) {
           throw new AppError(400, 'INVALID_CASH_TRANSACTION', 'Akun kas/bank dan akun lawan harus berbeda');
@@ -885,10 +728,10 @@ export function createAccountingService({
 
     async createExpense(input, userId, branchIds = null) {
       const branchId = resolveJournalBranchId(input.branchId, branchIds);
-      return db.transaction(async (transaction) => {
+      return new TransactionManager(db).run(async (transaction) => {
         const mappings = await getMappings(transaction);
         const expenseAccount = input.accountId
-          ? await AccountingAccount.findByPk(input.accountId, { transaction, lock: transaction.LOCK.UPDATE })
+          ? await dataRepository.createExpenseAccountingAccountFindByPk3(input, transaction)
           : await findActiveAccountByCode(mappings.operatingExpense, transaction);
         if (!expenseAccount?.active || expenseAccount.type !== 'expense') {
           throw new AppError(400, 'INVALID_EXPENSE_ACCOUNT', 'Pilih akun beban yang aktif');
@@ -911,30 +754,12 @@ export function createAccountingService({
     },
 
     async listOpenItems(kind) {
-      const items = await AccountingOpenItem.findAll({
-        where: { kind },
-        include: [
-          { model: Customer, as: 'customer', attributes: ['name'] },
-          { model: Vendor, as: 'vendor', attributes: ['name'] },
-          {
-            model: AccountingOpenItemPayment, as: 'payments', separate: true,
-            order: [['paidAt', 'DESC']]
-          },
-          ...(kind === 'receivable' ? [{
-            model: AccountingReceivableFollowUp, as: 'followUps', separate: true,
-            order: [['contactedAt', 'DESC'], ['id', 'DESC']]
-          }] : [])
-        ],
-        order: [['issueDate', 'DESC'], ['createdAt', 'DESC']]
-      });
+      const items = await dataRepository.listOpenItemsAccountingOpenItemFindAll(kind);
       return items.map(mapOpenItem);
     },
 
     async receivablesAging(asOf = new Date().toISOString().slice(0, 10)) {
-      const items = await AccountingOpenItem.findAll({
-        where: { kind: 'receivable', status: { [Op.in]: ['open', 'partial'] } },
-        attributes: ['total', 'settledAmount', 'dueDate', 'status']
-      });
+      const items = await dataRepository.receivablesAgingAccountingOpenItemFindAll();
       const buckets = new Map([
         ['current', { count: 0, outstandingAmount: 0 }],
         ['1-30', { count: 0, outstandingAmount: 0 }],
@@ -963,28 +788,15 @@ export function createAccountingService({
     },
 
     async recordReceivableFollowUp(openItemId, input, userId) {
-      return db.transaction(async (transaction) => {
-        const item = await AccountingOpenItem.findByPk(openItemId, {
-          transaction,
-          lock: { level: transaction.LOCK.UPDATE, of: AccountingOpenItem }
-        });
+      return new TransactionManager(db).run(async (transaction) => {
+        const item = await dataRepository.recordReceivableFollowUpAccountingOpenItemFindByPk(openItemId, transaction);
         if (!item || item.kind !== 'receivable') {
           throw new AppError(404, 'RECEIVABLE_NOT_FOUND', 'Tagihan piutang tidak ditemukan');
         }
         if (item.status === 'paid') {
           throw new AppError(409, 'RECEIVABLE_ALREADY_PAID', 'Tagihan lunas tidak memerlukan tindak lanjut');
         }
-        const followUp = await AccountingReceivableFollowUp.create({
-          id: randomUUID(),
-          openItemId: item.id,
-          contactMethod: input.contactMethod,
-          note: input.note,
-          contactedAt: input.contactedAt ?? new Date(),
-          nextFollowUpAt: input.nextFollowUpAt ?? null,
-          reminderNotifiedAt: null,
-          createdBy: userId,
-          createdAt: new Date()
-        }, { transaction });
+        const followUp = await dataRepository.recordReceivableFollowUpAccountingReceivableFollowUpCreate(item, input, userId, transaction);
         return {
           id: followUp.id,
           openItemId: followUp.openItemId,
@@ -999,11 +811,8 @@ export function createAccountingService({
     },
 
     async createReceivable(input, userId) {
-      return db.transaction(async (transaction) => {
-        const customer = await Customer.findByPk(input.customerId, {
-          transaction,
-          lock: transaction.LOCK.UPDATE
-        });
+      return new TransactionManager(db).run(async (transaction) => {
+        const customer = await dataRepository.createReceivableCustomerFindByPk(input, transaction);
         if (!customer?.active) throw new AppError(400, 'INVALID_CUSTOMER', 'Pelanggan tidak ditemukan atau tidak aktif');
         const total = toCents(input.total);
         const tax = toCents(input.taxAmount ?? 0);
@@ -1013,18 +822,7 @@ export function createAccountingService({
         const receivables = await findActiveAccountByCode(mappings.receivables, transaction);
         const revenue = await findActiveAccountByCode(mappings.salesRevenue, transaction);
         const taxAccount = await findActiveAccountByCode(mappings.taxPayable, transaction);
-        const item = await AccountingOpenItem.create({
-          kind: 'receivable',
-          customerId: customer.id,
-          reference: input.reference,
-          description: input.description,
-          issueDate: input.issueDate,
-          dueDate: input.dueDate ??
-            (customer.creditLimit == null ? null : addDays(input.issueDate, customer.creditTermDays)),
-          total: fromCents(total),
-          createdBy: userId,
-          sourceType: 'receivable_invoice'
-        }, { transaction });
+        const item = await dataRepository.createReceivableAccountingOpenItemCreate(customer, input, addDays, fromCents, total, userId, transaction);
         const lines = [
           { accountId: receivables.id, debit: fromCents(total), credit: '0.00' },
           ...(total > tax ? [{ accountId: revenue.id, debit: '0.00', credit: fromCents(total - tax) }] : []),
@@ -1038,23 +836,14 @@ export function createAccountingService({
           createdBy: userId,
           lines
         }, transaction);
-        const created = await AccountingOpenItem.findByPk(item.id, {
-          transaction,
-          include: [
-            { model: Customer, as: 'customer', attributes: ['name'] },
-            { model: AccountingOpenItemPayment, as: 'payments' }
-          ]
-        });
+        const created = await dataRepository.createReceivableAccountingOpenItemFindByPk2(item, transaction);
         return mapOpenItem(created);
       });
     },
 
     async settleOpenItem(id, input, userId) {
-      return db.transaction(async (transaction) => {
-        const item = await AccountingOpenItem.findByPk(id, {
-          transaction,
-          lock: { level: transaction.LOCK.UPDATE, of: AccountingOpenItem }
-        });
+      return new TransactionManager(db).run(async (transaction) => {
+        const item = await dataRepository.settleOpenItemAccountingOpenItemFindByPk3(id, transaction);
         if (!item) throw new AppError(404, 'OPEN_ITEM_NOT_FOUND', 'Tagihan tidak ditemukan');
         const amount = toCents(input.amount);
         const outstanding = toCents(item.total) - toCents(item.settledAmount);
@@ -1070,15 +859,47 @@ export function createAccountingService({
         );
         const paymentId = randomUUID();
         const amountText = fromCents(amount);
+        // PPh 23: the invoice is settled at the gross amount; the vendor receives the net amount and the
+        // withheld part is owed to the state on the vendor's behalf.
+        let withholding = null;
+        if (input.withholding) {
+          if (item.kind !== 'payable' || !item.vendorId) {
+            throw new AppError(400, 'WITHHOLDING_REQUIRES_PAYABLE', 'PPh 23 hanya dapat dipotong saat membayar tagihan pemasok');
+          }
+          const vendor = await dataRepository.settleOpenItemVendorFindByPk(item, transaction);
+          if (!vendor) throw new AppError(404, 'VENDOR_NOT_FOUND', 'Pemasok tagihan tidak ditemukan');
+          const baseCents = toCents(input.withholding.baseAmount ?? input.amount);
+          if (baseCents > amount) {
+            throw new AppError(400, 'PPH23_BASE_EXCEEDS_PAYMENT', 'DPP PPh 23 tidak boleh melebihi pembayaran (DPP tidak termasuk PPN)');
+          }
+          const taxId = vendor.npwp || vendor.nik || null;
+          const computed = computePph23({ category: input.withholding.category, baseCents, hasTaxId: Boolean(taxId) });
+          if (computed.amountCents >= amount) {
+            throw new AppError(400, 'PPH23_EXCEEDS_PAYMENT', 'PPh 23 yang dipotong harus lebih kecil dari pembayaran');
+          }
+          withholding = { ...computed, baseCents, vendor, taxId };
+        }
+        const withheldText = withholding ? fromCents(withholding.amountCents) : null;
         const lines = item.kind === 'receivable'
           ? [
               { accountId: paymentAccount.id, debit: amountText, credit: '0.00' },
               { accountId: balanceAccount.id, debit: '0.00', credit: amountText }
             ]
-          : [
-              { accountId: balanceAccount.id, debit: amountText, credit: '0.00' },
-              { accountId: paymentAccount.id, debit: '0.00', credit: amountText }
-            ];
+          : withholding
+            ? [
+                { accountId: balanceAccount.id, debit: amountText, credit: '0.00' },
+                { accountId: paymentAccount.id, debit: '0.00', credit: fromCents(amount - withholding.amountCents) },
+                {
+                  accountId: (await findActiveAccountByCode(mappings.pph23Payable, transaction)).id,
+                  description: `PPh 23 ${withholding.rate}%`,
+                  debit: '0.00',
+                  credit: withheldText
+                }
+              ]
+            : [
+                { accountId: balanceAccount.id, debit: amountText, credit: '0.00' },
+                { accountId: paymentAccount.id, debit: '0.00', credit: amountText }
+              ];
         const journalId = await createEntry({
           entryDate: input.paidAt,
           description: `${item.kind === 'receivable' ? 'Penerimaan piutang' : 'Pembayaran utang'} ${item.reference}`,
@@ -1088,57 +909,89 @@ export function createAccountingService({
           lines
         }, transaction);
         const settledAmount = toCents(item.settledAmount) + amount;
-        await AccountingOpenItemPayment.create({
-          id: paymentId,
-          openItemId: item.id,
-          paidAt: input.paidAt,
-          amount: amountText,
-          paymentMethod: input.paymentMethod,
-          journalId,
-          createdBy: userId
-        }, { transaction });
-        await item.update({
+        await dataRepository.settleOpenItemAccountingOpenItemPaymentCreate(paymentId, item, input, amountText, journalId, userId, transaction);
+        await records.update(item, {
           settledAmount: fromCents(settledAmount),
           status: settledAmount === toCents(item.total) ? 'paid' : 'partial'
         }, { transaction });
+        let withholdingRecord = null;
+        if (withholding) {
+          withholdingRecord = {
+            id: randomUUID(),
+            taxType: 'pph23',
+            category: input.withholding.category,
+            objectCode: input.withholding.objectCode || null,
+            baseAmount: fromCents(withholding.baseCents),
+            rate: withholding.rate,
+            amount: withheldText,
+            netPaid: fromCents(amount - withholding.amountCents),
+            withoutTaxId: withholding.withoutTaxId,
+            taxPeriod: taxPeriodOf(input.paidAt)
+          };
+          await taxWithholdings.create({
+            id: withholdingRecord.id,
+            taxType: 'pph23',
+            openItemPaymentId: paymentId,
+            openItemId: item.id,
+            vendorId: withholding.vendor.id,
+            category: withholdingRecord.category,
+            objectCode: withholdingRecord.objectCode,
+            baseAmount: withholdingRecord.baseAmount,
+            rate: withholdingRecord.rate,
+            amount: withholdingRecord.amount,
+            vendorNpwp: withholding.taxId,
+            vendorNitku: withholding.vendor.nitku ?? null,
+            vendorTaxName: withholding.vendor.taxName || withholding.vendor.name,
+            withoutTaxId: withholding.withoutTaxId,
+            taxPeriod: withholdingRecord.taxPeriod,
+            withheldAt: input.paidAt,
+            journalId,
+            createdBy: userId
+          }, transaction);
+        }
         return {
           id: item.id,
           settledAmount: fromCents(settledAmount),
           outstandingAmount: fromCents(toCents(item.total) - settledAmount),
-          status: item.status
+          status: item.status,
+          ...(withholdingRecord ? { withholding: withholdingRecord } : {})
         };
       });
     },
 
+    /** Withholdings of one tax period (masa pajak), for preparing bukti potong in e-Bupot. */
+    async listTaxWithholdings({ period, vendorId }) {
+      const rows = await taxWithholdings.listByPeriod({ taxType: 'pph23', period, vendorId });
+      const totalCents = rows.reduce((sum, row) => sum + toCents(row.amount), 0);
+      return {
+        period,
+        categories: Object.entries(PPH23_CATEGORIES).map(([key, value]) => ({ key, ...value })),
+        summary: {
+          count: rows.length,
+          baseAmount: fromCents(rows.reduce((sum, row) => sum + toCents(row.baseAmount), 0)),
+          amount: fromCents(totalCents),
+          withoutCertificate: rows.filter((row) => !row.certificateNumber).length
+        },
+        data: rows
+      };
+    },
+
+    async setWithholdingCertificate(id, certificateNumber) {
+      const updated = await taxWithholdings.setCertificateNumber(id, certificateNumber?.trim() || null);
+      if (!updated) throw new AppError(404, 'WITHHOLDING_NOT_FOUND', 'Data pemotongan PPh 23 tidak ditemukan');
+      return updated;
+    },
+
     async listParties(kind) {
-      const Model = kind === 'customer' ? Customer : Vendor;
-      const rows = await Model.findAll({
-        where: { active: true },
-        attributes: ['id', 'name'],
-        order: [['name', 'ASC']]
-      });
+      const rows = await dataRepository.listPartiesModelFindAll(kind);
       return rows.map(({ id, name }) => ({ id, name }));
     },
 
     async listAssets() {
-      const equipment = await Equipment.findAll({
-        where: { active: true },
-        include: [{
-          model: AccountingAssetSchedule,
-          as: 'accountingSchedule',
-          include: [{ model: AccountingAssetDepreciation, as: 'depreciations' }]
-        }],
-        order: [['name', 'ASC']]
-      });
+      const equipment = await dataRepository.listAssetsEquipmentFindAll();
       const equipmentIds = equipment.map((record) => record.id);
       const acquisitionJournals = equipmentIds.length
-        ? await AccountingJournal.findAll({
-            where: {
-              sourceType: 'fixed_asset_acquisition',
-              sourceId: { [Op.in]: equipmentIds }
-            },
-            attributes: ['sourceId']
-          })
+        ? await dataRepository.listAssetsAccountingJournalFindAll(equipmentIds)
         : [];
       const capitalizedIds = new Set(acquisitionJournals.map((journal) => journal.sourceId));
       return equipment.map((record) => {
@@ -1170,11 +1023,8 @@ export function createAccountingService({
     },
 
     async capitalizeAsset(equipmentId, input, userId) {
-      return db.transaction(async (transaction) => {
-        const equipment = await Equipment.findByPk(equipmentId, {
-          transaction,
-          lock: transaction.LOCK.UPDATE
-        });
+      return new TransactionManager(db).run(async (transaction) => {
+        const equipment = await dataRepository.capitalizeAssetEquipmentFindByPk(equipmentId, transaction);
         if (!equipment || !equipment.active || equipment.status === 'disposed') {
           throw new AppError(404, 'FIXED_ASSET_NOT_FOUND', 'Aset aktif tidak ditemukan');
         }
@@ -1184,10 +1034,7 @@ export function createAccountingService({
         if (input.entryDate < equipment.purchaseDate) {
           throw new AppError(400, 'INVALID_ASSET_ACQUISITION_DATE', 'Tanggal jurnal tidak boleh sebelum tanggal pembelian aset');
         }
-        const existing = await AccountingJournal.findOne({
-          where: { sourceType: 'fixed_asset_acquisition', sourceId: equipment.id },
-          transaction
-        });
+        const existing = await dataRepository.capitalizeAssetAccountingJournalFindOne3(equipment, transaction);
         if (existing) return findJournal(existing.id, transaction);
         const mappings = await getMappings(transaction);
         const assetAccount = await findActiveAccountByCode(mappings.fixedAssets, transaction);
@@ -1212,18 +1059,12 @@ export function createAccountingService({
     },
 
     async configureAsset(equipmentId, input) {
-      return db.transaction(async (transaction) => {
-        const equipment = await Equipment.findByPk(equipmentId, {
-          transaction,
-          lock: transaction.LOCK.UPDATE
-        });
+      return new TransactionManager(db).run(async (transaction) => {
+        const equipment = await dataRepository.configureAssetEquipmentFindByPk2(equipmentId, transaction);
         if (!equipment || !equipment.active || equipment.status === 'disposed' || !equipment.purchaseDate) {
           throw new AppError(400, 'INVALID_FIXED_ASSET', 'Aset aktif dengan tanggal pembelian diperlukan untuk penyusutan');
         }
-        const acquisition = await AccountingJournal.findOne({
-          where: { sourceType: 'fixed_asset_acquisition', sourceId: equipmentId },
-          transaction
-        });
+        const acquisition = await dataRepository.configureAssetAccountingJournalFindOne4(equipmentId, transaction);
         if (!acquisition) {
           throw new AppError(409, 'ASSET_NOT_CAPITALIZED', 'Catat perolehan aset sebelum membuat jadwal penyusutan');
         }
@@ -1233,34 +1074,22 @@ export function createAccountingService({
         if (toCents(input.residualValue) > toCents(equipment.purchaseCost)) {
           throw new AppError(400, 'INVALID_RESIDUAL_VALUE', 'Nilai residu tidak boleh melebihi harga perolehan');
         }
-        const schedule = await AccountingAssetSchedule.findOne({
-          where: { equipmentId },
-          transaction,
-          lock: transaction.LOCK.UPDATE
-        });
+        const schedule = await dataRepository.configureAssetAccountingAssetScheduleFindOne(equipmentId, transaction);
         if (schedule) {
-          const depreciationCount = await AccountingAssetDepreciation.count({
-            where: { scheduleId: schedule.id },
-            transaction
-          });
+          const depreciationCount = await dataRepository.configureAssetAccountingAssetDepreciationCount(schedule, transaction);
           if (depreciationCount) {
             throw new AppError(409, 'ASSET_ALREADY_DEPRECIATED', 'Jadwal tidak dapat diubah setelah penyusutan diposting');
           }
-          await schedule.update(input, { transaction });
+          await records.update(schedule, input, { transaction });
           return schedule;
         }
-        return AccountingAssetSchedule.create({ equipmentId, ...input }, { transaction });
+        return dataRepository.configureAssetAccountingAssetScheduleCreate(equipmentId, input, transaction);
       });
     },
 
     async postAssetDepreciation(equipmentId, input, userId) {
-      return db.transaction(async (transaction) => {
-        const schedule = await AccountingAssetSchedule.findOne({
-          where: { equipmentId, active: true },
-          include: [{ model: Equipment, as: 'equipment' }],
-          transaction,
-          lock: { level: transaction.LOCK.UPDATE, of: AccountingAssetSchedule }
-        });
+      return new TransactionManager(db).run(async (transaction) => {
+        const schedule = await dataRepository.postAssetDepreciationAccountingAssetScheduleFindOne2(equipmentId, transaction);
         if (!schedule || !schedule.equipment?.active || schedule.equipment.status === 'disposed') {
           throw new AppError(404, 'ASSET_SCHEDULE_NOT_FOUND', 'Jadwal penyusutan aset aktif tidak ditemukan');
         }
@@ -1270,25 +1099,14 @@ export function createAccountingService({
         if (monthNumber(periodDate) < monthNumber(startMonth)) {
           throw new AppError(400, 'INVALID_DEPRECIATION_PERIOD', 'Periode penyusutan mendahului tanggal mulai aset');
         }
-        const existing = await AccountingAssetDepreciation.findOne({
-          where: { scheduleId: schedule.id, periodDate },
-          transaction
-        });
+        const existing = await dataRepository.postAssetDepreciationAccountingAssetDepreciationFindOne(schedule, periodDate, transaction);
         if (existing) throw new AppError(409, 'DEPRECIATION_ALREADY_POSTED', 'Penyusutan untuk periode ini sudah diposting');
-        const latest = await AccountingAssetDepreciation.findOne({
-          where: { scheduleId: schedule.id },
-          order: [['periodDate', 'DESC']],
-          transaction
-        });
+        const latest = await dataRepository.postAssetDepreciationAccountingAssetDepreciationFindOne2(schedule, transaction);
         const expectedMonth = latest ? monthNumber(latest.periodDate) + 1 : monthNumber(startMonth);
         if (monthNumber(periodDate) !== expectedMonth) {
           throw new AppError(409, 'DEPRECIATION_PERIOD_GAP', 'Penyusutan harus diposting berurutan setiap bulan');
         }
-        const rows = await AccountingAssetDepreciation.findAll({
-          where: { scheduleId: schedule.id },
-          attributes: ['amount'],
-          transaction
-        });
+        const rows = await dataRepository.postAssetDepreciationAccountingAssetDepreciationFindAll(schedule, transaction);
         const accumulated = rows.reduce((sum, row) => sum + toCents(row.amount), 0);
         const depreciable = toCents(schedule.equipment.purchaseCost) - toCents(schedule.residualValue);
         const remaining = depreciable - accumulated;
@@ -1309,14 +1127,7 @@ export function createAccountingService({
             { accountId: accumulatedAccount.id, debit: '0.00', credit: fromCents(amount) }
           ]
         }, transaction);
-        const record = await AccountingAssetDepreciation.create({
-          id: depreciationId,
-          scheduleId: schedule.id,
-          periodDate,
-          amount: fromCents(amount),
-          journalId,
-          createdBy: userId
-        }, { transaction });
+        const record = await dataRepository.postAssetDepreciationAccountingAssetDepreciationCreate(depreciationId, schedule, periodDate, fromCents, amount, journalId, userId, transaction);
         return record;
       });
     },
@@ -1328,11 +1139,7 @@ export function createAccountingService({
         throw new AppError(400, 'INVALID_DEPRECIATION_PERIOD', 'Periode penyusutan harus berupa tanggal ISO yang valid');
       }
       const targetMonth = monthStart(periodDate);
-      const schedules = await AccountingAssetSchedule.findAll({
-        where: { active: true },
-        include: [{ model: Equipment, as: 'equipment', attributes: ['id', 'active', 'status'] }],
-        order: [['startDate', 'ASC'], ['equipmentId', 'ASC']]
-      });
+      const schedules = await dataRepository.postScheduledDepreciationsAccountingAssetScheduleFindAll();
       const summary = { periodDate: targetMonth, posted: [], skipped: [], failures: [] };
       for (const schedule of schedules) {
         if (!schedule.equipment?.active || schedule.equipment.status === 'disposed') {
@@ -1344,10 +1151,7 @@ export function createAccountingService({
           summary.skipped.push({ equipmentId: schedule.equipmentId, reason: 'not_due' });
           continue;
         }
-        const existingRows = await AccountingAssetDepreciation.findAll({
-          where: { scheduleId: schedule.id },
-          attributes: ['periodDate']
-        });
+        const existingRows = await dataRepository.postScheduledDepreciationsAccountingAssetDepreciationFindAll(schedule);
         const postedPeriods = new Set(existingRows.map((row) => row.periodDate));
         while (period <= targetMonth) {
           if (!postedPeriods.has(period)) {
@@ -1378,10 +1182,7 @@ export function createAccountingService({
     },
 
     async postInventoryLossJournal(loss, transaction) {
-      const existing = await AccountingJournal.findOne({
-        where: { sourceType: 'inventory_loss', sourceId: loss.id },
-        transaction
-      });
+      const existing = await dataRepository.postInventoryLossJournalAccountingJournalFindOne(loss, transaction);
       if (existing) return existing;
       const amount = toCents(loss.totalCost);
       if (!amount) return null;
@@ -1403,10 +1204,7 @@ export function createAccountingService({
 
     async postInventoryAdjustmentJournal({ eventId, eventType, occurredAt, actorId, valueDelta }, transaction) {
       const sourceType = eventType === 'stocktake' ? 'inventory_stocktake' : 'inventory_adjustment';
-      const existing = await AccountingJournal.findOne({
-        where: { sourceType, sourceId: eventId },
-        transaction
-      });
+      const existing = await dataRepository.postInventoryAdjustmentJournalAccountingJournalFindOne(sourceType, eventId, transaction);
       if (existing) return existing;
       const amount = Math.abs(toCents(valueDelta));
       if (!amount) return null;
@@ -1433,10 +1231,7 @@ export function createAccountingService({
     },
 
     async postSaleJournal(sale, transaction) {
-      const existing = await AccountingJournal.findOne({
-        where: { sourceType: 'pos_sale', sourceId: sale.id },
-        transaction
-      });
+      const existing = await dataRepository.postSaleJournalAccountingJournalFindOne(sale, transaction);
       if (existing) return existing;
       const mappings = await getMappings(transaction);
       const onAccount = sale.paymentMethod === 'on_account';
@@ -1477,10 +1272,7 @@ export function createAccountingService({
         if (!sale.customerId) {
           throw new AppError(409, 'CUSTOMER_REQUIRED_FOR_CREDIT', 'Pelanggan wajib untuk transaksi tempo');
         }
-        customer = await Customer.findByPk(sale.customerId, {
-          transaction,
-          lock: transaction.LOCK.UPDATE
-        });
+        customer = await dataRepository.postSaleJournalCustomerFindByPk(sale, transaction);
         if (!customer?.active) throw new AppError(409, 'INVALID_CUSTOMER', 'Pelanggan transaksi tempo tidak aktif');
         await assertCustomerCreditAvailable(customer, total, transaction, { requireConfiguredLimit: true });
       }
@@ -1490,21 +1282,7 @@ export function createAccountingService({
       if (storeCreditAmount > 0 && !mappings.customerStoreCreditLiability) {
         throw new AppError(409, 'UNMAPPED_STORE_CREDIT_LIABILITY', 'Akun liabilitas store credit belum dipetakan');
       }
-      const accounts = await AccountingAccount.findAll({
-        where: {
-          code: { [Op.in]: [...new Set([
-            ...(paymentAccount ? [paymentAccount] : []),
-            ...mixedTenderAccounts.keys(),
-            ...(onAccount ? [mappings.receivables] : []),
-            ...(giftCardAmount > 0 ? [mappings.giftCardsLiability] : []),
-            ...(storeCreditAmount > 0 ? [mappings.customerStoreCreditLiability] : []),
-            ...(toCents(sale.tipAmount ?? 0) > 0 ? [mappings.staffTipsLiability] : []),
-            mappings.salesRevenue, mappings.taxPayable, mappings.cogs, mappings.inventory
-          ])] },
-          active: true
-        },
-        transaction
-      });
+      const accounts = await dataRepository.postSaleJournalAccountingAccountFindAll(paymentAccount, mixedTenderAccounts, onAccount, mappings, giftCardAmount, storeCreditAmount, toCents, sale, transaction);
       const accountByCode = new Map(accounts.map((account) => [account.code, account]));
       const accountId = (code) => {
         const account = accountByCode.get(code);
@@ -1558,27 +1336,13 @@ export function createAccountingService({
         lines
       }, transaction);
       if (onAccount) {
-        await AccountingOpenItem.create({
-          kind: 'receivable',
-          customerId: customer.id,
-          reference: sale.id,
-          description: `Penjualan tempo POS ${sale.id}`,
-          issueDate: entryDate,
-          dueDate: addDays(entryDate, customer.creditTermDays),
-          total: fromCents(total),
-          createdBy: sale.userId,
-          sourceType: 'pos_sale',
-          sourceId: sale.id
-        }, { transaction });
+        await dataRepository.postSaleJournalAccountingOpenItemCreate(customer, sale, entryDate, addDays, fromCents, total, transaction);
       }
       return journal;
     },
 
     async postGiftCardIssueJournal({ giftCardId, amount, paymentMethod, createdBy }, transaction) {
-      const existing = await AccountingJournal.findOne({
-        where: { sourceType: 'gift_card_issue', sourceId: giftCardId },
-        transaction
-      });
+      const existing = await dataRepository.postGiftCardIssueJournalAccountingJournalFindOne(giftCardId, transaction);
       if (existing) return existing;
       const mappings = await getMappings(transaction);
       const paymentAccount = mappings.paymentMethods[paymentMethod];
@@ -1602,10 +1366,7 @@ export function createAccountingService({
     },
 
     async postSaleReturnJournal(saleReturn, transaction) {
-      const existing = await AccountingJournal.findOne({
-        where: { sourceType: 'pos_sale_return', sourceId: saleReturn.id },
-        transaction
-      });
+      const existing = await dataRepository.postSaleReturnJournalAccountingJournalFindOne(saleReturn, transaction);
       if (existing) return existing;
       const mappings = await getMappings(transaction);
       const refund = toCents(saleReturn.refundAmount);
@@ -1630,10 +1391,7 @@ export function createAccountingService({
         mappings.inventory,
         mappings.cogs
       ])];
-      const accounts = await AccountingAccount.findAll({
-        where: { code: { [Op.in]: accountCodes }, active: true },
-        transaction
-      });
+      const accounts = await dataRepository.postSaleReturnJournalAccountingAccountFindAll(accountCodes, transaction);
       const accountByCode = new Map(accounts.map((account) => [account.code, account]));
       const accountId = (code) => {
         const account = accountByCode.get(code);
@@ -1675,16 +1433,10 @@ export function createAccountingService({
     },
 
     async postPurchaseJournal(purchase, transaction) {
-      const existing = await AccountingJournal.findOne({
-        where: { sourceType: 'pos_purchase', sourceId: purchase.id },
-        transaction
-      });
+      const existing = await dataRepository.postPurchaseJournalAccountingJournalFindOne(purchase, transaction);
       if (existing) return existing;
       const mappings = await getMappings(transaction);
-      const accounts = await AccountingAccount.findAll({
-        where: { code: { [Op.in]: [mappings.inventory, mappings.payables] }, active: true },
-        transaction
-      });
+      const accounts = await dataRepository.postPurchaseJournalAccountingAccountFindAll(mappings, transaction);
       const accountByCode = new Map(accounts.map((account) => [account.code, account]));
       const inventory = accountByCode.get(mappings.inventory);
       const payables = accountByCode.get(mappings.payables);
@@ -1704,26 +1456,13 @@ export function createAccountingService({
           { accountId: payables.id, debit: '0.00', credit: fromCents(amount) }
         ]
       }, transaction);
-      await AccountingOpenItem.create({
-        kind: 'payable',
-        vendorId: purchase.vendorId,
-        reference: purchase.invoiceNumber || purchase.id,
-        description: `Pembelian ${purchase.invoiceNumber || purchase.id}`,
-        issueDate: entryDate,
-        dueDate: purchase.dueDate ?? entryDate,
-        total: fromCents(amount),
-        sourceType: 'pos_purchase',
-        sourceId: purchase.id
-      }, { transaction });
+      await dataRepository.postPurchaseJournalAccountingOpenItemCreate(purchase, entryDate, fromCents, amount, transaction);
       return journalId;
     },
 
     async postPurchaseReceiptJournal(receipt, transaction) {
       const sourceType = 'po_receipt';
-      const existing = await AccountingJournal.findOne({
-        where: { sourceType, sourceId: receipt.id },
-        transaction
-      });
+      const existing = await dataRepository.postPurchaseReceiptJournalAccountingJournalFindOne(sourceType, receipt, transaction);
       if (existing) return existing.id;
       const amount = toCents(receipt.total);
       if (!amount) return null;
@@ -1743,69 +1482,33 @@ export function createAccountingService({
           { accountId: payables.id, debit: '0.00', credit: fromCents(amount) }
         ]
       }, transaction);
-      await AccountingOpenItem.create({
-        kind: 'payable',
-        vendorId: receipt.vendorId,
-        reference,
-        description,
-        issueDate: receipt.receivedDate,
-        dueDate: receipt.dueDate ?? receipt.receivedDate,
-        total: fromCents(amount),
-        sourceType,
-        sourceId: receipt.id,
-        createdBy: receipt.createdBy
-      }, { transaction });
+      await dataRepository.postPurchaseReceiptJournalAccountingOpenItemCreate(receipt, reference, description, fromCents, amount, sourceType, transaction);
       return journalId;
     },
 
     async closePeriod({ startDate, endDate }, userId) {
-      return db.transaction(async (transaction) => {
-        const existing = await AccountingPeriod.findOne({
-          where: {
-            startDate: { [Op.lte]: endDate },
-            endDate: { [Op.gte]: startDate }
-          },
-          transaction,
-          lock: transaction.LOCK.UPDATE
-        });
+      return new TransactionManager(db).run(async (transaction) => {
+        const existing = await dataRepository.closePeriodAccountingPeriodFindOne(endDate, startDate, transaction);
         if (existing) {
           if (existing.startDate === startDate && existing.endDate === endDate) {
             if (existing.status === 'closed') return existing;
             await storeOperations.assertAccountingPeriodReady({ startDate, endDate, transaction });
-            await existing.update({ status: 'closed', closedBy: userId, closedAt: new Date() }, { transaction });
-            await AccountingPeriodEvent.create({
-              id: randomUUID(),
-              accountingPeriodId: existing.id,
-              eventType: 'closed',
-              actorId: userId
-            }, { transaction });
+            await records.update(existing, { status: 'closed', closedBy: userId, closedAt: new Date() }, { transaction });
+            await dataRepository.closePeriodAccountingPeriodEventCreate(existing, userId, transaction);
             return existing;
           }
           throw new AppError(409, 'ACCOUNTING_PERIOD_OVERLAP', 'Periode tutup buku bertumpang tindih dengan periode yang sudah ditutup');
         }
         await storeOperations.assertAccountingPeriodReady({ startDate, endDate, transaction });
-        const period = await AccountingPeriod.create({
-          startDate,
-          endDate,
-          status: 'closed',
-          closedBy: userId
-        }, { transaction });
-        await AccountingPeriodEvent.create({
-          id: randomUUID(),
-          accountingPeriodId: period.id,
-          eventType: 'closed',
-          actorId: userId
-        }, { transaction });
+        const period = await dataRepository.closePeriodAccountingPeriodCreate(startDate, endDate, userId, transaction);
+        await dataRepository.closePeriodAccountingPeriodEventCreate2(period, userId, transaction);
         return period;
       });
     },
 
     async reopenPeriod(id, reason, userId) {
-      return db.transaction(async (transaction) => {
-        const period = await AccountingPeriod.findByPk(id, {
-          transaction,
-          lock: transaction.LOCK.UPDATE
-        });
+      return new TransactionManager(db).run(async (transaction) => {
+        const period = await dataRepository.reopenPeriodAccountingPeriodFindByPk(id, transaction);
         if (!period) throw new AppError(404, 'ACCOUNTING_PERIOD_NOT_FOUND', 'Periode akuntansi tidak ditemukan');
         if (period.status !== 'closed') {
           throw new AppError(409, 'ACCOUNTING_PERIOD_NOT_CLOSED', 'Hanya periode yang ditutup dapat dibuka kembali');
@@ -1815,29 +1518,19 @@ export function createAccountingService({
           throw new AppError(400, 'ACCOUNTING_PERIOD_REOPEN_REASON_REQUIRED', 'Alasan pembukaan kembali wajib diisi');
         }
         const reopenedAt = new Date();
-        await period.update({
+        await records.update(period, {
           status: 'open',
           reopenedBy: userId,
           reopenedAt,
           reopenReason: normalizedReason
         }, { transaction });
-        await AccountingPeriodEvent.create({
-          id: randomUUID(),
-          accountingPeriodId: period.id,
-          eventType: 'reopened',
-          reason: normalizedReason,
-          actorId: userId,
-          occurredAt: reopenedAt
-        }, { transaction });
+        await dataRepository.reopenPeriodAccountingPeriodEventCreate3(period, normalizedReason, userId, reopenedAt, transaction);
         return period;
       });
     },
 
     async listPeriods() {
-      return AccountingPeriod.findAll({
-        include: [{ model: AccountingPeriodEvent, as: 'events', separate: true, order: [['occurredAt', 'DESC']] }],
-        order: [['startDate', 'DESC']]
-      });
+      return dataRepository.listPeriodsAccountingPeriodFindAll();
     },
 
     async report(type, range) {
@@ -1848,8 +1541,8 @@ export function createAccountingService({
       if (!supported.includes(type)) throw new AppError(404, 'REPORT_NOT_FOUND', 'Jenis laporan akuntansi tidak ditemukan');
       if (type === 'inventory') {
         const [products, materials] = await Promise.all([
-          Product.findAll({ where: { active: true }, order: [['name', 'ASC']] }),
-          RawMaterial.findAll({ where: { active: true }, order: [['name', 'ASC']] })
+          dataRepository.reportProductFindAll(),
+          dataRepository.reportRawMaterialFindAll()
         ]);
         const data = [
           ...products.map((item) => ({
@@ -1916,9 +1609,8 @@ export function createAccountingService({
         };
       }
       if (type === 'cash-flow') {
-        const accounts = await AccountingAccount.findAll({
-          where: { code: { [Op.in]: Object.values((await getMappings()).paymentMethods) } }
-        });
+        const paymentAccountCodes = Object.values((await getMappings()).paymentMethods);
+        const accounts = await dataRepository.cashFlowAccounts(paymentAccountCodes);
         const accountIds = new Set(accounts.map((account) => account.id));
         const lines = entries.flatMap((entry) => (entry.lines ?? []).filter((line) => accountIds.has(line.accountId)));
         const inflow = lines.reduce((sum, line) => sum + toCents(line.debit), 0);
@@ -1948,37 +1640,16 @@ export function createAccountingService({
         throw new AppError(400, 'INVALID_CASH_FLOW_FORECAST_RANGE', 'Tanggal awal atau horizon prakiraan arus kas tidak valid');
       }
       const mappings = await getMappings();
-      const paymentAccounts = await cashFlowModels.AccountingAccount.findAll({
-        where: { code: { [Op.in]: [...new Set(Object.values(mappings.paymentMethods))] }, active: true },
-        attributes: ['id']
-      });
+      const paymentAccounts = await dataRepository.forecastCashFlowAccountingAccountFindAll(cashFlowModels, mappings);
       if (!paymentAccounts.length) {
         throw new AppError(500, 'ACCOUNTING_CONFIGURATION_ERROR', 'Akun kas/bank untuk metode pembayaran belum tersedia');
       }
       const accountIds = paymentAccounts.map((account) => account.id);
       const historyStart = addDays(asOf, -89);
       const [balanceRows, historyRows, openItems] = await Promise.all([
-        db.query(`
-          SELECT COALESCE(SUM(l.debit - l.credit), 0)::numeric(16,2)::text AS balance
-          FROM accounting_journal_lines l
-          JOIN accounting_journals j ON j.id = l.journal_id
-          WHERE l.account_id = ANY($accountIds::uuid[]) AND j.entry_date <= $asOf
-        `, { bind: { accountIds, asOf }, type: QueryTypes.SELECT }),
-        db.query(`
-          SELECT j.source_type AS "sourceType",
-                 COALESCE(SUM(GREATEST(l.debit - l.credit, 0)), 0)::numeric(16,2)::text AS inflow,
-                 COALESCE(SUM(GREATEST(l.credit - l.debit, 0)), 0)::numeric(16,2)::text AS outflow
-          FROM accounting_journal_lines l
-          JOIN accounting_journals j ON j.id = l.journal_id
-          WHERE l.account_id = ANY($accountIds::uuid[])
-            AND j.entry_date >= $historyStart AND j.entry_date <= $asOf
-            AND j.source_type IN ('pos_sale', 'pos_sale_return', 'operating_expense')
-          GROUP BY j.source_type
-        `, { bind: { accountIds, historyStart, asOf }, type: QueryTypes.SELECT }),
-        cashFlowModels.AccountingOpenItem.findAll({
-          where: { status: { [Op.in]: ['open', 'partial'] } },
-          attributes: ['id', 'kind', 'reference', 'dueDate', 'total', 'settledAmount']
-        })
+        sqlRepository.statementAccountingJournalLines3({ accountIds, asOf }),
+        sqlRepository.statementAccountingJournalLines4({ accountIds, historyStart, asOf }),
+        dataRepository.forecastCashFlowAccountingOpenItemFindAll(cashFlowModels)
       ]);
       const openingBalance = toCents(balanceRows[0]?.balance ?? 0);
       const historyByType = new Map(historyRows.map((row) => [row.sourceType, row]));

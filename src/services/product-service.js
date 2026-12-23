@@ -1,18 +1,20 @@
 import { randomUUID } from 'node:crypto';
 import { mkdir, readFile, rename, unlink } from 'node:fs/promises';
-import { Op, UniqueConstraintError } from 'sequelize';
 import { basename, dirname, join, resolve } from 'node:path';
 import { config } from '../config/env.js';
 import { logger } from '../config/logger.js';
 import { ProductRepository } from '../repositories/product-repository.js';
-import { sequelize } from '../config/database.js';
-import { Product, ProductBarcodeAlias, ProductVariant } from '../config/models.js';
 import { productCreateMapper } from '../mappers/product-mapper.js';
 import { getVerifiedImageExtension } from '../utils/image-validation.js';
 import { AppError } from '../utils/errors.js';
 import { invalidatePublicProductListCache } from './product-list-cache.js';
 import { inventoryService as defaultInventoryService } from './inventory-service.js';
 import { productUnitConversionService } from './product-unit-conversion-service.js';
+import { ProductSqlRepository } from '../repositories/product-sql-repository.js';
+import { TransactionManager } from '../repositories/transaction-manager.js';
+import { ProductDataRepository } from '../repositories/product-data-repository.js';
+import { records } from '../repositories/record-repository.js';
+const dataRepository = new ProductDataRepository();
 
 const products = new ProductRepository();
 
@@ -37,16 +39,18 @@ function existingImagePath(imageUrl, uploadsDir) {
 export function createProductService({
   productRepository = products,
   uploadsDir = config.uploadsDir,
-  db = sequelize,
+  db,
   inventory = defaultInventoryService,
-  barcodeAliasModel = ProductBarcodeAlias,
-  variantModel = productRepository === products ? ProductVariant : null
+  barcodeAliasModel = ProductDataRepository.models.ProductBarcodeAlias,
+  variantModel = productRepository === products ? ProductDataRepository.models.ProductVariant : null
 } = {}) {
+  const transactionManager = new TransactionManager(db);
+  const sqlRepository = new ProductSqlRepository(db);
   async function syncProductVariant(variantProductId, values, transaction) {
     if (!variantModel) return;
     const existing = await variantModel.findOne({ where: { variantProductId }, transaction });
     if (!values.parentProductId) {
-      if (existing) await existing.destroy({ transaction });
+      if (existing) await records.destroy(existing, { transaction });
       return;
     }
     const variantValues = {
@@ -54,7 +58,7 @@ export function createProductService({
       variantProductId,
       attributes: values.variantAttributes ?? {}
     };
-    if (existing) await existing.update(variantValues, { transaction });
+    if (existing) await records.update(existing, variantValues, { transaction });
     else await variantModel.create({ id: randomUUID(), ...variantValues }, { transaction });
   }
 
@@ -155,17 +159,8 @@ export function createProductService({
     },
 
     async listProductDataQuality({ page = 1, limit = 20 }) {
-      const where = {
-        active: true,
-        [Op.or]: [
-          { imageUrl: null }, { category: null }, { category: '' },
-          { description: null }, { description: '' }, { unit: null }, { unit: '' }
-        ]
-      };
-      const result = await Product.findAndCountAll({
-        where, attributes: ['id', 'name', 'sku', 'category', 'description', 'imageUrl', 'unit'],
-        order: [['name', 'ASC']], limit, offset: (page - 1) * limit
-      });
+      const where = dataRepository.listProductDataQualityCondition();
+      const result = await dataRepository.listProductDataQualityProductFindAndCountAll(where, limit, page);
       return {
         data: result.rows.map((product) => {
           const row = product.get({ plain: true });
@@ -197,10 +192,7 @@ export function createProductService({
     async listProductBarcodeAliases(productId) {
       const product = await productRepository.findById(productId);
       if (!product) throw new AppError(404, 'PRODUCT_NOT_FOUND', 'Product not found');
-      return barcodeAliasModel.findAll({
-        where: { productId, active: true },
-        order: [['barcode', 'ASC']]
-      });
+      return dataRepository.listProductBarcodeAliasesProductBarcodeAliasFindAll(barcodeAliasModel, productId);
     },
 
     async createProductBarcodeAlias(productId, input, actorId = null) {
@@ -210,21 +202,14 @@ export function createProductService({
         throw new AppError(409, 'DUPLICATE_PRODUCT_BARCODE', 'Barcode ini sudah menjadi barcode utama produk');
       }
       const primaryBarcode = await productRepository.findByPrimaryBarcode(input.barcode);
-      const existingAlias = await barcodeAliasModel.findOne({
-        where: { barcode: input.barcode, active: true }
-      });
+      const existingAlias = await dataRepository.createProductBarcodeAliasProductBarcodeAliasFindOne(barcodeAliasModel, input);
       if (primaryBarcode || existingAlias) {
         throw new AppError(409, 'DUPLICATE_PRODUCT_BARCODE', 'Barcode sudah digunakan oleh produk lain');
       }
       try {
-        return await barcodeAliasModel.create({
-          productId,
-          barcode: input.barcode,
-          label: input.label ?? null,
-          createdBy: actorId
-        });
+        return await dataRepository.createProductBarcodeAliasProductBarcodeAliasCreate(barcodeAliasModel, productId, input, actorId);
       } catch (error) {
-        if (error instanceof UniqueConstraintError) {
+        if (dataRepository.createProductBarcodeAliasCondition(error)) {
           throw new AppError(409, 'DUPLICATE_PRODUCT_BARCODE', 'Barcode sudah digunakan oleh produk lain');
         }
         throw error;
@@ -232,11 +217,9 @@ export function createProductService({
     },
 
     async deactivateProductBarcodeAlias(productId, aliasId) {
-      const alias = await barcodeAliasModel.findOne({
-        where: { id: aliasId, productId, active: true }
-      });
+      const alias = await dataRepository.deactivateProductBarcodeAliasProductBarcodeAliasFindOne(barcodeAliasModel, aliasId, productId);
       if (!alias) throw new AppError(404, 'PRODUCT_BARCODE_ALIAS_NOT_FOUND', 'Barcode alias not found');
-      await alias.update({ active: false });
+      await records.update(alias, { active: false });
     },
 
     async createProduct(input, actorId = null) {
@@ -245,7 +228,7 @@ export function createProductService({
         productRepository.findBySkus([values.sku]),
         values.barcode ? productRepository.findByPrimaryBarcode(values.barcode) : null,
         values.barcode
-          ? barcodeAliasModel.findOne({ where: { barcode: values.barcode, active: true } })
+          ? dataRepository.createProductProductBarcodeAliasFindOne(barcodeAliasModel, values)
           : null
       ]);
       if (matchingSkus.length) {
@@ -257,7 +240,7 @@ export function createProductService({
       const initialStock = Number(values.stock ?? 0);
       try {
         const product = variantModel
-          ? await db.transaction(async (transaction) => {
+          ? await transactionManager.run(async (transaction) => {
               const created = await productRepository.create({ ...values, ...(initialStock > 0 ? { stock: 0 } : {}) }, transaction);
               await syncProductVariant(created.id, values, transaction);
               if (initialStock > 0) {
@@ -273,7 +256,7 @@ export function createProductService({
             })
           : initialStock <= 0
             ? await productRepository.create(values)
-            : await db.transaction(async (transaction) => {
+            : await transactionManager.run(async (transaction) => {
                 const created = await productRepository.create({ ...values, stock: 0 }, transaction);
                 await inventory.receive({
                   notes: 'Initial product stock',
@@ -287,8 +270,7 @@ export function createProductService({
         await invalidatePublicProductListCache();
         return product;
       } catch (error) {
-        if (error instanceof UniqueConstraintError &&
-            ['products_parent_variant_attributes_unique', 'product_variants_product_attributes_unique'].includes(error.original?.constraint)) {
+        if (dataRepository.createProductCondition(error)) {
           throw new AppError(409, 'DUPLICATE_PRODUCT_VARIANT', 'Varian dengan atribut yang sama sudah tersedia');
         }
         throw error;
@@ -301,8 +283,8 @@ export function createProductService({
       const existingProduct = hasReferences ? await productRepository.findById(id) : null;
       if (hasReferences && !existingProduct) throw new AppError(404, 'PRODUCT_NOT_FOUND', 'Product not found');
       try {
-        const updated = await db.transaction(async (transaction) => {
-          await db.query(`SELECT set_config('app.actor_id',:actor,true)`, { replacements: { actor: actorId ?? '' }, transaction });
+        const updated = await transactionManager.run(async (transaction) => {
+          await sqlRepository.updateProduct({ actor: actorId ?? '' }, transaction);
           const values = productCreateMapper(await validateReferences(input, existingProduct));
           const result = await productRepository.update(id, values, transaction);
           if (hasReferences) await syncProductVariant(id, values, transaction);
@@ -312,8 +294,7 @@ export function createProductService({
         await invalidatePublicProductListCache();
         return updated;
       } catch (error) {
-        if (error instanceof UniqueConstraintError &&
-            ['products_parent_variant_attributes_unique', 'product_variants_product_attributes_unique'].includes(error.original?.constraint)) {
+        if (dataRepository.updateProductCondition(error)) {
           throw new AppError(409, 'DUPLICATE_PRODUCT_VARIANT', 'Varian dengan atribut yang sama sudah tersedia');
         }
         throw error;
@@ -345,8 +326,8 @@ export function createProductService({
 
         const existing = await productRepository.findById(id);
         if (!existing) throw new AppError(404, 'PRODUCT_NOT_FOUND', 'Product not found');
-        const updated = await db.transaction(async (transaction) => {
-          await db.query(`SELECT set_config('app.actor_id',:actor,true)`, { replacements: { actor: actorId ?? '' }, transaction });
+        const updated = await transactionManager.run(async (transaction) => {
+          await sqlRepository.replaceProductImage({ actor: actorId ?? '' }, transaction);
           return productRepository.update(id, { imageUrl: `/uploads/products/${filename}` }, transaction);
         });
         if (!updated) throw new AppError(404, 'PRODUCT_NOT_FOUND', 'Product not found');

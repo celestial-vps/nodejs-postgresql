@@ -52,7 +52,7 @@ export class SaleRepository {
        LEFT JOIN products p ON p.id = si.product_id
        LEFT JOIN product_barcode_aliases pba ON pba.product_id = p.id AND pba.active = true
        LEFT JOIN inventory_warehouses w ON w.id = s.warehouse_id
-       WHERE (:branchScopeDisabled OR w.branch_id = ANY(CAST(:branchIds AS uuid[])))
+       WHERE (:branchScopeDisabled OR w.branch_id = ANY(ARRAY[:branchIds]::uuid[]))
          AND (
            s.id::text ILIKE '%' || :query || '%'
            OR (:phoneDigits <> '' AND regexp_replace(COALESCE(s.customer_phone, c.phone, ''), '[^0-9]', '', 'g') LIKE '%' || :phoneDigits || '%')
@@ -145,30 +145,15 @@ export class SaleRepository {
         include,
         raw: true
       }),
-      sequelize.query(
-        `SELECT si.product_name AS "productName", si.sku, SUM(si.quantity)::integer AS quantity,
-                SUM(si.line_total)::numeric(10,2) AS revenue
-         FROM sale_items si
-         INNER JOIN sales s ON s.id = si.sale_id
-         WHERE s.status = 'done' AND s.created_at >= $start AND s.created_at < $end
-           AND ($branchScopeDisabled OR EXISTS (
-             SELECT 1 FROM inventory_warehouses w
-             WHERE w.id = s.warehouse_id AND w.branch_id = ANY(CAST($branchIds AS uuid[]))
-           ))
-         GROUP BY si.product_name, si.sku
-         ORDER BY SUM(si.quantity) DESC, SUM(si.line_total) DESC
-         LIMIT $topLimit`,
-        {
-          bind: {
-            start,
-            end,
-            topLimit,
-            branchScopeDisabled: !Array.isArray(branchIds),
-            branchIds: Array.isArray(branchIds) ? branchIds : []
-          },
-          type: QueryTypes.SELECT
-        }
-      )
+      // Top products of the period by units, then revenue.
+      SaleItem.findAll({
+        attributes: ['productName', 'sku', [sequelize.cast(sequelize.fn('SUM', sequelize.col('SaleItem.quantity')), 'integer'), 'quantity'],
+          [sequelize.cast(sequelize.fn('SUM', sequelize.col('SaleItem.line_total')), 'numeric(10,2)'), 'revenue']],
+        include: [{ model: Sale, attributes: [], required: true, where: { status: 'done', createdAt: { [Op.gte]: start, [Op.lt]: end } }, include }],
+        group: [sequelize.col('SaleItem.product_name'), sequelize.col('SaleItem.sku')],
+        order: [[sequelize.fn('SUM', sequelize.col('SaleItem.quantity')), 'DESC'], [sequelize.fn('SUM', sequelize.col('SaleItem.line_total')), 'DESC']],
+        limit: topLimit, subQuery: false, raw: true
+      })
     ]);
   }
 }

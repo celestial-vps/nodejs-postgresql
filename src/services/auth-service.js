@@ -2,7 +2,6 @@ import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
 import { redis } from '../config/redis.js';
-import { sequelize } from '../config/database.js';
 import { config } from '../config/env.js';
 import { UserRepository } from '../repositories/user-repository.js';
 import { MfaRecoveryCodeRepository } from '../repositories/mfa-recovery-code-repository.js';
@@ -13,6 +12,8 @@ import { userDto } from '../mappers/user-mapper.js';
 import { createTotpUri, generateTotpSecret, verifyTotpCode } from './totp.js';
 import { decryptMfaSecret, encryptMfaSecret } from './mfa-secret-crypto.js';
 import { generateMfaRecoveryCodes, hashMfaRecoveryCode } from './mfa-recovery-codes.js';
+import { transactions } from '../repositories/transaction-manager.js';
+import { records } from '../repositories/record-repository.js';
 
 const users = new UserRepository();
 const recoveryCodes = new MfaRecoveryCodeRepository();
@@ -251,7 +252,7 @@ export async function confirmMfaEnrollment({ userId, currentSessionId, code }) {
   const counter = verifyTotpCode(secret, code);
   if (counter === null) throw new AppError(401, 'MFA_CODE_INVALID', 'Authenticator code is invalid');
   const generatedCodes = generateMfaRecoveryCodes();
-  await sequelize.transaction(async (transaction) => {
+  await transactions.run(async (transaction) => {
     const user = await users.findById(userId, { transaction, lock: transaction.LOCK.UPDATE });
     if (!user || user.mfaEnabled) {
       throw new AppError(409, 'MFA_STATE_CHANGED', 'MFA settings changed; reload account security');
@@ -283,7 +284,7 @@ export async function confirmMfaEnrollment({ userId, currentSessionId, code }) {
 
 export async function regenerateMfaRecoveryCodes({ userId, password, code }) {
   const generatedCodes = generateMfaRecoveryCodes();
-  await sequelize.transaction(async (transaction) => {
+  await transactions.run(async (transaction) => {
     const user = await users.findById(userId, { transaction, lock: transaction.LOCK.UPDATE });
     if (!user || !(await bcrypt.compare(password, user.passwordHash))) {
       throw new AppError(401, 'INVALID_CREDENTIALS', 'Password is incorrect');
@@ -316,7 +317,7 @@ export async function regenerateMfaRecoveryCodes({ userId, password, code }) {
 }
 
 export async function disableMfa({ userId, password, code }) {
-  await sequelize.transaction(async (transaction) => {
+  await transactions.run(async (transaction) => {
     const user = await users.findById(userId, { transaction, lock: transaction.LOCK.UPDATE });
     if (!user || !(await bcrypt.compare(password, user.passwordHash))) {
       throw new AppError(401, 'INVALID_CREDENTIALS', 'Password is incorrect');
@@ -479,13 +480,13 @@ export async function resetUserAccess({ actorId, userId, password, restoreAccoun
     throw new AppError(409, 'SELF_ACCESS_RESET_FORBIDDEN', 'Gunakan pengaturan keamanan untuk mereset akses akun sendiri');
   }
   const passwordHash = await bcrypt.hash(password, 12);
-  const result = await sequelize.transaction(async (transaction) => {
+  const result = await transactions.run(async (transaction) => {
     const user = await users.findById(userId, {
       transaction,
       lock: transaction.LOCK.UPDATE
     });
     if (!user) throw new AppError(404, 'USER_NOT_FOUND', 'User was not found');
-    await user.update({
+    await records.update(user, {
       passwordHash,
       authVersion: Number(user.authVersion ?? 0) + 1,
       mfaEnabled: false,

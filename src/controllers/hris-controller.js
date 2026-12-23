@@ -41,11 +41,11 @@ export const listMyAttendance = asyncHandler(async (request, response) => {
 });
 
 export const checkIn = asyncHandler(async (request, response) => {
-  response.status(201).json(successResponse(await hrisService.checkIn(request.user.id)));
+  response.status(201).json(successResponse(await hrisService.checkIn(request.user.id, request.body)));
 });
 
 export const checkOut = asyncHandler(async (request, response) => {
-  response.json(successResponse(await hrisService.checkOut(request.user.id)));
+  response.json(successResponse(await hrisService.checkOut(request.user.id, request.body)));
 });
 
 export const adjustAttendance = asyncHandler(async (request, response) => {

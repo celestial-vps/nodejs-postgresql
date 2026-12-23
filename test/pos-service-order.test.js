@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createPosServiceOrderService } from '../src/services/pos-service-order-service.js';
 import { posServiceOrderSchemas } from '../src/dto/pos-service-order-schemas.js';
+import { Customer, InventoryBalance, InventoryLocation, PosRental, Product } from '../src/config/models.js';
 
 const customerId = '00000000-0000-4000-8000-000000000001';
 const productId = '00000000-0000-4000-8000-000000000002';
@@ -159,13 +160,20 @@ test('service-ticket cost updates persist zero values rather than treating them 
   assert.equal(updateOptions.replacements.actualCost, 0);
 });
 
-test('rental checkout fails without stock and does not create a rental record', async () => {
+/** Active customer, product and location lookups are model calls. */
+function stubActiveReferences(t) {
+  t.mock.method(Customer, 'findAll', async () => [{ id: customerId }]);
+  t.mock.method(Product, 'findAll', async () => [{ id: productId }]);
+  t.mock.method(InventoryLocation, 'findAll', async () => [{ id: locationId }]);
+}
+
+test('rental checkout fails without stock and does not create a rental record', async (t) => {
   const executed = [];
+  stubActiveReferences(t);
+  t.mock.method(InventoryBalance, 'findAll', async () => [{ id: 'balance', on_hand: '2', reserved: '2' }]);
+  const rentals = t.mock.method(PosRental, 'create', async (values) => values);
   const db = {
     async query(sql) {
-      if (sql.includes('SELECT id FROM customers')) return [{ id: customerId }];
-      if (sql.includes('SELECT id FROM products')) return [{ id: productId }];
-      if (sql.includes('FROM inventory_locations')) return [{ id: locationId }];
       if (sql.includes('FROM inventory_balances')) return [{ id: 'balance', on_hand: '2', reserved: '2' }];
       executed.push(sql);
       return [];
@@ -178,15 +186,14 @@ test('rental checkout fails without stock and does not create a rental record', 
     dueAt: '2027-01-15T10:00:00Z', conditionBefore: { state: 'good' }
   }, actor), { code: 'INSUFFICIENT_AVAILABLE_STOCK', status: 409 });
   assert.equal(executed.some((sql) => sql.includes('INSERT INTO pos_rentals')), false);
+  assert.equal(rentals.mock.callCount(), 0);
 });
 
-test('layaway requires schedule total to match reserved product total', async () => {
+test('layaway requires schedule total to match reserved product total', async (t) => {
   let transactionCount = 0;
+  stubActiveReferences(t);
   const db = {
     async query(sql) {
-      if (sql.includes('SELECT id FROM customers')) return [{ id: customerId }];
-      if (sql.includes('FROM inventory_locations')) return [{ id: locationId }];
-      if (sql.includes('SELECT id FROM products')) return [{ id: productId }];
       throw new Error(`Unexpected query: ${sql}`);
     },
     async transaction(callback) {

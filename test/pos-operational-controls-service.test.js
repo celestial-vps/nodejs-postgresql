@@ -1,22 +1,20 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import {
+  AccountingOpenItem, PosBankStatementImport, PosBankStatementRow, PosCashFund, PosCashFundTransaction, Sale, SaleReturn
+} from '../src/config/models.js';
 import { createPosOperationalControlsService } from '../src/services/pos-operational-controls-service.js';
+import { fakeTransactionalDb, modelInstance } from './support/model-stubs.js';
 import { posOperationalControlsSchemas } from '../src/dto/pos-operational-controls-schemas.js';
 
-test('imprest fund replenishment must restore the exact fixed float', async () => {
-  const updates = [];
-  const db = {
-    async transaction(callback) {
-      return callback({});
-    },
-    async query(sql, options = {}) {
-      if (sql.includes('SELECT id, fixed_float')) {
-        return [{ id: 'fund-1', fixed_float: '100.00', balance: '80.00', active: true }];
-      }
-      updates.push({ sql, options });
-      return [{ id: 'fund-1' }];
-    }
-  };
+test('imprest fund replenishment must restore the exact fixed float', async (t) => {
+  const db = fakeTransactionalDb(async (sql) => { throw new Error(`Unexpected query: ${sql}`); });
+  t.mock.method(PosCashFund, 'findAll', async ({ lock }) => {
+    assert.equal(lock, true);
+    return [{ id: 'fund-1', fixed_float: '100.00', balance: '80.00', active: true }];
+  });
+  const balanceUpdate = t.mock.method(PosCashFund, 'update', async () => [1, [modelInstance({ id: 'fund-1' })]]);
+  const ledger = t.mock.method(PosCashFundTransaction, 'create', async (values) => values);
   const service = createPosOperationalControlsService({ db });
 
   await assert.rejects(service.postCashFundTransaction({
@@ -35,22 +33,19 @@ test('imprest fund replenishment must restore the exact fixed float', async () =
     description: 'Replenishment'
   }, 'admin-1');
   assert.equal(result.balance, '100.00');
-  assert.equal(updates.length, 2);
+  assert.equal(balanceUpdate.mock.callCount(), 1);
+  assert.equal(balanceUpdate.mock.calls[0].arguments[0].balance, '100.00');
+  assert.equal(ledger.mock.callCount(), 1);
+  assert.equal(ledger.mock.calls[0].arguments[1].transaction, db.testTransaction);
 });
 
-test('bank CSV import stores matching results without updating source transactions', async () => {
-  const inserts = [];
-  const db = {
-    async transaction(callback) {
-      return callback({});
-    },
-    async query(sql, options = {}) {
-      if (sql.includes('INSERT INTO pos_bank_statement_imports')) return [{ id: 'import-1' }];
-      if (sql.includes('FROM sales') || sql.includes('FROM accounting_open_items')) return [];
-      inserts.push(sql);
-      return [];
-    }
-  };
+test('bank CSV import stores matching results without updating source transactions', async (t) => {
+  const db = fakeTransactionalDb(async (sql) => { throw new Error(`Unexpected query: ${sql}`); });
+  t.mock.method(PosBankStatementImport, 'findOrCreate', async () => [{ id: 'import-1' }, true]);
+  for (const model of [Sale, AccountingOpenItem, SaleReturn]) t.mock.method(model, 'findAll', async () => []);
+  const sourceUpdates = [Sale, AccountingOpenItem].map((model) => t.mock.method(model, 'update', async () => [0]));
+  const rows = t.mock.method(PosBankStatementRow, 'create', async (values) => values);
+  const counts = t.mock.method(PosBankStatementImport, 'update', async () => [1]);
   const service = createPosOperationalControlsService({ db });
 
   const result = await service.importBankStatement({
@@ -68,9 +63,10 @@ test('bank CSV import stores matching results without updating source transactio
     matchedCount: 0,
     unmatchedCount: 1
   });
-  assert.equal(inserts.length, 2);
-  assert.ok(inserts.some((sql) => sql.includes('INSERT INTO pos_bank_statement_rows')));
-  assert.ok(inserts.every((sql) => !/UPDATE (sales|accounting_open_items)/i.test(sql)));
+  assert.equal(rows.mock.callCount(), 1);
+  assert.equal(rows.mock.calls[0].arguments[0].importId, 'import-1');
+  assert.deepEqual(counts.mock.calls[0].arguments[0], { matchedCount: 0, unmatchedCount: 1 });
+  assert.ok(sourceUpdates.every((update) => update.mock.callCount() === 0), 'source transactions stay untouched');
 });
 
 test('rejects malformed or oversized bank CSV input', async () => {

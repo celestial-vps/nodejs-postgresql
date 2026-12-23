@@ -1,54 +1,34 @@
-import { Op, QueryTypes } from 'sequelize';
-import { sequelize } from '../config/database.js';
-import {
-  InventoryBalance,
-  InventoryEvent,
-  InventoryLocation,
-  InventoryLot,
-  InventoryMovement,
-  InventoryReorderSetting,
-  InventoryReservation,
-  InventorySerial,
-  InventorySetting,
-  InventoryCycleCountTask,
-  InventoryStocktake,
-  InventoryStocktakeLine,
-  InventoryWarehouse,
-  StoreBranch,
-  Product,
-  RawMaterial,
-  UserBranchAccess
-} from '../config/models.js';
 import { AppError } from '../utils/errors.js';
 import { assertUserCanAccessWarehouse } from './branch-access-service.js';
 import { beginInventoryOperation, completeInventoryOperation } from '../utils/inventory-idempotency.js';
 import { postInventoryAdjustmentJournal } from './accounting-service.js';
+import { InventoryRepository } from '../repositories/inventory-repository.js';
+import { TransactionManager } from '../repositories/transaction-manager.js';
+import { InventoryDataRepository } from '../repositories/inventory-data-repository.js';
+import { records } from '../repositories/record-repository.js';
+const dataRepository = new InventoryDataRepository();
 
 const keyFor = (itemType, itemId) => itemType === 'product'
   ? { itemType, productId: itemId, rawMaterialId: null }
   : { itemType, productId: null, rawMaterialId: itemId };
 
 export function createInventoryService({
-  db = sequelize,
+  db,
   accountingPoster = postInventoryAdjustmentJournal
 } = {}) {
+  const transactionManager = new TransactionManager(db);
+  const sqlRepository = new InventoryRepository(db);
   async function getItem(itemType, itemId, transaction, lock = false) {
-    const Model = itemType === 'product' ? Product : RawMaterial;
-    const item = await Model.findByPk(itemId, {
-      transaction,
-      ...(lock ? { lock: transaction.LOCK.UPDATE } : {})
-    });
+    const Model = dataRepository.itemModel(itemType);
+    const item = await dataRepository.getItemModelFindByPk(Model, itemId, transaction, lock);
     if (!item || !item.active) throw new AppError(404, 'INVENTORY_ITEM_NOT_FOUND', 'Barang tidak ditemukan atau nonaktif');
     return item;
   }
 
   async function getLocation(locationId, transaction, lock = false, branchIds = null) {
-    const location = await InventoryLocation.findByPk(locationId, {
-      transaction,
-      ...(lock ? { lock: transaction.LOCK.UPDATE } : {})
-    });
+    const location = await dataRepository.getLocationInventoryLocationFindByPk(locationId, transaction, lock);
     const warehouse = location
-      ? await InventoryWarehouse.findByPk(location.warehouseId, { transaction })
+      ? await dataRepository.getLocationInventoryWarehouseFindByPk(location, transaction)
       : null;
     if (location) location.setDataValue('warehouse', warehouse);
     if (!location?.active || !warehouse?.active) {
@@ -66,30 +46,26 @@ export function createInventoryService({
 
   async function assertWarehouseAccess(warehouseId, branchIds, transaction) {
     if (!Array.isArray(branchIds)) return;
-    const warehouse = await InventoryWarehouse.findByPk(warehouseId, { attributes: ['id', 'branchId'], transaction });
+    const warehouse = await dataRepository.assertWarehouseAccessInventoryWarehouseFindByPk(warehouseId, transaction);
     if (!warehouse) throw new AppError(404, 'WAREHOUSE_NOT_FOUND', 'Gudang tidak ditemukan');
     assertBranchAccess(warehouse.branchId, branchIds);
   }
 
   async function branchLocationIds(branchIds) {
     if (!Array.isArray(branchIds)) return null;
-    const locations = await InventoryLocation.findAll({
-      attributes: ['id'],
-      include: [{ model: InventoryWarehouse, as: 'warehouse', attributes: [], required: true,
-        where: { branchId: { [Op.in]: branchIds } } }]
-    });
+    const locations = await dataRepository.branchLocationIdsInventoryLocationFindAll(branchIds);
     return locations.map(({ id }) => id);
   }
 
   async function defaultLocation(transaction, warehouseId, branchIds = null) {
-    const setting = warehouseId ? null : await InventorySetting.findByPk('default', { transaction });
+    const setting = warehouseId ? null : await dataRepository.defaultLocationInventorySettingFindByPk(transaction);
     const warehouse = warehouseId
-      ? await InventoryWarehouse.findByPk(warehouseId, { transaction })
+      ? await dataRepository.defaultLocationInventoryWarehouseFindByPk(warehouseId, transaction)
       : Array.isArray(branchIds)
-      ? await InventoryWarehouse.findOne({ where: { branchId: { [Op.in]: branchIds }, active: true }, order: [['isPosDefault', 'DESC'], ['name', 'ASC']], transaction })
+      ? await dataRepository.defaultLocationInventoryWarehouseFindOne(branchIds, transaction)
       : setting
-      ? await InventoryWarehouse.findByPk(setting.defaultWarehouseId, { transaction })
-      : await InventoryWarehouse.findOne({ where: { isPosDefault: true, active: true }, transaction });
+      ? await dataRepository.defaultLocationInventoryWarehouseFindByPk2(setting, transaction)
+      : await dataRepository.defaultLocationInventoryWarehouseFindOne2(transaction);
     if (warehouseId && !warehouse?.active) {
       throw new AppError(400, 'INVALID_POS_WAREHOUSE', 'Gudang POS yang dipilih tidak aktif atau tidak ditemukan');
     }
@@ -97,11 +73,7 @@ export function createInventoryService({
       Array.isArray(branchIds) ? 'WAREHOUSE_NOT_FOUND' : 'INVENTORY_CONFIGURATION_ERROR',
       Array.isArray(branchIds) ? 'Tidak ada gudang aktif pada cabang akun' : 'Gudang POS default tidak tersedia');
     assertBranchAccess(warehouse.branchId, branchIds);
-    const location = await InventoryLocation.findOne({
-      where: { warehouseId: warehouse.id, active: true, locationType: 'storage' },
-      order: [['code', 'ASC']],
-      transaction
-    });
+    const location = await dataRepository.defaultLocationInventoryLocationFindOne(warehouse, transaction);
     if (warehouseId && !location) {
       throw new AppError(409, 'POS_WAREHOUSE_UNAVAILABLE', 'Gudang POS yang dipilih tidak memiliki lokasi aktif');
     }
@@ -110,29 +82,15 @@ export function createInventoryService({
   }
 
   async function getBalance(itemType, itemId, locationId, transaction, lock = false) {
-    const [balance] = await InventoryBalance.findOrCreate({
-      where: { ...keyFor(itemType, itemId), locationId },
-      defaults: {
-        ...keyFor(itemType, itemId),
-        locationId,
-        onHand: '0',
-        reserved: '0',
-        averageCost: '0'
-      },
-      transaction,
-      ...(lock ? { lock: transaction.LOCK.UPDATE } : {})
-    });
-    if (lock) await balance.reload({ transaction, lock: transaction.LOCK.UPDATE });
+    const [balance] = await dataRepository.getBalanceInventoryBalanceFindOrCreate(keyFor, itemType, itemId, locationId, transaction, lock);
+    if (lock) await records.reload(balance, { transaction, lock: transaction.LOCK.UPDATE });
     return balance;
   }
 
   async function consumeReservationForSale({
     reservationId, saleId, itemId, quantity, serialNumbers, actorId, warehouseId
   }, event, transaction) {
-    const reservation = await InventoryReservation.findByPk(reservationId, {
-      transaction,
-      lock: transaction.LOCK.UPDATE
-    });
+    const reservation = await dataRepository.consumeReservationForSaleInventoryReservationFindByPk(reservationId, transaction);
     if (!reservation || reservation.status !== 'reserved') {
       throw new AppError(409, 'RESERVATION_UNAVAILABLE', 'Reservasi tidak tersedia untuk checkout');
     }
@@ -154,18 +112,9 @@ export function createInventoryService({
           [...reservedSerials].sort().join('\n') !== [...(serialNumbers ?? [])].sort().join('\n')) {
         throw new AppError(409, 'RESERVATION_SERIAL_MISMATCH', 'Nomor seri checkout harus sama dengan serial yang direservasi');
       }
-      const rows = await InventorySerial.findAll({
-        where: {
-          ...keyFor('product', itemId),
-          locationId: location.id,
-          status: 'reserved',
-          serialNumber: { [Op.in]: reservedSerials }
-        },
-        transaction,
-        lock: transaction.LOCK.UPDATE
-      });
+      const rows = await dataRepository.consumeReservationForSaleInventorySerialFindAll(keyFor, itemId, location, reservedSerials, transaction);
       if (rows.length !== reservedSerials.length) throw new AppError(409, 'RESERVATION_SERIAL_UNAVAILABLE', 'Serial reservasi tidak tersedia');
-      for (const serial of rows) await serial.update({ status: 'available' }, { transaction });
+      for (const serial of rows) await records.update(serial, { status: 'available' }, { transaction });
     } else if ((reservation.serialNumbers ?? []).length || (serialNumbers ?? []).length) {
       throw new AppError(400, 'SERIALS_NOT_ALLOWED', 'Reservasi ini tidak mendukung nomor seri');
     }
@@ -174,8 +123,8 @@ export function createInventoryService({
     if (reserved < -0.000001) {
       throw new AppError(409, 'RESERVATION_BALANCE_MISMATCH', 'Saldo reservasi inventory tidak konsisten');
     }
-    await balance.update({ reserved: Math.max(0, reserved).toFixed(3) }, { transaction });
-    await reservation.update({ status: 'checkout', saleId }, { transaction });
+    await records.update(balance, { reserved: Math.max(0, reserved).toFixed(3) }, { transaction });
+    await records.update(reservation, { status: 'checkout', saleId }, { transaction });
     const result = await consumeFromLocation({
       itemType: 'product',
       itemId,
@@ -187,50 +136,31 @@ export function createInventoryService({
   }
 
   async function syncLegacyStock(itemType, itemId, transaction) {
-    const rows = await InventoryBalance.findAll({
-      where: keyFor(itemType, itemId),
-      attributes: ['onHand', 'averageCost'],
-      transaction
-    });
+    const rows = await dataRepository.syncLegacyStockInventoryBalanceFindAll(keyFor, itemType, itemId, transaction);
     const quantity = rows.reduce((sum, row) => sum + Number(row.onHand), 0);
     const weightedValue = rows.reduce((sum, row) => sum + Number(row.onHand) * Number(row.averageCost), 0);
     const average = quantity ? (weightedValue / quantity).toFixed(2) : '0.00';
-    const Model = itemType === 'product' ? Product : RawMaterial;
-    const item = await Model.findByPk(itemId, { transaction });
+    const Model = dataRepository.itemModel(itemType);
+    const item = await dataRepository.syncLegacyStockModelFindByPk(Model, itemId, transaction);
     if (item) {
-      await item.update(itemType === 'product'
+      await records.update(item, itemType === 'product'
         ? { stock: Math.round(quantity), costPrice: average }
         : { stock: quantity.toFixed(3), unitCost: average }, { transaction });
     }
   }
 
   async function createEvent({ eventType, reference = null, notes = null, actorId = null, occurredAt }, transaction) {
-    return InventoryEvent.create({
-      eventType, reference, notes, actorId, ...(occurredAt ? { occurredAt } : {})
-    }, { transaction });
+    return dataRepository.createEventInventoryEventCreate(eventType, reference, notes, actorId, occurredAt, transaction);
   }
 
   async function movement({ eventId, itemType, itemId, locationId, lotId = null, serialId = null, quantityDelta, unitCost }, transaction) {
     const quantity = Number(quantityDelta);
     const value = Math.round(quantity * Number(unitCost) * 100) / 100;
-    return InventoryMovement.create({
-      eventId,
-      ...keyFor(itemType, itemId),
-      locationId,
-      lotId,
-      serialId,
-      quantityDelta: quantity.toFixed(3),
-      unitCost: Number(unitCost).toFixed(4),
-      valueDelta: value.toFixed(2)
-    }, { transaction });
+    return dataRepository.movementInventoryMovementCreate(eventId, keyFor, itemType, itemId, locationId, lotId, serialId, quantity, unitCost, value, transaction);
   }
 
   async function postInventoryValueChange(event, transaction) {
-    const movements = await InventoryMovement.findAll({
-      where: { eventId: event.id },
-      attributes: ['valueDelta'],
-      transaction
-    });
+    const movements = await dataRepository.postInventoryValueChangeInventoryMovementFindAll(event, transaction);
     const valueCents = movements.reduce((sum, row) => sum + Math.round(Number(row.valueDelta) * 100), 0);
     if (!valueCents) return null;
     return accountingPoster({
@@ -269,28 +199,14 @@ export function createInventoryService({
     const newQty = oldQty + qty;
     const oldValue = oldQty * Number(balance.averageCost);
     const newAverage = newQty ? ((oldValue + qty * Number(unitCost)) / newQty).toFixed(4) : Number(unitCost).toFixed(4);
-    const lot = await InventoryLot.create({
-      ...keyFor(itemType, itemId),
-      locationId,
-      lotNumber: input.lotNumber?.trim() || `RCV-${event.id.slice(0, 8).toUpperCase()}`,
-      expiryDate: input.expiryDate ?? null,
-      receivedQuantity: qty.toFixed(3),
-      onHand: qty.toFixed(3),
-      unitCost: Number(unitCost).toFixed(4)
-    }, { transaction });
-    await balance.update({ onHand: newQty.toFixed(3), averageCost: newAverage }, { transaction });
+    const lot = await dataRepository.receiveIntoLocationInventoryLotCreate(keyFor, itemType, itemId, locationId, input, event, qty, unitCost, transaction);
+    await records.update(balance, { onHand: newQty.toFixed(3), averageCost: newAverage }, { transaction });
     const serialRows = input.existingSerialRows ?? (serialNumbers.length
-      ? await InventorySerial.bulkCreate(serialNumbers.map((serialNumber) => ({
-          ...keyFor(itemType, itemId),
-          locationId,
-          lotId: lot.id,
-          serialNumber: serialNumber.trim(),
-          status: 'available'
-        })), { transaction })
+      ? await dataRepository.receiveIntoLocationInventorySerialBulkCreate(serialNumbers, keyFor, itemType, itemId, locationId, lot, transaction)
       : []);
     if (input.existingSerialRows) {
       for (const serial of serialRows) {
-        await serial.update({ locationId, lotId: lot.id, status: 'available' }, { transaction });
+        await records.update(serial, { locationId, lotId: lot.id, status: 'available' }, { transaction });
       }
     }
     if (serialRows.length) {
@@ -328,42 +244,20 @@ export function createInventoryService({
       if (!Number.isInteger(quantity) || serialNumbers.length !== quantity) {
         throw new AppError(400, 'SERIALS_REQUIRED', 'Pilih satu nomor seri untuk setiap unit');
       }
-      serialRows = await InventorySerial.findAll({
-        where: {
-          ...keyFor(itemType, itemId),
-          locationId,
-          status: 'available',
-          serialNumber: { [Op.in]: serialNumbers }
-        },
-        transaction,
-        lock: transaction.LOCK.UPDATE
-      });
+      serialRows = await dataRepository.consumeFromLocationInventorySerialFindAll(keyFor, itemType, itemId, locationId, serialNumbers, transaction);
       if (serialRows.length !== quantity) throw new AppError(409, 'SERIAL_UNAVAILABLE', 'Satu atau lebih nomor seri tidak tersedia di lokasi');
       if (blockHeldInventory && serialRows.some((serial) => serial.isOnHold)) {
         throw new AppError(409, 'RECALLED_STOCK_BLOCKED', 'Nomor seri ditahan dan tidak dapat dijual atau dipindahkan');
       }
       const serialLotIds = serialRows.map((serial) => serial.lotId).filter(Boolean);
-      if (blockHeldInventory && serialLotIds.length && await InventoryLot.findOne({
-        where: { id: { [Op.in]: serialLotIds }, isOnHold: true },
-        transaction,
-        lock: transaction.LOCK.UPDATE
-      })) {
+      if (blockHeldInventory && serialLotIds.length && await dataRepository.consumeFromLocationInventoryLotFindOne(serialLotIds, transaction)) {
         throw new AppError(409, 'RECALLED_STOCK_BLOCKED', 'Lot nomor seri ditahan dan tidak dapat dijual atau dipindahkan');
       }
     } else if (serialNumbers.length) {
       throw new AppError(400, 'SERIALS_NOT_ALLOWED', 'Nomor seri hanya berlaku untuk barang serial');
     }
 
-    const allLots = await InventoryLot.findAll({
-      where: { ...keyFor(itemType, itemId), locationId, onHand: { [Op.gt]: 0 } },
-      order: [
-        [sequelize.literal('CASE WHEN expiry_date IS NULL THEN 1 ELSE 0 END'), 'ASC'],
-        ['expiryDate', 'ASC'],
-        ['receivedAt', 'ASC']
-      ],
-      transaction,
-      lock: transaction.LOCK.UPDATE
-    });
+    const allLots = await dataRepository.consumeFromLocationInventoryLotFindAll(keyFor, itemType, itemId, locationId, transaction);
     const recalledLots = blockHeldInventory ? allLots.filter((lot) => lot.isOnHold) : [];
     const lots = blockHeldInventory ? allLots.filter((lot) => !lot.isOnHold) : allLots;
     let remaining = quantity;
@@ -395,12 +289,12 @@ export function createInventoryService({
     const unitCost = Number(balance.averageCost);
     const value = quantity * unitCost;
     for (const allocation of allocations) {
-      await allocation.lot.update({ onHand: (Number(allocation.lot.onHand) - allocation.quantity).toFixed(3) }, { transaction });
+      await records.update(allocation.lot, { onHand: (Number(allocation.lot.onHand) - allocation.quantity).toFixed(3) }, { transaction });
       if (allocation.serial) {
         const status = ['writeoff', 'stocktake', 'adjustment'].includes(event.eventType)
           ? 'written_off'
           : 'sold';
-        await allocation.serial.update({ status }, { transaction });
+        await records.update(allocation.serial, { status }, { transaction });
       }
       await movement({
         eventId: event.id, itemType, itemId, locationId,
@@ -408,79 +302,28 @@ export function createInventoryService({
         quantityDelta: -allocation.quantity, unitCost
       }, transaction);
     }
-    await balance.update({ onHand: (Number(balance.onHand) - quantity).toFixed(3) }, { transaction });
+    await records.update(balance, { onHand: (Number(balance.onHand) - quantity).toFixed(3) }, { transaction });
     await syncLegacyStock(itemType, itemId, transaction);
     return { balance, unitCost, value: Math.round(value * 100) / 100, allocations };
   }
 
   async function listWarehouses(branchIds = null) {
-    return InventoryWarehouse.findAll({
-      ...(Array.isArray(branchIds) ? { where: { branchId: { [Op.in]: branchIds } } } : {}),
-      include: [
-        { model: StoreBranch, as: 'branch', attributes: ['id', 'code', 'name', 'active'] },
-        { model: InventoryLocation, as: 'locations', where: { active: true }, required: false }
-      ],
-      order: [['name', 'ASC'], [{ model: InventoryLocation, as: 'locations' }, 'code', 'ASC']]
-    });
+    return dataRepository.listWarehousesInventoryWarehouseFindAll(branchIds);
   }
 
   async function listPosWarehouses(user) {
     let where = { active: true };
     if (user.role !== 'admin') {
-      const assignments = await UserBranchAccess.findAll({
-        where: { userId: user.id },
-        attributes: ['branchId']
-      });
-      where.branchId = { [Op.in]: assignments.map((assignment) => assignment.branchId) };
+      const assignments = await dataRepository.listPosWarehousesUserBranchAccessFindAll(user);
+      where.branchId = dataRepository.listPosWarehousesCondition(assignments);
     }
-    return InventoryWarehouse.findAll({
-      where,
-      include: [
-        { model: StoreBranch, as: 'branch', attributes: ['id', 'code', 'name'], where: { active: true }, required: true },
-        { model: InventoryLocation, as: 'locations', where: { active: true }, required: true }
-      ],
-      order: [['name', 'ASC'], [{ model: InventoryLocation, as: 'locations' }, 'code', 'ASC']]
-    });
+    return dataRepository.listPosWarehousesInventoryWarehouseFindAll(where);
   }
 
   async function posAvailability(warehouseId, productIds) {
     if (!productIds.length) return new Map();
     const { location } = await defaultLocation(null, warehouseId);
-    const [balances, products, heldLots, heldSerials] = await Promise.all([
-      InventoryBalance.findAll({
-        where: {
-          itemType: 'product',
-          productId: { [Op.in]: productIds },
-          locationId: location.id
-        },
-        attributes: ['productId', 'onHand', 'reserved']
-      }),
-      Product.findAll({
-        where: { id: { [Op.in]: productIds } },
-        attributes: ['id', 'trackingMode']
-      }),
-      InventoryLot.findAll({
-        where: {
-          itemType: 'product',
-          productId: { [Op.in]: productIds },
-          locationId: location.id,
-          onHand: { [Op.gt]: 0 },
-          isOnHold: true
-        },
-        attributes: ['productId', 'onHand']
-      }),
-      db.query(
-        `SELECT s.product_id AS "productId", COUNT(*)::numeric AS quantity
-         FROM inventory_serials s
-         LEFT JOIN inventory_lots l ON l.id = s.lot_id
-         WHERE s.product_id IN (:productIds)
-           AND s.location_id = :locationId
-           AND s.status = 'available'
-           AND (s.is_on_hold OR COALESCE(l.is_on_hold, false))
-         GROUP BY s.product_id`,
-        { replacements: { productIds, locationId: location.id }, type: QueryTypes.SELECT }
-      )
-    ]);
+    const [balances, products, heldLots, heldSerials] = await Promise.all(dataRepository.posAvailabilityCondition(productIds, location, sqlRepository));
     const availability = new Map(productIds.map((productId) => [productId, 0]));
     for (const balance of balances) {
       availability.set(
@@ -527,50 +370,7 @@ export function createInventoryService({
       ...(Array.isArray(branchIds) ? { branchIds } : {}),
       ...(search ? { search: `%${search.replace(/[\\%_]/g, '\\$&')}%` } : {})
     };
-    const rows = await db.query(
-      `WITH catalog AS (
-         SELECT 'product'::text AS item_type, id AS item_id, sku, name, unit,
-                min_stock::numeric AS default_reorder_point
-         FROM products WHERE active = true
-         UNION ALL
-         SELECT 'raw-material'::text AS item_type, id AS item_id, sku, name, unit,
-                reorder_level::numeric AS default_reorder_point
-         FROM raw_materials WHERE active = true
-       ), stock_by_warehouse AS (
-         SELECT b.item_type, COALESCE(b.product_id, b.raw_material_id) AS item_id,
-                w.id AS warehouse_id,
-                SUM(b.on_hand - b.reserved)::numeric AS available
-         FROM inventory_balances b
-         INNER JOIN inventory_locations l ON l.id = b.location_id AND l.active = true
-         INNER JOIN inventory_warehouses w ON w.id = l.warehouse_id AND w.active = true
-         WHERE true ${warehouseFilter}
-         GROUP BY b.item_type, COALESCE(b.product_id, b.raw_material_id), w.id
-       ), stock AS (
-         SELECT item_type, item_id, SUM(available)::numeric AS available
-         FROM stock_by_warehouse
-         GROUP BY item_type, item_id
-       ), thresholds AS (
-         SELECT c.item_type, c.item_id, c.sku, c.name, c.unit,
-                COALESCE(s.available, 0)::numeric AS available,
-                ${reorderPointExpression}::numeric AS reorder_point,
-                ${reorderQuantityExpression}::numeric AS reorder_quantity
-         FROM catalog c
-         LEFT JOIN stock s ON s.item_type = c.item_type AND s.item_id = c.item_id
-         ${settingJoin}
-       )
-       SELECT c.item_type AS "itemType", c.item_id AS "itemId", c.sku, c.name, c.unit,
-              c.available,
-              c.reorder_point AS "reorderPoint",
-              GREATEST(c.reorder_quantity - c.available, 0)::numeric AS "suggestedQuantity",
-              COUNT(*) OVER()::integer AS "totalCount"
-       FROM thresholds c
-       WHERE c.reorder_point > 0
-         AND c.available <= c.reorder_point
-         ${searchFilter}
-       ORDER BY c.sku, c.item_type, c.item_id
-       LIMIT :limit OFFSET :offset`,
-      { replacements, type: QueryTypes.SELECT }
-    );
+    const rows = await sqlRepository.offset([warehouseFilter, reorderPointExpression, reorderQuantityExpression, settingJoin, searchFilter], replacements);
     return {
       data: rows.map((row) => ({
         ...row,
@@ -598,101 +398,7 @@ export function createInventoryService({
     const searchFilter = search
       ? 'AND (COALESCE(p.name, rm.name) ILIKE :search OR COALESCE(p.sku, rm.sku) ILIKE :search)'
       : '';
-    const rows = await db.query(
-      `WITH movement_totals AS (
-         SELECT m.item_type, m.product_id, m.raw_material_id, m.location_id,
-                COALESCE(SUM(m.quantity_delta) FILTER (WHERE e.occurred_at < :start), 0)::numeric AS opening_quantity,
-                COALESCE(SUM(m.value_delta) FILTER (WHERE e.occurred_at < :start), 0)::numeric AS opening_value,
-                SUM(m.quantity_delta)::numeric AS closing_quantity,
-                SUM(m.value_delta)::numeric AS closing_value,
-                COALESCE(SUM(-m.value_delta) FILTER (
-                  WHERE e.event_type IN ('sale', 'return') AND e.occurred_at >= :start
-                ), 0)::numeric AS cost_of_goods_sold,
-                MAX(e.occurred_at) AS last_movement_at
-         FROM inventory_movements m
-         INNER JOIN inventory_events e ON e.id = m.event_id
-         INNER JOIN inventory_locations l ON l.id = m.location_id
-         INNER JOIN inventory_warehouses w ON w.id = l.warehouse_id
-         WHERE e.occurred_at < :endExclusive
-           ${warehouseFilter}
-         GROUP BY m.item_type, m.product_id, m.raw_material_id, m.location_id
-       ), lot_balances AS (
-         SELECT m.item_type, m.product_id, m.raw_material_id, m.location_id, m.lot_id,
-                SUM(m.quantity_delta)::numeric AS quantity
-         FROM inventory_movements m
-         INNER JOIN inventory_events e ON e.id = m.event_id
-         INNER JOIN inventory_locations l ON l.id = m.location_id
-         INNER JOIN inventory_warehouses w ON w.id = l.warehouse_id
-         WHERE e.occurred_at < :endExclusive
-           AND m.lot_id IS NOT NULL
-           ${warehouseFilter}
-         GROUP BY m.item_type, m.product_id, m.raw_material_id, m.location_id, m.lot_id
-         HAVING SUM(m.quantity_delta) > 0
-       ), lot_aging AS (
-         SELECT lb.item_type, lb.product_id, lb.raw_material_id, lb.location_id,
-                SUM(lb.quantity) FILTER (WHERE :toDate::date - il.received_at::date BETWEEN 0 AND 30)::numeric AS age_0_30,
-                SUM(lb.quantity) FILTER (WHERE :toDate::date - il.received_at::date BETWEEN 31 AND 90)::numeric AS age_31_90,
-                SUM(lb.quantity) FILTER (WHERE :toDate::date - il.received_at::date > 90)::numeric AS age_over_90
-         FROM lot_balances lb
-         INNER JOIN inventory_lots il ON il.id = lb.lot_id
-         GROUP BY lb.item_type, lb.product_id, lb.raw_material_id, lb.location_id
-       ), inventory_rows AS (
-         SELECT mt.item_type AS "itemType",
-                COALESCE(mt.product_id, mt.raw_material_id) AS "itemId",
-                COALESCE(p.name, rm.name) AS "itemName",
-                COALESCE(p.sku, rm.sku) AS sku,
-                COALESCE(p.unit, rm.unit) AS unit,
-                w.id AS "warehouseId", w.name AS "warehouseName",
-                l.id AS "locationId", l.name AS "locationName",
-                mt.opening_quantity AS "openingQuantity",
-                mt.opening_value AS "openingValue",
-                mt.closing_quantity AS "closingQuantity",
-                mt.closing_value AS "closingValue",
-                mt.cost_of_goods_sold AS "costOfGoodsSold",
-                ((mt.opening_value + mt.closing_value) / 2)::numeric AS "averageInventoryValue",
-                (mt.last_movement_at::date - :toDate::date) * -1 AS "daysSinceLastMovement",
-                mt.last_movement_at AS "lastMovementAt",
-                COALESCE(la.age_0_30, 0)::numeric AS "age0To30Quantity",
-                COALESCE(la.age_31_90, 0)::numeric AS "age31To90Quantity",
-                COALESCE(la.age_over_90, 0)::numeric AS "ageOver90Quantity",
-                GREATEST(mt.closing_quantity - COALESCE(la.age_0_30, 0) -
-                  COALESCE(la.age_31_90, 0) - COALESCE(la.age_over_90, 0), 0)::numeric AS "untrackedAgeQuantity",
-                (mt.closing_quantity > 0 AND mt.last_movement_at < (:toDate::date - :deadStockDays)) AS "isDeadStock"
-         FROM movement_totals mt
-         INNER JOIN inventory_locations l ON l.id = mt.location_id
-         INNER JOIN inventory_warehouses w ON w.id = l.warehouse_id
-         LEFT JOIN products p ON mt.item_type = 'product' AND p.id = mt.product_id
-         LEFT JOIN raw_materials rm ON mt.item_type = 'raw-material' AND rm.id = mt.raw_material_id
-         LEFT JOIN lot_aging la
-           ON la.item_type = mt.item_type
-          AND la.product_id IS NOT DISTINCT FROM mt.product_id
-          AND la.raw_material_id IS NOT DISTINCT FROM mt.raw_material_id
-          AND la.location_id = mt.location_id
-         WHERE mt.closing_quantity <> 0
-           ${searchFilter}
-       ), filtered AS (
-         SELECT *, CASE WHEN "averageInventoryValue" > 0
-           THEN "costOfGoodsSold" / "averageInventoryValue" ELSE 0 END AS "turnoverRatio"
-         FROM inventory_rows
-       ), totals AS (
-         SELECT COUNT(*)::integer AS "totalItems",
-                COALESCE(SUM("closingValue"), 0)::numeric AS "totalValue",
-                COALESCE(SUM("costOfGoodsSold"), 0)::numeric AS "totalCostOfGoodsSold",
-                COALESCE(SUM("averageInventoryValue"), 0)::numeric AS "summaryAverageInventoryValue",
-                COALESCE(SUM("closingValue") FILTER (WHERE "isDeadStock"), 0)::numeric AS "deadStockValue",
-                COUNT(*) FILTER (WHERE "isDeadStock")::integer AS "deadStockItems"
-         FROM filtered
-       ), page_rows AS (
-         SELECT * FROM filtered
-         ORDER BY "itemName", sku, "warehouseName", "locationName"
-         LIMIT :limit OFFSET :offset
-       )
-       SELECT totals.*, page_rows.*
-       FROM totals
-       LEFT JOIN page_rows ON true
-       ORDER BY page_rows."itemName", page_rows.sku, page_rows."warehouseName", page_rows."locationName"`,
-      {
-        replacements: {
+    const rows = await sqlRepository.reportInventory([warehouseFilter, warehouseFilter, searchFilter], {
           start: `${from}T00:00:00.000Z`,
           endExclusive: new Date(new Date(`${to}T00:00:00.000Z`).getTime() + 86400000).toISOString(),
           toDate: to,
@@ -702,10 +408,7 @@ export function createInventoryService({
           ...(warehouseId ? { warehouseId } : {}),
           ...(Array.isArray(branchIds) ? { branchIds } : {}),
           ...(search ? { search: `%${search.replace(/[\\%_]/g, '\\$&')}%` } : {})
-        },
-        type: QueryTypes.SELECT
-      }
-    );
+        });
     const summary = rows[0] ?? {};
     const data = rows.filter((row) => row.itemId !== null).map((row) => ({
       itemType: row.itemType,
@@ -756,21 +459,7 @@ export function createInventoryService({
 
   async function getOperationsMetrics(branchIds = null) {
     if (Array.isArray(branchIds) && branchIds.length === 0) return { pendingApprovals: 0, draftStocktakes: 0, expiredLots: 0, expiringLots: 0, inventoryValue: '0.00', measuredAt: new Date() };
-    const [metrics] = await db.query(
-      `SELECT
-         (SELECT COUNT(*) FROM inventory_approvals a WHERE a.status = 'pending' AND (:branchIds::uuid[] IS NULL OR a.branch_id = ANY(:branchIds::uuid[])))::integer AS "pendingApprovals",
-         (SELECT COUNT(*) FROM inventory_stocktakes st JOIN inventory_locations sl ON sl.id = st.location_id JOIN inventory_warehouses sw ON sw.id = sl.warehouse_id WHERE st.status = 'draft' AND (:branchIds::uuid[] IS NULL OR sw.branch_id = ANY(:branchIds::uuid[])))::integer AS "draftStocktakes",
-         (SELECT COUNT(*) FROM inventory_lots lot
-           JOIN inventory_locations ll ON ll.id = lot.location_id JOIN inventory_warehouses lw ON lw.id = ll.warehouse_id
-           WHERE lot.on_hand > 0 AND lot.expiry_date < CURRENT_DATE AND (:branchIds::uuid[] IS NULL OR lw.branch_id = ANY(:branchIds::uuid[])))::integer AS "expiredLots",
-         (SELECT COUNT(*) FROM inventory_lots lot
-           JOIN inventory_locations ll ON ll.id = lot.location_id JOIN inventory_warehouses lw ON lw.id = ll.warehouse_id
-           WHERE lot.on_hand > 0 AND lot.expiry_date >= CURRENT_DATE
-             AND lot.expiry_date < CURRENT_DATE + INTERVAL '30 days' AND (:branchIds::uuid[] IS NULL OR lw.branch_id = ANY(:branchIds::uuid[])))::integer AS "expiringLots",
-         COALESCE((SELECT SUM(b.on_hand * b.average_cost) FROM inventory_balances b JOIN inventory_locations bl ON bl.id = b.location_id JOIN inventory_warehouses bw ON bw.id = bl.warehouse_id WHERE (:branchIds::uuid[] IS NULL OR bw.branch_id = ANY(:branchIds::uuid[]))), 0)::numeric AS "inventoryValue",
-         NOW() AS "measuredAt"`,
-      { replacements: { branchIds: Array.isArray(branchIds) ? `{${branchIds.join(',')}}` : null }, type: QueryTypes.SELECT }
-    );
+    const [metrics] = await sqlRepository.getOperationsMetrics({ branchIds: Array.isArray(branchIds) ? branchIds : null });
     return {
       pendingApprovals: Number(metrics.pendingApprovals),
       draftStocktakes: Number(metrics.draftStocktakes),
@@ -813,15 +502,13 @@ export function createInventoryService({
 
     async getReorderSetting({ warehouseId, itemType, itemId }, branchIds = null) {
       await assertWarehouseAccess(warehouseId, branchIds);
-      const Model = itemType === 'product' ? Product : RawMaterial;
-      const item = await Model.findByPk(itemId);
+      const Model = dataRepository.itemModel(itemType);
+      const item = await dataRepository.getReorderSettingModelFindByPk(Model, itemId);
       if (!item || !item.active) throw new AppError(404, 'INVENTORY_ITEM_NOT_FOUND', 'Barang tidak ditemukan atau nonaktif');
-      const warehouse = await InventoryWarehouse.findByPk(warehouseId);
+      const warehouse = await dataRepository.getReorderSettingInventoryWarehouseFindByPk(warehouseId);
       if (!warehouse?.active) throw new AppError(404, 'WAREHOUSE_NOT_FOUND', 'Gudang aktif tidak ditemukan');
       const key = itemType === 'product' ? { productId: itemId } : { rawMaterialId: itemId };
-      const setting = await InventoryReorderSetting.findOne({
-        where: { warehouseId, itemType, ...key }
-      });
+      const setting = await dataRepository.getReorderSettingInventoryReorderSettingFindOne(warehouseId, itemType, key);
       const fallbackPoint = Number(itemType === 'product' ? item.minStock : item.reorderLevel);
       const reorderPoint = Number(setting?.reorderPoint ?? fallbackPoint);
       return {
@@ -835,35 +522,19 @@ export function createInventoryService({
     },
 
     async saveReorderSetting(input, branchIds = null) {
-      return db.transaction(async (transaction) => {
+      return transactionManager.run(async (transaction) => {
         await assertWarehouseAccess(input.warehouseId, branchIds, transaction);
-        const warehouse = await InventoryWarehouse.findByPk(input.warehouseId, {
-          transaction,
-          lock: transaction.LOCK.UPDATE
-        });
+        const warehouse = await dataRepository.saveReorderSettingInventoryWarehouseFindByPk(input, transaction);
         if (!warehouse?.active) throw new AppError(404, 'WAREHOUSE_NOT_FOUND', 'Gudang aktif tidak ditemukan');
-        const Model = input.itemType === 'product' ? Product : RawMaterial;
-        const item = await Model.findByPk(input.itemId, {
-          transaction,
-          lock: transaction.LOCK.UPDATE
-        });
+        const Model = dataRepository.itemModel(input.itemType);
+        const item = await dataRepository.saveReorderSettingModelFindByPk(Model, input, transaction);
         if (!item || !item.active) throw new AppError(404, 'INVENTORY_ITEM_NOT_FOUND', 'Barang tidak ditemukan atau nonaktif');
         const key = input.itemType === 'product'
           ? { productId: input.itemId, rawMaterialId: null }
           : { productId: null, rawMaterialId: input.itemId };
-        const [setting, created] = await InventoryReorderSetting.findOrCreate({
-          where: { warehouseId: input.warehouseId, itemType: input.itemType, ...key },
-          defaults: {
-            warehouseId: input.warehouseId,
-            itemType: input.itemType,
-            ...key,
-            reorderPoint: input.reorderPoint,
-            reorderQuantity: input.reorderQuantity
-          },
-          transaction
-        });
+        const [setting, created] = await dataRepository.saveReorderSettingInventoryReorderSettingFindOrCreate(input, key, transaction);
         if (!created) {
-          await setting.update({
+          await records.update(setting, {
             reorderPoint: input.reorderPoint,
             reorderQuantity: input.reorderQuantity
           }, { transaction });
@@ -880,71 +551,41 @@ export function createInventoryService({
     },
 
     async createWarehouse(input, branchIds = null) {
-      return db.transaction(async (transaction) => {
+      return transactionManager.run(async (transaction) => {
         if (Array.isArray(branchIds) && !input.branchId && branchIds.length === 1) input.branchId = branchIds[0];
         if (Array.isArray(branchIds) && (!input.branchId || !branchIds.some((id) => String(id).toLowerCase() === String(input.branchId).toLowerCase()))) {
           throw new AppError(403, 'BRANCH_ACCESS_DENIED', 'Pilih cabang yang ditugaskan ke akun');
         }
         const branch = input.branchId
-          ? await StoreBranch.findOne({
-              where: { id: input.branchId, active: true },
-              transaction,
-              lock: transaction.LOCK.UPDATE
-            })
-          : await StoreBranch.findOne({
-              where: { code: 'MAIN', active: true },
-              transaction,
-              lock: transaction.LOCK.UPDATE
-            });
+          ? await dataRepository.createWarehouseStoreBranchFindOne(input, transaction)
+          : await dataRepository.createWarehouseStoreBranchFindOne2(transaction);
         if (!branch) throw new AppError(400, 'INVALID_BRANCH', 'Cabang aktif tidak ditemukan');
-        const warehouse = await InventoryWarehouse.create({
-          code: input.code,
-          name: input.name,
-          branchId: branch.id,
-          isPosDefault: false
-        }, { transaction });
-        await InventoryLocation.create({
-          warehouseId: warehouse.id,
-          code: 'MAIN',
-          name: input.locationName || 'Lokasi Utama'
-        }, { transaction });
-        return warehouse.reload({
-          include: [
-            { model: StoreBranch, as: 'branch', attributes: ['id', 'code', 'name'] },
-            { model: InventoryLocation, as: 'locations' }
-          ],
-          transaction
-        });
+        const warehouse = await dataRepository.createWarehouseInventoryWarehouseCreate(input, branch, transaction);
+        await dataRepository.createWarehouseInventoryLocationCreate(warehouse, input, transaction);
+        return records.reload(warehouse, dataRepository.createWarehouseCondition(transaction));
       });
     },
 
     async setDefaultWarehouse(warehouseId, branchIds = null) {
-      return db.transaction(async (transaction) => {
+      return transactionManager.run(async (transaction) => {
         await assertWarehouseAccess(warehouseId, branchIds, transaction);
-        const warehouse = await InventoryWarehouse.findByPk(warehouseId, { transaction, lock: transaction.LOCK.UPDATE });
+        const warehouse = await dataRepository.setDefaultWarehouseInventoryWarehouseFindByPk2(warehouseId, transaction);
         if (!warehouse?.active) throw new AppError(404, 'WAREHOUSE_NOT_FOUND', 'Gudang aktif tidak ditemukan');
-        const location = await InventoryLocation.findOne({
-          where: { warehouseId, active: true, locationType: 'storage' },
-          transaction
-        });
+        const location = await dataRepository.setDefaultWarehouseInventoryLocationFindOne(warehouseId, transaction);
         if (!location) throw new AppError(409, 'WAREHOUSE_HAS_NO_LOCATION', 'Gudang harus memiliki lokasi aktif');
-        await InventoryWarehouse.update({ isPosDefault: false }, { where: { isPosDefault: true }, transaction });
-        await warehouse.update({ isPosDefault: true }, { transaction });
-        const [setting] = await InventorySetting.findOrCreate({
-          where: { id: 'default' },
-          defaults: { defaultWarehouseId: warehouseId },
-          transaction
-        });
-        await setting.update({ defaultWarehouseId: warehouseId }, { transaction });
+        await dataRepository.setDefaultWarehouseInventoryWarehouseUpdate(transaction);
+        await records.update(warehouse, { isPosDefault: true }, { transaction });
+        const [setting] = await dataRepository.setDefaultWarehouseInventorySettingFindOrCreate(warehouseId, transaction);
+        await records.update(setting, { defaultWarehouseId: warehouseId }, { transaction });
         return warehouse;
       });
     },
 
     async createLocation(warehouseId, input, branchIds = null) {
       await assertWarehouseAccess(warehouseId, branchIds);
-      const warehouse = await InventoryWarehouse.findByPk(warehouseId);
+      const warehouse = await dataRepository.createLocationInventoryWarehouseFindByPk(warehouseId);
       if (!warehouse?.active) throw new AppError(404, 'WAREHOUSE_NOT_FOUND', 'Gudang aktif tidak ditemukan');
-      return InventoryLocation.create({ warehouseId, ...input });
+      return dataRepository.createLocationInventoryLocationCreate(warehouseId, input);
     },
 
     async listBalances({ locationId, search = '', page = 1, limit = 20 } = {}, branchIds = null) {
@@ -952,29 +593,8 @@ export function createInventoryService({
       const locationIds = await branchLocationIds(branchIds);
       if (locationIds && !locationIds.length) return { data: [], pagination: { page, limit, total: 0 } };
       const escaped = search.replace(/[\\%_]/g, '\\$&');
-      const where = {
-        ...(locationId ? { locationId } : locationIds ? { locationId: { [Op.in]: locationIds } } : {}),
-        ...(search ? {
-          [Op.or]: [
-            { '$product.sku$': { [Op.iLike]: `%${escaped}%` } },
-            { '$product.name$': { [Op.iLike]: `%${escaped}%` } },
-            { '$rawMaterial.sku$': { [Op.iLike]: `%${escaped}%` } },
-            { '$rawMaterial.name$': { [Op.iLike]: `%${escaped}%` } }
-          ]
-        } : {})
-      };
-      const result = await InventoryBalance.findAndCountAll({
-        where,
-        include: [
-          { model: Product, as: 'product', attributes: ['id', 'sku', 'name', 'unit', 'trackingMode'], required: false },
-          { model: RawMaterial, as: 'rawMaterial', attributes: ['id', 'sku', 'name', 'unit', 'trackingMode'], required: false },
-          { model: InventoryLocation, as: 'location', attributes: ['id', 'code', 'name', 'warehouseId'] }
-        ],
-        order: [['itemType', 'ASC'], ['locationId', 'ASC'], ['productId', 'ASC'], ['rawMaterialId', 'ASC']],
-        limit,
-        offset: (page - 1) * limit,
-        distinct: true
-      });
+      const where = dataRepository.listBalancesCondition(locationId, locationIds, search, escaped);
+      const result = await dataRepository.listBalancesInventoryBalanceFindAndCountAll(where, limit, page);
       const data = result.rows.map((balance) => {
         const row = balance.get({ plain: true });
         const item = row.product ?? row.rawMaterial;
@@ -1001,23 +621,8 @@ export function createInventoryService({
       if (locationId) await getLocation(locationId, null, false, branchIds);
       const locationIds = await branchLocationIds(branchIds);
       if (locationIds && !locationIds.length) return { data: [], pagination: { page, limit, total: 0 } };
-      const where = {
-        ...(itemId ? { [Op.or]: [{ productId: itemId }, { rawMaterialId: itemId }] } : {}),
-        ...(locationId ? { locationId } : locationIds ? { locationId: { [Op.in]: locationIds } } : {})
-      };
-      const result = await InventoryMovement.findAndCountAll({
-        where,
-        include: [
-          { model: InventoryEvent, as: 'event' },
-          { model: Product, as: 'product', attributes: ['name', 'sku'], required: false },
-          { model: RawMaterial, as: 'rawMaterial', attributes: ['name', 'sku'], required: false },
-          { model: InventoryLocation, as: 'location', attributes: ['name', 'code'] }
-        ],
-        order: [['createdAt', 'DESC']],
-        limit,
-        offset: (page - 1) * limit,
-        distinct: true
-      });
+      const where = dataRepository.listMovementsCondition(itemId, locationId, locationIds);
+      const result = await dataRepository.listMovementsInventoryMovementFindAndCountAll(where, limit, page);
       return { data: result.rows, pagination: { page, limit, total: result.count } };
     },
 
@@ -1026,18 +631,7 @@ export function createInventoryService({
       if (locationIds && !locationIds.length) return { data: [], pagination: { page, limit, total: 0 } };
       const today = new Date();
       const to = new Date(today.getTime() + days * 86400000).toISOString().slice(0, 10);
-      const result = await InventoryLot.findAndCountAll({
-        where: { expiryDate: { [Op.ne]: null, [Op.lte]: to }, onHand: { [Op.gt]: 0 }, ...(locationIds ? { locationId: { [Op.in]: locationIds } } : {}) },
-        include: [
-          { model: Product, as: 'product', attributes: ['name', 'sku'], required: false },
-          { model: RawMaterial, as: 'rawMaterial', attributes: ['name', 'sku'], required: false },
-          { model: InventoryLocation, as: 'location', attributes: ['name', 'code'] }
-        ],
-        order: [['expiryDate', 'ASC'], ['lotNumber', 'ASC']],
-        limit,
-        offset: (page - 1) * limit,
-        distinct: true
-      });
+      const result = await dataRepository.listExpiringLotsInventoryLotFindAndCountAll(to, locationIds, limit, page);
       return { data: result.rows, pagination: { page, limit, total: result.count } };
     },
 
@@ -1060,7 +654,7 @@ export function createInventoryService({
         if (!input.accountingManaged) await postInventoryValueChange(event, transaction);
         return { eventId: event.id, locationId: location.id, lines: results };
       };
-      return existingTransaction ? receiveInTransaction(existingTransaction) : db.transaction(receiveInTransaction);
+      return existingTransaction ? receiveInTransaction(existingTransaction) : transactionManager.run(receiveInTransaction);
     },
 
     async writeOff(input, actorId, transaction, branchIds = null) {
@@ -1124,7 +718,7 @@ export function createInventoryService({
         await postInventoryValueChange(event, transaction);
         return { eventId: event.id };
       };
-      return existingTransaction ? adjustInTransaction(existingTransaction) : db.transaction(adjustInTransaction);
+      return existingTransaction ? adjustInTransaction(existingTransaction) : transactionManager.run(adjustInTransaction);
     },
 
     async adjustAtDefault(input, actorId, existingTransaction, branchIds = null) {
@@ -1165,7 +759,7 @@ export function createInventoryService({
         await postInventoryValueChange(event, transaction);
         return { eventId: event.id };
       };
-      return existingTransaction ? adjustInTransaction(existingTransaction) : db.transaction(adjustInTransaction);
+      return existingTransaction ? adjustInTransaction(existingTransaction) : transactionManager.run(adjustInTransaction);
     },
 
     async transfer(input, actorId, existingTransaction, branchIds = null) {
@@ -1200,17 +794,17 @@ export function createInventoryService({
         await postInventoryValueChange(event, transaction);
         return { eventId: event.id };
       };
-      return existingTransaction ? transferInTransaction(existingTransaction) : db.transaction(transferInTransaction);
+      return existingTransaction ? transferInTransaction(existingTransaction) : transactionManager.run(transferInTransaction);
     },
 
     async updateTracking(itemType, itemId, trackingMode) {
-      return db.transaction(async (transaction) => {
+      return transactionManager.run(async (transaction) => {
         const item = await getItem(itemType, itemId, transaction, true);
-        const balances = await InventoryBalance.findAll({ where: keyFor(itemType, itemId), transaction });
+        const balances = await dataRepository.updateTrackingInventoryBalanceFindAll(keyFor, itemType, itemId, transaction);
         if (balances.some((balance) => Number(balance.onHand) > 0)) {
           throw new AppError(409, 'TRACKING_CHANGE_REQUIRES_ZERO_STOCK', 'Kosongkan atau transfer stok sebelum mengganti metode pelacakan');
         }
-        await item.update({ trackingMode }, { transaction });
+        await records.update(item, { trackingMode }, { transaction });
         return item;
       });
     },
@@ -1220,14 +814,11 @@ export function createInventoryService({
       if (locationId) await getLocation(locationId, null, false, branchIds);
       const locationIds = await branchLocationIds(branchIds);
       if (locationIds && !locationIds.length) return [];
-      return InventorySerial.findAll({
-        where: { ...keyFor(itemType, itemId), ...(locationId ? { locationId } : locationIds ? { locationId: { [Op.in]: locationIds } } : {}), status: 'available' },
-        order: [['serialNumber', 'ASC']]
-      });
+      return dataRepository.listSerialsInventorySerialFindAll(keyFor, itemType, itemId, locationId, locationIds);
     },
 
     async createStocktake(input, actorId, branchIds = null) {
-      return db.transaction(async (transaction) => {
+      return transactionManager.run(async (transaction) => {
         const idempotency = await beginInventoryOperation(
           db,
           transaction,
@@ -1236,39 +827,24 @@ export function createInventoryService({
           { ...input, actorId }
         );
         if (idempotency.replay) {
-          const previous = await InventoryStocktake.findByPk(idempotency.entityId, {
-            include: [{ model: InventoryStocktakeLine, as: 'lines' }],
-            transaction
-          });
+          const previous = await dataRepository.createStocktakeInventoryStocktakeFindByPk(idempotency, transaction);
           if (!previous) throw new AppError(409, 'IDEMPOTENT_OPERATION_RESULT_MISSING', 'Hasil stock opname terdahulu tidak ditemukan');
           return previous;
         }
         const location = await getLocation(input.locationId, transaction, false, branchIds);
         let cycleCountTask = null;
         if (input.cycleCountTaskId) {
-          cycleCountTask = await InventoryCycleCountTask.findByPk(input.cycleCountTaskId, {
-            transaction,
-            lock: transaction.LOCK.UPDATE
-          });
+          cycleCountTask = await dataRepository.createStocktakeInventoryCycleCountTaskFindByPk(input, transaction);
           if (!cycleCountTask || cycleCountTask.locationId !== location.id ||
               cycleCountTask.status !== 'in_progress') {
             throw new AppError(409, 'CYCLE_COUNT_TASK_INVALID', 'Tugas cycle count harus berjalan dan menggunakan lokasi yang sama');
           }
-          const existingStocktake = await InventoryStocktake.findOne({
-            where: { cycleCountTaskId: cycleCountTask.id },
-            transaction
-          });
+          const existingStocktake = await dataRepository.createStocktakeInventoryStocktakeFindOne(cycleCountTask, transaction);
           if (existingStocktake) {
             throw new AppError(409, 'CYCLE_COUNT_TASK_ALREADY_LINKED', 'Tugas cycle count sudah memiliki stock opname');
           }
         }
-        const stocktake = await InventoryStocktake.create({
-          locationId: location.id,
-          cycleCountTaskId: cycleCountTask?.id ?? null,
-          countDate: input.countDate,
-          notes: input.notes ?? null,
-          createdBy: actorId
-        }, { transaction });
+        const stocktake = await dataRepository.createStocktakeInventoryStocktakeCreate(location, cycleCountTask, input, actorId, transaction);
         for (const line of input.lines) {
           const item = await getItem(line.itemType, line.itemId, transaction, true);
           const balance = await getBalance(line.itemType, line.itemId, location.id, transaction, true);
@@ -1281,12 +857,7 @@ export function createInventoryService({
             throw new AppError(400, 'STOCKTAKE_SERIAL_MISMATCH', 'Nomor seri hasil hitung harus unik dan sama dengan jumlah fisik');
           }
           if (item.trackingMode === 'serial_number') {
-            const existing = await InventorySerial.findAll({
-              where: { ...keyFor(line.itemType, line.itemId), locationId: location.id, status: 'available' },
-              attributes: ['serialNumber'],
-              transaction,
-              lock: transaction.LOCK.UPDATE
-            });
+            const existing = await dataRepository.createStocktakeInventorySerialFindAll(keyFor, line, location, transaction);
             expectedSerialNumbers = existing.map((serial) => serial.serialNumber).sort();
             if (expectedSerialNumbers.length !== Number(balance.onHand)) {
               throw new AppError(409, 'SERIAL_STOCK_MISMATCH', 'Jumlah serial tersedia tidak sama dengan saldo barang');
@@ -1296,20 +867,10 @@ export function createInventoryService({
               (!line.lotNumber?.trim() || !line.expiryDate)) {
             throw new AppError(400, 'BATCH_REQUIRED', 'Batch dan kedaluwarsa wajib saat hasil hitung menambah stok batch');
           }
-          await InventoryStocktakeLine.create({
-            stocktakeId: stocktake.id,
-            ...keyFor(line.itemType, line.itemId),
-            expectedQuantity: Number(balance.onHand).toFixed(3),
-            countedQuantity: count.toFixed(3),
-            unitCost: Number(balance.averageCost).toFixed(4),
-            lotNumber: line.lotNumber ?? null,
-            expiryDate: line.expiryDate ?? null,
-            expectedSerialNumbers,
-            serialNumbers
-          }, { transaction });
+          await dataRepository.createStocktakeInventoryStocktakeLineCreate(stocktake, keyFor, line, balance, count, expectedSerialNumbers, serialNumbers, transaction);
         }
         await completeInventoryOperation(db, transaction, 'stocktake', input.idempotencyKey, stocktake.id);
-        return stocktake.reload({ include: [{ model: InventoryStocktakeLine, as: 'lines' }], transaction });
+        return records.reload(stocktake, dataRepository.createStocktakeCondition2(transaction));
       });
     },
 
@@ -1317,27 +878,13 @@ export function createInventoryService({
       if (locationId) await getLocation(locationId, null, false, branchIds);
       const locationIds = await branchLocationIds(branchIds);
       if (locationIds && !locationIds.length) return { data: [], pagination: { page, limit, total: 0 } };
-      const result = await InventoryStocktake.findAndCountAll({
-        where: locationId ? { locationId } : locationIds ? { locationId: { [Op.in]: locationIds } } : {},
-        include: [
-          { model: InventoryLocation, as: 'location', attributes: ['name', 'code'] },
-          { model: InventoryStocktakeLine, as: 'lines' }
-        ],
-        order: [['createdAt', 'DESC']],
-        limit,
-        offset: (page - 1) * limit,
-        distinct: true
-      });
+      const result = await dataRepository.listStocktakesInventoryStocktakeFindAndCountAll(locationId, locationIds, limit, page);
       return { data: result.rows, pagination: { page, limit, total: result.count } };
     },
 
     async postStocktake(id, actorId, existingTransaction) {
       const postInTransaction = async (transaction) => {
-        const stocktake = await InventoryStocktake.findByPk(id, {
-          include: [{ model: InventoryStocktakeLine, as: 'lines' }],
-          transaction,
-          lock: transaction.LOCK.UPDATE
-        });
+        const stocktake = await dataRepository.postInTransactionInventoryStocktakeFindByPk(id, transaction);
         if (!stocktake) throw new AppError(404, 'STOCKTAKE_NOT_FOUND', 'Stock opname tidak ditemukan');
         if (stocktake.status !== 'draft') throw new AppError(409, 'STOCKTAKE_ALREADY_POSTED', 'Stock opname sudah diposting');
         const event = await createEvent({
@@ -1401,25 +948,22 @@ export function createInventoryService({
             }
           }
         }
-        await stocktake.update({ status: 'posted', postedAt: new Date() }, { transaction });
+        await records.update(stocktake, { status: 'posted', postedAt: new Date() }, { transaction });
         if (stocktake.cycleCountTaskId) {
-          const task = await InventoryCycleCountTask.findByPk(stocktake.cycleCountTaskId, {
-            transaction,
-            lock: transaction.LOCK.UPDATE
-          });
+          const task = await dataRepository.postInTransactionInventoryCycleCountTaskFindByPk(stocktake, transaction);
           if (!task || task.status !== 'in_progress') {
             throw new AppError(409, 'CYCLE_COUNT_TASK_INVALID', 'Tugas cycle count tidak lagi berjalan');
           }
-          await task.update({ status: 'completed' }, { transaction });
+          await records.update(task, { status: 'completed' }, { transaction });
         }
         await postInventoryValueChange(event, transaction);
         return stocktake;
       };
-      return existingTransaction ? postInTransaction(existingTransaction) : db.transaction(postInTransaction);
+      return existingTransaction ? postInTransaction(existingTransaction) : transactionManager.run(postInTransaction);
     },
 
     async defaultPosWarehouse() {
-      return db.transaction(async (transaction) => (await defaultLocation(transaction)).warehouse);
+      return transactionManager.run(async (transaction) => (await defaultLocation(transaction)).warehouse);
     },
 
     async reservePosSale({ saleId, items, actorId, actorRole, warehouseId }, transaction) {
@@ -1459,13 +1003,9 @@ export function createInventoryService({
     },
 
     async completePosSale({ saleId }, transaction) {
-      const reservations = await InventoryReservation.findAll({
-        where: { saleId, status: 'checkout' },
-        transaction,
-        lock: transaction.LOCK.UPDATE
-      });
+      const reservations = await dataRepository.completePosSaleInventoryReservationFindAll(saleId, transaction);
       for (const reservation of reservations) {
-        await reservation.update({ status: 'fulfilled', fulfilledAt: new Date() }, { transaction });
+        await records.update(reservation, { status: 'fulfilled', fulfilledAt: new Date() }, { transaction });
       }
     },
 
@@ -1475,18 +1015,18 @@ export function createInventoryService({
       }, transaction);
       for (const allocation of allocations) {
         const serial = allocation.serialId
-          ? await InventorySerial.findByPk(allocation.serialId, { transaction, lock: transaction.LOCK.UPDATE })
+          ? await dataRepository.restorePosSaleReturnInventorySerialFindByPk(allocation, transaction)
           : null;
         if (allocation.serialId && (!serial || serial.status !== 'sold')) {
           throw new AppError(409, 'RETURN_SERIAL_UNAVAILABLE', 'Nomor seri tidak lagi berstatus terjual');
         }
         if (serial) {
-          await serial.update({ status: allocation.restock ? 'available' : 'returned' }, { transaction });
+          await records.update(serial, { status: allocation.restock ? 'available' : 'returned' }, { transaction });
         }
         if (!allocation.restock) continue;
 
         const lot = allocation.lotId
-          ? await InventoryLot.findByPk(allocation.lotId, { transaction, lock: transaction.LOCK.UPDATE })
+          ? await dataRepository.restorePosSaleReturnInventoryLotFindByPk(allocation, transaction)
           : null;
         if (!lot || lot.locationId !== allocation.locationId || lot.productId !== allocation.itemId) {
           throw new AppError(409, 'RETURN_LOT_UNAVAILABLE', 'Lot asal untuk barang retur tidak tersedia');
@@ -1497,8 +1037,8 @@ export function createInventoryService({
         const newQuantity = oldQuantity + quantity;
         const inventoryValue = oldQuantity * Number(balance.averageCost) +
           quantity * Number(allocation.unitCost);
-        await lot.update({ onHand: (Number(lot.onHand) + quantity).toFixed(3) }, { transaction });
-        await balance.update({
+        await records.update(lot, { onHand: (Number(lot.onHand) + quantity).toFixed(3) }, { transaction });
+        await records.update(balance, {
           onHand: newQuantity.toFixed(3),
           averageCost: newQuantity ? (inventoryValue / newQuantity).toFixed(4) : '0.0000'
         }, { transaction });
@@ -1518,32 +1058,24 @@ export function createInventoryService({
     },
 
     async releasePosSale({ saleId, actorId }, transaction) {
-      const saleEvent = await InventoryEvent.findOne({
-        where: { eventType: 'sale', reference: saleId },
-        transaction,
-        lock: transaction.LOCK.UPDATE
-      });
+      const saleEvent = await dataRepository.releasePosSaleInventoryEventFindOne(saleId, transaction);
       if (!saleEvent) throw new AppError(409, 'SALE_INVENTORY_EVENT_NOT_FOUND', 'Mutasi stok POS tidak ditemukan untuk transaksi ini');
-      const saleMovements = await InventoryMovement.findAll({
-        where: { eventId: saleEvent.id, itemType: 'product' },
-        transaction,
-        lock: transaction.LOCK.UPDATE
-      });
+      const saleMovements = await dataRepository.releasePosSaleInventoryMovementFindAll(saleEvent, transaction);
       const event = await createEvent({
         eventType: 'sale_release', reference: saleId, notes: 'POS payment failed; stock released', actorId
       }, transaction);
       for (const stockMovement of saleMovements) {
         const balance = await getBalance('product', stockMovement.productId, stockMovement.locationId, transaction, true);
         const lot = stockMovement.lotId
-          ? await InventoryLot.findByPk(stockMovement.lotId, { transaction, lock: transaction.LOCK.UPDATE })
+          ? await dataRepository.releasePosSaleInventoryLotFindByPk(stockMovement, transaction)
           : null;
         if (!lot) throw new AppError(409, 'SALE_RELEASE_LOT_MISSING', 'Lot untuk mutasi POS tidak ditemukan');
         const quantity = Math.abs(Number(stockMovement.quantityDelta));
-        await lot.update({ onHand: (Number(lot.onHand) + quantity).toFixed(3) }, { transaction });
-        await balance.update({ onHand: (Number(balance.onHand) + quantity).toFixed(3) }, { transaction });
+        await records.update(lot, { onHand: (Number(lot.onHand) + quantity).toFixed(3) }, { transaction });
+        await records.update(balance, { onHand: (Number(balance.onHand) + quantity).toFixed(3) }, { transaction });
         if (stockMovement.serialId) {
-          const serial = await InventorySerial.findByPk(stockMovement.serialId, { transaction, lock: transaction.LOCK.UPDATE });
-          if (serial) await serial.update({ status: 'available' }, { transaction });
+          const serial = await dataRepository.releasePosSaleInventorySerialFindByPk(stockMovement, transaction);
+          if (serial) await records.update(serial, { status: 'available' }, { transaction });
         }
         await movement({
           eventId: event.id, itemType: 'product', itemId: stockMovement.productId, locationId: stockMovement.locationId,
@@ -1551,29 +1083,21 @@ export function createInventoryService({
         }, transaction);
         await syncLegacyStock('product', stockMovement.productId, transaction);
       }
-      const reservations = await InventoryReservation.findAll({
-        where: { saleId, status: 'checkout' },
-        transaction,
-        lock: transaction.LOCK.UPDATE
-      });
+      const reservations = await dataRepository.releasePosSaleInventoryReservationFindAll(saleId, transaction);
       for (const reservation of reservations) {
         const itemId = reservation.productId ?? reservation.rawMaterialId;
         const balance = await getBalance('product', itemId, reservation.locationId, transaction, true);
-        await balance.update({
+        await records.update(balance, {
           reserved: (Number(balance.reserved) + Number(reservation.quantity)).toFixed(3)
         }, { transaction });
         for (const serialNumber of reservation.serialNumbers ?? []) {
-          const serial = await InventorySerial.findOne({
-            where: { ...keyFor('product', itemId), locationId: reservation.locationId, serialNumber },
-            transaction,
-            lock: transaction.LOCK.UPDATE
-          });
+          const serial = await dataRepository.releasePosSaleInventorySerialFindOne(keyFor, itemId, reservation, serialNumber, transaction);
           if (!serial || serial.status !== 'available') {
             throw new AppError(409, 'RESERVATION_SERIAL_RESTORE_FAILED', 'Serial reservasi gagal dipulihkan setelah pembayaran ditolak');
           }
-          await serial.update({ status: 'reserved' }, { transaction });
+          await records.update(serial, { status: 'reserved' }, { transaction });
         }
-        await reservation.update({ status: 'reserved', saleId: null }, { transaction });
+        await records.update(reservation, { status: 'reserved', saleId: null }, { transaction });
       }
     }
   };

@@ -1,6 +1,7 @@
+import { pageOptions, searchWhere } from './resource-list-query.js';
 import { Op } from 'sequelize';
 import { Equipment } from '../config/models.js';
-import { pageOptions, pagedResult, searchWhere } from '../utils/resource-list-query.js';
+import { pagedResult } from './resource-list-query.js';
 
 export class EquipmentRepository {
   findPage(query, branchIds = null) {

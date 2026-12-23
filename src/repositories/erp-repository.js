@@ -1,10 +1,33 @@
-import { Op, QueryTypes, literal } from 'sequelize';
+import { Op, col, fn, literal } from 'sequelize';
 import { sequelize } from '../config/database.js';
 import {
-  Customer, Equipment, InventoryLoss, InventoryWarehouse, Product, Purchase, PurchaseItem, RawMaterial,
-  Sale, SaleItem, Vendor
+  Customer, Equipment, InventoryBalance, InventoryEvent, InventoryLocation, InventoryLoss, InventoryMovement, InventoryWarehouse, Product, Purchase,
+  PurchaseItem, RawMaterial, Sale, SaleItem, Vendor
 } from '../config/models.js';
-import { pagedResult, searchWhere } from '../utils/resource-list-query.js';
+import { pagedResult, searchWhere } from './resource-list-query.js';
+
+/** Inner join from a location to its warehouse, limited to the given branches. */
+const warehouseInBranches = (branchIds) => ({ model: InventoryWarehouse, as: 'warehouse', attributes: [], required: true, where: { branchId: { [Op.in]: branchIds } } });
+
+/** Purchase ids (receipt references) received into locations of the given branches, as `[{ id }]`. */
+async function receiptReferencesInBranches(branchIds) {
+  const movements = await InventoryMovement.findAll({
+    attributes: [[col('event.reference'), 'reference']],
+    include: [
+      { model: InventoryEvent, as: 'event', attributes: [], required: true, where: { eventType: 'receipt', reference: { [Op.ne]: null } } },
+      { model: InventoryLocation, as: 'location', attributes: [], required: true, include: [warehouseInBranches(branchIds)] }
+    ],
+    raw: true
+  });
+  // Receipts of other documents (e.g. production) carry non-UUID references; only purchase ids can match a purchase.
+  const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+  return [...new Set(movements.map((row) => row.reference))].filter((reference) => uuid.test(reference)).map((id) => ({ id }));
+}
+
+/** Ids of the inventory locations in the given branches, as `[{ id }]`. */
+function locationsInBranches(branchIds) {
+  return InventoryLocation.findAll({ attributes: ['id'], include: [warehouseInBranches(branchIds)], raw: true });
+}
 
 export class ErpRepository {
   async createPurchase({ purchase, items }, transaction) {
@@ -32,14 +55,7 @@ export class ErpRepository {
       ], ['createdAt', 'DESC']]
     };
     if (Array.isArray(branchIds) && branchIds.length === 0) return query ? { data: [], pagination: { page: query.page, limit: query.limit, total: 0 } } : [];
-    const branchPurchaseIds = Array.isArray(branchIds) ? await sequelize.query(
-      `SELECT DISTINCT e.reference AS id
-       FROM inventory_events e JOIN inventory_movements m ON m.event_id = e.id
-       JOIN inventory_locations l ON l.id = m.location_id
-       JOIN inventory_warehouses w ON w.id = l.warehouse_id
-       WHERE e.event_type = 'receipt' AND e.reference IS NOT NULL AND w.branch_id IN (:branchIds)`,
-      { replacements: { branchIds }, type: QueryTypes.SELECT }
-    ) : null;
+    const branchPurchaseIds = Array.isArray(branchIds) ? await receiptReferencesInBranches(branchIds) : null;
     if (Array.isArray(branchIds) && !branchPurchaseIds.length) return query ? { data: [], pagination: { page: query.page, limit: query.limit, total: 0 } } : [];
     const where = {
       ...(query ? searchWhere(query.search, ['invoiceNumber', 'notes', '$Vendor.name$']) : {}),
@@ -65,11 +81,7 @@ export class ErpRepository {
       ], ['createdAt', 'DESC']]
     };
     if (Array.isArray(branchIds) && branchIds.length === 0) return query ? { data: [], pagination: { page: query.page, limit: query.limit, total: 0 } } : [];
-    const branchLocationIds = Array.isArray(branchIds) ? await sequelize.query(
-      `SELECT l.id FROM inventory_locations l JOIN inventory_warehouses w ON w.id = l.warehouse_id
-       WHERE w.branch_id IN (:branchIds)`,
-      { replacements: { branchIds }, type: QueryTypes.SELECT }
-    ) : null;
+    const branchLocationIds = Array.isArray(branchIds) ? await locationsInBranches(branchIds) : null;
     const where = {
       ...(query ? searchWhere(query.search, ['itemName', 'inventoryType', 'reason', 'notes']) : {}),
       ...(branchLocationIds ? { locationId: { [Op.in]: branchLocationIds.map(({ id }) => id) } } : {})
@@ -124,15 +136,7 @@ export class ErpRepository {
 
   async listPurchasesBetween(start, end, branchIds = null) {
     if (Array.isArray(branchIds) && branchIds.length === 0) return [];
-    const branchPurchaseIds = Array.isArray(branchIds) ? await sequelize.query(
-      `SELECT DISTINCT e.reference AS id
-       FROM inventory_events e
-       JOIN inventory_movements m ON m.event_id = e.id
-       JOIN inventory_locations l ON l.id = m.location_id
-       JOIN inventory_warehouses w ON w.id = l.warehouse_id
-       WHERE e.event_type = 'receipt' AND e.reference IS NOT NULL AND w.branch_id IN (:branchIds)`,
-      { replacements: { branchIds }, type: QueryTypes.SELECT }
-    ) : null;
+    const branchPurchaseIds = Array.isArray(branchIds) ? await receiptReferencesInBranches(branchIds) : null;
     if (Array.isArray(branchIds) && !branchPurchaseIds.length) return [];
     return Purchase.findAll({
       where: {
@@ -147,18 +151,17 @@ export class ErpRepository {
   async listReportInventory(branchIds = null) {
     if (Array.isArray(branchIds) && branchIds.length === 0) return [[], []];
     if (Array.isArray(branchIds)) {
-      const materials = await sequelize.query(
-        `SELECT rm.id, rm.sku, rm.barcode, rm.name, rm.category, rm.unit,
-                rm.unit_cost AS "unitCost", rm.active, COALESCE(SUM(b.on_hand), 0) AS stock,
-                COALESCE(SUM(b.on_hand * b.average_cost), 0) AS "branchValue"
-         FROM raw_materials rm
-         JOIN inventory_balances b ON b.raw_material_id = rm.id AND b.item_type = 'raw-material'
-         JOIN inventory_locations l ON l.id = b.location_id
-         JOIN inventory_warehouses w ON w.id = l.warehouse_id
-         WHERE rm.active = true AND w.branch_id IN (:branchIds)
-         GROUP BY rm.id ORDER BY rm.name ASC`,
-        { replacements: { branchIds }, type: QueryTypes.SELECT }
-      );
+      // Active raw materials stocked in the branches, with their branch stock and value.
+      const materials = await RawMaterial.findAll({
+        attributes: ['id', 'sku', 'barcode', 'name', 'category', 'unit', 'unitCost', 'active',
+          [fn('COALESCE', fn('SUM', col('inventoryBalances.on_hand')), 0), 'stock'],
+          [fn('COALESCE', fn('SUM', literal('"inventoryBalances"."on_hand" * "inventoryBalances"."average_cost"')), 0), 'branchValue']],
+        include: [{
+          model: InventoryBalance, as: 'inventoryBalances', attributes: [], required: true, where: { itemType: 'raw-material' },
+          include: [{ model: InventoryLocation, as: 'location', attributes: [], required: true, include: [warehouseInBranches(branchIds)] }]
+        }],
+        where: { active: true }, group: [col('RawMaterial.id')], order: [['name', 'ASC']], subQuery: false, raw: true
+      });
       const equipment = await Equipment.findAll({ where: { active: true, branchId: { [Op.in]: branchIds } }, order: [['name', 'ASC']] });
       return [materials, equipment];
     }
@@ -178,14 +181,11 @@ export class ErpRepository {
           where: { branchId: { [Op.in]: branchIds } } }] : [])
       ]
     });
-    const lossIds = Array.isArray(branchIds) ? await sequelize.query(
-      `SELECT DISTINCT loss.id
-       FROM inventory_losses loss
-       JOIN inventory_locations l ON l.id = loss.location_id
-       JOIN inventory_warehouses w ON w.id = l.warehouse_id
-       WHERE w.branch_id IN (:branchIds)`,
-      { replacements: { branchIds }, type: QueryTypes.SELECT }
-    ) : null;
+    const lossIds = Array.isArray(branchIds) ? await InventoryLoss.findAll({
+      attributes: ['id'],
+      include: [{ model: InventoryLocation, as: 'location', attributes: [], required: true, include: [warehouseInBranches(branchIds)] }],
+      raw: true
+    }) : null;
     const losses = Array.isArray(branchIds) && !lossIds.length ? [] : await InventoryLoss.findAll({
       where: { occurredAt: { [Op.gte]: start, [Op.lt]: end },
         ...(Array.isArray(branchIds) ? { id: { [Op.in]: lossIds.map(({ id }) => id) } } : {}) }

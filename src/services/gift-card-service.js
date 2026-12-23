@@ -1,9 +1,10 @@
-import { createHash, randomBytes, randomUUID } from 'node:crypto';
-import { sequelize } from '../config/database.js';
-import { Customer, PosGiftCard, PosGiftCardTransaction } from '../config/models.js';
+import { createHash, randomBytes } from 'node:crypto';
 import { postGiftCardIssueJournal } from './accounting-service.js';
 import { AppError } from '../utils/errors.js';
 import { fromCents, toCents } from '../utils/money.js';
+import { TransactionManager } from '../repositories/transaction-manager.js';
+import { GiftCardDataRepository } from '../repositories/gift-card-data-repository.js';
+const dataRepository = new GiftCardDataRepository();
 
 const hashCode = (code) => createHash('sha256').update(code).digest('hex');
 const plain = (value) => value?.get ? value.get({ plain: true }) : value;
@@ -14,42 +15,24 @@ function publicGiftCard(card) {
 }
 
 export function createGiftCardService({
-  db = sequelize,
-  giftCardModel = PosGiftCard,
-  transactionModel = PosGiftCardTransaction,
-  customerModel = Customer,
+  db,
+  giftCardModel = GiftCardDataRepository.models.PosGiftCard,
+  transactionModel = GiftCardDataRepository.models.PosGiftCardTransaction,
+  customerModel = GiftCardDataRepository.models.Customer,
   accounting = { postGiftCardIssueJournal }
 } = {}) {
+  const transactionManager = new TransactionManager(db);
   return {
     async issue({ amount, expiresAt, customerId, paymentMethod, createdBy }) {
       const code = randomBytes(20).toString('hex').toUpperCase();
       const balance = fromCents(toCents(String(amount)));
-      return db.transaction(async (transaction) => {
+      return transactionManager.run(async (transaction) => {
         if (customerId) {
-          const customer = await customerModel.findByPk(customerId, { transaction, lock: transaction.LOCK.UPDATE });
+          const customer = await dataRepository.issueCustomerFindByPk(customerModel, customerId, transaction);
           if (!customer?.active) throw new AppError(404, 'CUSTOMER_NOT_FOUND', 'Customer aktif tidak ditemukan');
         }
-        const card = await giftCardModel.create({
-          id: randomUUID(),
-          codeHash: hashCode(code),
-          lastFour: code.slice(-4),
-          initialBalance: balance,
-          balance,
-          customerId: customerId ?? null,
-          expiresAt: expiresAt ?? null,
-          status: 'active',
-          createdBy
-        }, { transaction });
-        await transactionModel.create({
-          id: randomUUID(),
-          giftCardId: card.id,
-          transactionType: 'issue',
-          amount: balance,
-          balanceAfter: balance,
-          saleId: null,
-          createdBy,
-          createdAt: new Date()
-        }, { transaction });
+        const card = await dataRepository.issuePosGiftCardCreate(giftCardModel, hashCode, code, balance, customerId, expiresAt, createdBy, transaction);
+        await dataRepository.issuePosGiftCardTransactionCreate(transactionModel, card, balance, createdBy, transaction);
         await accounting.postGiftCardIssueJournal({
           giftCardId: card.id,
           amount: balance,
@@ -61,9 +44,7 @@ export function createGiftCardService({
     },
 
     async lookup(code) {
-      const card = await giftCardModel.findOne({
-        where: { codeHash: hashCode(code.toUpperCase()) },
-      });
+      const card = await dataRepository.lookupPosGiftCardFindOne(giftCardModel, hashCode, code);
       if (!card) throw new AppError(404, 'GIFT_CARD_NOT_FOUND', 'Gift card tidak ditemukan');
       const cardData = plain(card);
       if (cardData.status !== 'active' || Number(cardData.balance) <= 0 ||
@@ -75,12 +56,7 @@ export function createGiftCardService({
     },
 
     async list({ page = 1, limit = 20 } = {}) {
-      const result = await giftCardModel.findAndCountAll({
-        attributes: { exclude: ['codeHash'] },
-        order: [['createdAt', 'DESC']],
-        limit,
-        offset: (page - 1) * limit
-      });
+      const result = await dataRepository.listPosGiftCardFindAndCountAll(giftCardModel, limit, page);
       return {
         data: result.rows.map(publicGiftCard),
         pagination: { page, limit, total: result.count }
@@ -88,16 +64,7 @@ export function createGiftCardService({
     },
 
     async getHistory(id) {
-      const card = await giftCardModel.findByPk(id, {
-        attributes: { exclude: ['codeHash'] },
-        include: [{
-          model: transactionModel,
-          as: 'transactions',
-          attributes: ['id', 'transactionType', 'amount', 'balanceAfter', 'saleId', 'saleReturnId', 'createdAt'],
-          separate: true,
-          order: [['createdAt', 'DESC']]
-        }]
-      });
+      const card = await dataRepository.getHistoryPosGiftCardFindByPk(giftCardModel, id, transactionModel);
       if (!card) throw new AppError(404, 'GIFT_CARD_NOT_FOUND', 'Gift card tidak ditemukan');
       return publicGiftCard(card);
     }

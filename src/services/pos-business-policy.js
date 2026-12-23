@@ -1,4 +1,5 @@
-import { PosBusinessPolicy } from '../config/models.js';
+import { PosBusinessPolicyDataRepository } from '../repositories/pos-business-policy-data-repository.js';
+const dataRepository = new PosBusinessPolicyDataRepository();
 
 export const defaultPosBusinessPolicy = Object.freeze({
   id: 1,
@@ -11,7 +12,7 @@ export const defaultPosBusinessPolicy = Object.freeze({
 });
 
 export async function getPosBusinessPolicy(transaction) {
-  const policy = await PosBusinessPolicy.findByPk(1, transaction ? { transaction } : undefined);
+  const policy = await dataRepository.getPosBusinessPolicyPosBusinessPolicyFindByPk(transaction);
   if (!policy) throw new Error('POS business policy is missing; apply database migration 028-pos-business-policies');
   return policy.get ? policy.get({ plain: true }) : policy;
 }

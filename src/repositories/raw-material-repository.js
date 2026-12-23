@@ -1,5 +1,6 @@
+import { pageOptions } from './resource-list-query.js';
 import { RawMaterial, Vendor } from '../config/models.js';
-import { pageOptions, pagedResult, searchWhere } from '../utils/resource-list-query.js';
+import { pagedResult, searchWhere } from './resource-list-query.js';
 
 export class RawMaterialRepository {
   findPage(query) {

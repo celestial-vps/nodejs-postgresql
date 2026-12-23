@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { QueryTypes } from 'sequelize';
+import { InventoryOperationRequestRepository } from '../repositories/inventory-operation-request-repository.js';
 import { AppError } from './errors.js';
 
 function stableValue(value) {
@@ -17,28 +17,9 @@ export function inventoryRequestHash(payload) {
 export async function beginInventoryOperation(db, transaction, operation, idempotencyKey, payload) {
   if (!idempotencyKey) return { replay: false };
   const requestHash = inventoryRequestHash(payload);
-  const inserted = await db.query(`
-    INSERT INTO inventory_operation_requests (operation, idempotency_key, request_hash)
-    VALUES (:operation, :idempotencyKey, :requestHash)
-    ON CONFLICT (operation, idempotency_key) DO NOTHING
-    RETURNING idempotency_key
-  `, {
-    replacements: { operation, idempotencyKey, requestHash },
-    transaction,
-    type: QueryTypes.SELECT
-  });
-  if (inserted.length) return { replay: false, idempotencyKey };
-
-  const [existing] = await db.query(`
-    SELECT request_hash AS "requestHash", entity_id AS "entityId"
-    FROM inventory_operation_requests
-    WHERE operation = :operation AND idempotency_key = :idempotencyKey
-    FOR UPDATE
-  `, {
-    replacements: { operation, idempotencyKey },
-    transaction,
-    type: QueryTypes.SELECT
-  });
+  const requests = new InventoryOperationRequestRepository(db);
+  if (await requests.claim({ operation, idempotencyKey, requestHash }, transaction)) return { replay: false, idempotencyKey };
+  const existing = await requests.findForUpdate({ operation, idempotencyKey }, transaction);
   if (!existing || existing.requestHash !== requestHash) {
     throw new AppError(409, 'IDEMPOTENCY_KEY_REUSED', 'Kunci sinkronisasi sudah digunakan untuk permintaan berbeda');
   }
@@ -50,12 +31,5 @@ export async function beginInventoryOperation(db, transaction, operation, idempo
 
 export async function completeInventoryOperation(db, transaction, operation, idempotencyKey, entityId) {
   if (!idempotencyKey) return;
-  await db.query(`
-    UPDATE inventory_operation_requests
-    SET entity_id = :entityId
-    WHERE operation = :operation AND idempotency_key = :idempotencyKey
-  `, {
-    replacements: { operation, idempotencyKey, entityId },
-    transaction
-  });
+  await new InventoryOperationRequestRepository(db).setEntity({ operation, idempotencyKey, entityId }, transaction);
 }

@@ -1,11 +1,8 @@
-import { randomUUID } from 'node:crypto';
-import { sequelize } from '../config/database.js';
-import {
-  RawMaterial,
-  SupplierCostChangeRequest,
-  Vendor
-} from '../config/models.js';
 import { AppError } from '../utils/errors.js';
+import { TransactionManager } from '../repositories/transaction-manager.js';
+import { SupplierCostApprovalDataRepository } from '../repositories/supplier-cost-approval-data-repository.js';
+import { records } from '../repositories/record-repository.js';
+const dataRepository = new SupplierCostApprovalDataRepository();
 
 const significantChangePercent = 10;
 
@@ -15,29 +12,20 @@ function costChangePercent(current, proposed) {
 }
 
 export function createSupplierCostApprovalService({
-  db = sequelize,
-  rawMaterialModel = RawMaterial,
-  requestModel = SupplierCostChangeRequest,
-  vendorModel = Vendor
+  db,
+  rawMaterialModel = SupplierCostApprovalDataRepository.models.RawMaterial,
+  requestModel = SupplierCostApprovalDataRepository.models.SupplierCostChangeRequest,
+  vendorModel = SupplierCostApprovalDataRepository.models.Vendor
 } = {}) {
+  const transactionManager = new TransactionManager(db);
   return {
     async list(status) {
-      return requestModel.findAll({
-        where: status ? { status } : undefined,
-        include: [
-          { model: rawMaterialModel, as: 'rawMaterial', attributes: ['id', 'sku', 'name', 'unitCost'] },
-          { model: vendorModel, as: 'vendor', attributes: ['id', 'name'] }
-        ],
-        order: [['createdAt', 'DESC']]
-      });
+      return dataRepository.listSupplierCostChangeRequestFindAll(requestModel, status, rawMaterialModel, vendorModel);
     },
 
     async request(rawMaterialId, input, actorId) {
-      return db.transaction(async (transaction) => {
-        const material = await rawMaterialModel.findByPk(rawMaterialId, {
-          transaction,
-          lock: transaction.LOCK.UPDATE
-        });
+      return transactionManager.run(async (transaction) => {
+        const material = await dataRepository.requestRawMaterialFindByPk(rawMaterialModel, rawMaterialId, transaction);
         if (!material) throw new AppError(404, 'RESOURCE_NOT_FOUND', 'Bahan baku tidak ditemukan');
         if (!material.preferredVendorId) {
           throw new AppError(422, 'PREFERRED_VENDOR_REQUIRED', 'Pilih supplier utama sebelum mengajukan perubahan harga');
@@ -50,33 +38,16 @@ export function createSupplierCostApprovalService({
           throw new AppError(422, 'COST_CHANGE_NOT_SIGNIFICANT', 'Perubahan di bawah 10% dapat disimpan langsung');
         }
 
-        const existing = await requestModel.findOne({
-          where: { rawMaterialId, status: 'pending' },
-          transaction,
-          lock: transaction.LOCK.UPDATE
-        });
+        const existing = await dataRepository.requestSupplierCostChangeRequestFindOne(requestModel, rawMaterialId, transaction);
         if (existing) throw new AppError(409, 'PENDING_COST_CHANGE_EXISTS', 'Sudah ada pengajuan harga yang menunggu persetujuan');
 
-        return requestModel.create({
-          id: randomUUID(),
-          rawMaterialId,
-          vendorId: material.preferredVendorId,
-          currentUnitCost,
-          proposedUnitCost,
-          changePercent: Number.isFinite(changePercent) ? changePercent : 99999.9999,
-          reason: input.reason.trim(),
-          requestedBy: actorId,
-          status: 'pending'
-        }, { transaction });
+        return dataRepository.requestSupplierCostChangeRequestCreate(requestModel, rawMaterialId, material, currentUnitCost, proposedUnitCost, changePercent, input, actorId, transaction);
       });
     },
 
     async review(id, input, reviewerId) {
-      return db.transaction(async (transaction) => {
-        const request = await requestModel.findByPk(id, {
-          transaction,
-          lock: transaction.LOCK.UPDATE
-        });
+      return transactionManager.run(async (transaction) => {
+        const request = await dataRepository.reviewSupplierCostChangeRequestFindByPk(requestModel, id, transaction);
         if (!request) throw new AppError(404, 'RESOURCE_NOT_FOUND', 'Pengajuan perubahan harga tidak ditemukan');
         if (request.status !== 'pending') {
           throw new AppError(409, 'COST_CHANGE_ALREADY_REVIEWED', 'Pengajuan perubahan harga sudah diproses');
@@ -86,10 +57,7 @@ export function createSupplierCostApprovalService({
         }
 
         if (input.decision === 'approved') {
-          const material = await rawMaterialModel.findByPk(request.rawMaterialId, {
-            transaction,
-            lock: transaction.LOCK.UPDATE
-          });
+          const material = await dataRepository.reviewRawMaterialFindByPk2(rawMaterialModel, request, transaction);
           if (!material) throw new AppError(404, 'RESOURCE_NOT_FOUND', 'Bahan baku tidak ditemukan');
           if (
             Number(material.unitCost) !== Number(request.currentUnitCost) ||
@@ -97,10 +65,10 @@ export function createSupplierCostApprovalService({
           ) {
             throw new AppError(409, 'COST_CHANGE_STALE', 'Harga atau supplier bahan baku berubah sejak pengajuan dibuat; ajukan perubahan baru');
           }
-          await material.update({ unitCost: request.proposedUnitCost }, { transaction });
+          await records.update(material, { unitCost: request.proposedUnitCost }, { transaction });
         }
 
-        await request.update({
+        await records.update(request, {
           status: input.decision,
           reviewedBy: reviewerId,
           reviewNote: input.reviewNote?.trim() || null,

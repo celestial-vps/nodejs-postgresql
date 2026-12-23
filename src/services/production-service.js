@@ -1,41 +1,23 @@
 import { randomUUID } from 'node:crypto';
-import { Op } from 'sequelize';
-import { sequelize } from '../config/database.js';
-import {
-  Equipment, InventoryBalance, InventoryLocation, InventoryLot, Product, ProductVariant, ProductionEquipmentLine,
-  ProductionMaterialLine, ProductionRecipe, ProductionRecipeMaterial, ProductionRecipeVersion, ProductionRun, ProductionStageInspection,
-  ProductionWorkOrder, RawMaterial, User
-} from '../config/models.js';
 import { inventoryService } from './inventory-service.js';
 import { AppError } from '../utils/errors.js';
+import { ProductionRepository } from '../repositories/production-repository.js';
+import { transactions } from '../repositories/transaction-manager.js';
+import { ProductionDataRepository } from '../repositories/production-data-repository.js';
+import { records } from '../repositories/record-repository.js';
+const dataRepository = new ProductionDataRepository();
+const sqlRepository = new ProductionRepository();
 
-const runIncludes = [
-  { model: Product, as: 'product', attributes: ['id', 'name', 'sku', 'unit'] },
-  { model: ProductionMaterialLine, as: 'materials', include: [{ model: RawMaterial, as: 'rawMaterial', attributes: ['id', 'name', 'sku', 'unit'] }] },
-  { model: ProductionEquipmentLine, as: 'equipment', include: [{ model: Equipment, as: 'equipmentRecord', attributes: ['id', 'name', 'assetTag'] }] },
-  { model: InventoryLocation, as: 'location', attributes: ['id', 'name', 'code'] },
-  { model: ProductionRecipe, as: 'recipe', attributes: ['id', 'name', 'yieldTolerancePercent'] },
-  { model: User, as: 'operator', attributes: ['id', 'name', 'employeeCode'] },
-  { model: InventoryLot, as: 'outputLot', attributes: ['id', 'lotNumber', 'locationId'] }
-];
+const runIncludes = dataRepository.moduleCondition();
 
-const recipeIncludes = [
-  { model: Product, as: 'product', attributes: ['id', 'name', 'sku', 'unit'] },
-  { model: ProductionRecipeMaterial, as: 'materials', include: [{ model: RawMaterial, as: 'rawMaterial', attributes: ['id', 'name', 'sku', 'unit', 'active'] }] }
-];
+const recipeIncludes = dataRepository.moduleCondition2();
 
-const workOrderIncludes = [
-  { model: ProductionRecipe, as: 'recipe', include: recipeIncludes },
-  { model: InventoryLocation, as: 'location', attributes: ['id', 'name', 'code'] },
-  { model: User, as: 'operator', attributes: ['id', 'name', 'employeeCode'] },
-  { model: ProductionRun, as: 'productionRun', attributes: ['id', 'reference', 'quantity', 'targetQuantity', 'yieldVariancePercent', 'qcStatus'] },
-  { model: ProductionStageInspection, as: 'stageInspections', attributes: ['id', 'stageIndex', 'stageName', 'status', 'measurements', 'note', 'inspectedBy', 'inspectedAt'] }
-];
+const workOrderIncludes = dataRepository.moduleCondition3(recipeIncludes);
 
 async function expandRecipe(recipeId, outputQuantity, transaction, stack = [], rootSnapshot = null) {
   const id = String(recipeId);
   if (stack.includes(id)) throw new AppError(409, 'PRODUCTION_RECIPE_COMPONENT_CYCLE', 'Komponen resep membentuk siklus yang tidak valid');
-  const recipe = rootSnapshot ?? await ProductionRecipe.findByPk(recipeId, { include: recipeIncludes, transaction });
+  const recipe = rootSnapshot ?? await dataRepository.expandRecipeProductionRecipeFindByPk(recipeId, recipeIncludes, transaction);
   if (!recipe || !recipe.active || recipe.approvalStatus !== 'approved') throw new AppError(409, 'PRODUCTION_RECIPE_COMPONENT_UNAVAILABLE', 'Semua resep bertingkat harus aktif dan disetujui');
   const factor = Number(outputQuantity) / Number(recipe.outputQuantity);
   const accumulated = new Map();
@@ -63,27 +45,27 @@ async function expandRecipe(recipeId, outputQuantity, transaction, stack = [], r
 }
 
 async function saveRecipeVersion(recipe, changedBy, transaction) {
-  const snapshot = await ProductionRecipe.findByPk(recipe.id, { include: recipeIncludes, transaction });
-  const version = await ProductionRecipeVersion.findOne({ where: { recipeId: recipe.id, version: recipe.version }, transaction });
+  const snapshot = await dataRepository.saveRecipeVersionProductionRecipeFindByPk(recipe, recipeIncludes, transaction);
+  const version = await dataRepository.saveRecipeVersionProductionRecipeVersionFindOne(recipe, transaction);
   const values = { snapshot: snapshot.toJSON(), approvalStatus: recipe.approvalStatus, changedBy, reviewedBy: null, reviewNote: null, reviewedAt: null };
-  if (version) await version.update(values, { transaction });
-  else await ProductionRecipeVersion.create({ id: randomUUID(), recipeId: recipe.id, version: recipe.version, ...values }, { transaction });
+  if (version) await records.update(version, values, { transaction });
+  else await dataRepository.saveRecipeVersionProductionRecipeVersionCreate(recipe, values, transaction);
 }
 
 async function validateRecipeInput(input, transaction, recipeId = null) {
-  const product = await Product.findOne({ where: { id: input.productId, active: true }, transaction });
-  const variant = product && await ProductVariant.findOne({ where: { variantProductId: product.id }, transaction });
+  const product = await dataRepository.validateRecipeInputProductFindOne(input, transaction);
+  const variant = product && await dataRepository.validateRecipeInputProductVariantFindOne(product, transaction);
   if (!variant) throw new AppError(400, 'PRODUCTION_VARIANT_REQUIRED', 'Pilih product variant yang aktif');
   const materialIds = input.materials.map((line) => line.rawMaterialId);
   if (new Set(materialIds).size !== materialIds.length) throw new AppError(400, 'PRODUCTION_RECIPE_DUPLICATE_MATERIAL', 'Bahan baku dalam resep tidak boleh duplikat');
   for (const line of input.materials) {
     const quantity = Number(line.quantity);
     if (!Number.isFinite(quantity) || quantity <= 0) throw new AppError(400, 'INVALID_MATERIAL_QUANTITY', 'Jumlah bahan baku harus lebih dari nol');
-    const material = await RawMaterial.findByPk(line.rawMaterialId, { transaction });
+    const material = await dataRepository.validateRecipeInputRawMaterialFindByPk(line, transaction);
     if (!material?.active) throw new AppError(400, 'PRODUCTION_MATERIAL_INVALID', 'Bahan baku tidak ditemukan atau nonaktif');
     for (const substituteId of line.substituteMaterialIds ?? []) {
       if (String(substituteId) === String(line.rawMaterialId)) throw new AppError(400, 'PRODUCTION_SUBSTITUTE_DUPLICATE', 'Bahan pengganti harus berbeda dari bahan utama');
-      const substitute = await RawMaterial.findByPk(substituteId, { transaction });
+      const substitute = await dataRepository.validateRecipeInputRawMaterialFindByPk2(substituteId, transaction);
       if (!substitute?.active) throw new AppError(400, 'PRODUCTION_SUBSTITUTE_INVALID', 'Bahan pengganti tidak ditemukan atau nonaktif');
     }
   }
@@ -91,7 +73,7 @@ async function validateRecipeInput(input, transaction, recipeId = null) {
   if (new Set(componentIds).size !== componentIds.length) throw new AppError(400, 'PRODUCTION_COMPONENT_DUPLICATE', 'Resep komponen tidak boleh duplikat');
   for (const componentId of componentIds) {
     if (recipeId && String(componentId) === String(recipeId)) throw new AppError(400, 'PRODUCTION_RECIPE_COMPONENT_CYCLE', 'Resep tidak dapat memakai dirinya sendiri sebagai komponen');
-    const component = await ProductionRecipe.findOne({ where: { id: componentId, active: true, approvalStatus: 'approved' }, transaction });
+    const component = await dataRepository.validateRecipeInputProductionRecipeFindOne(componentId, transaction);
     if (!component) throw new AppError(400, 'PRODUCTION_COMPONENT_INVALID', 'Resep komponen harus aktif dan sudah disetujui');
     await expandRecipe(component.id, component.outputQuantity, transaction, recipeId ? [String(recipeId)] : []);
   }
@@ -99,65 +81,46 @@ async function validateRecipeInput(input, transaction, recipeId = null) {
 
 export const productionService = {
   async options() {
-    const [variants, materials, equipment, locations, recipes, operators] = await Promise.all([
-      ProductVariant.findAll({ include: [{ model: Product, as: 'variantProduct', where: { active: true }, attributes: ['id', 'name', 'sku', 'unit', 'stock'] }], order: [[{ model: Product, as: 'variantProduct' }, 'name', 'ASC']] }),
-      RawMaterial.findAll({ where: { active: true }, attributes: ['id', 'name', 'sku', 'unit', 'stock', 'unitCost'], order: [['name', 'ASC']] }),
-      Equipment.findAll({ where: { active: true, status: 'active' }, attributes: ['id', 'name', 'assetTag', 'category'], order: [['name', 'ASC']] }),
-      InventoryLocation.findAll({ where: { active: true, locationType: 'storage' }, attributes: ['id', 'name', 'code', 'warehouseId'], order: [['name', 'ASC']] }),
-      ProductionRecipe.findAll({ include: recipeIncludes, order: [['name', 'ASC']] }),
-      User.findAll({ where: { active: true }, attributes: ['id', 'name', 'employeeCode', 'role'], order: [['name', 'ASC']] })
-    ]);
+    const [variants, materials, equipment, locations, recipes, operators] = await Promise.all(dataRepository.optionsCondition(recipeIncludes));
     return { variants: variants.map((row) => row.variantProduct), materials, equipment, locations, recipes, operators };
   },
 
   async listRecipes() {
-    return ProductionRecipe.findAll({ include: [...recipeIncludes, { model: ProductionRecipeVersion, as: 'versions', attributes: ['id', 'version', 'snapshot', 'approvalStatus', 'changedBy', 'reviewedBy', 'reviewNote', 'createdAt', 'reviewedAt'], order: [['version', 'DESC']] }], order: [['active', 'DESC'], ['name', 'ASC']] });
+    return dataRepository.listRecipesProductionRecipeFindAll(recipeIncludes);
   },
 
   async createRecipe(input, actorId) {
-    return sequelize.transaction(async (transaction) => {
+    return transactions.run(async (transaction) => {
       const id = randomUUID();
       await validateRecipeInput(input, transaction, id);
-      const recipe = await ProductionRecipe.create({
-        id, name: input.name.trim(), productId: input.productId,
-        outputQuantity: input.outputQuantity, notes: input.notes?.trim() || null, createdBy: actorId,
-        version: 1, approvalStatus: 'pending', active: true, yieldTolerancePercent: input.yieldTolerancePercent ?? 0,
-        workInstructions: input.workInstructions?.trim() || null, instructionAttachments: input.instructionAttachments ?? [],
-        steps: input.steps ?? [], components: input.components ?? []
-      }, { transaction });
-      await ProductionRecipeMaterial.bulkCreate(input.materials.map((line) => ({
-        id: randomUUID(), recipeId: recipe.id, rawMaterialId: line.rawMaterialId, quantity: line.quantity,
-        substituteMaterialIds: line.substituteMaterialIds ?? []
-      })), { transaction });
+      const recipe = await dataRepository.createRecipeProductionRecipeCreate(id, input, actorId, transaction);
+      await dataRepository.createRecipeProductionRecipeMaterialBulkCreate(input, recipe, transaction);
       await saveRecipeVersion(recipe, actorId, transaction);
-      return ProductionRecipe.findByPk(recipe.id, { include: recipeIncludes, transaction });
+      return dataRepository.createRecipeProductionRecipeFindByPk(recipe, recipeIncludes, transaction);
     });
   },
 
   async updateRecipe(recipeId, input, actorId) {
-    return sequelize.transaction(async (transaction) => {
-      const recipe = await ProductionRecipe.findByPk(recipeId, { transaction, lock: transaction.LOCK.UPDATE });
+    return transactions.run(async (transaction) => {
+      const recipe = await dataRepository.updateRecipeProductionRecipeFindByPk2(recipeId, transaction);
       if (!recipe) throw new AppError(404, 'PRODUCTION_RECIPE_NOT_FOUND', 'Resep produksi tidak ditemukan');
       await validateRecipeInput(input, transaction, recipeId);
       const version = recipe.approvalStatus === 'pending' ? recipe.version : recipe.version + 1;
-      await recipe.update({
+      await records.update(recipe, {
         name: input.name.trim(), productId: input.productId, outputQuantity: input.outputQuantity,
         notes: input.notes?.trim() || null, version, approvalStatus: 'pending', approvedBy: null, approvedAt: null,
         yieldTolerancePercent: input.yieldTolerancePercent ?? 0, workInstructions: input.workInstructions?.trim() || null,
         instructionAttachments: input.instructionAttachments ?? [], steps: input.steps ?? [], components: input.components ?? []
       }, { transaction });
-      await ProductionRecipeMaterial.destroy({ where: { recipeId }, transaction });
-      await ProductionRecipeMaterial.bulkCreate(input.materials.map((line) => ({
-        id: randomUUID(), recipeId, rawMaterialId: line.rawMaterialId, quantity: line.quantity,
-        substituteMaterialIds: line.substituteMaterialIds ?? []
-      })), { transaction });
+      await dataRepository.updateRecipeProductionRecipeMaterialDestroy(recipeId, transaction);
+      await dataRepository.updateRecipeProductionRecipeMaterialBulkCreate2(input, recipeId, transaction);
       await saveRecipeVersion(recipe, actorId, transaction);
-      return ProductionRecipe.findByPk(recipeId, { include: recipeIncludes, transaction });
+      return dataRepository.updateRecipeProductionRecipeFindByPk3(recipeId, recipeIncludes, transaction);
     });
   },
 
   async addRecipeAttachment(recipeId, attachmentUrl, actorId) {
-    const recipe = await ProductionRecipe.findByPk(recipeId, { include: recipeIncludes });
+    const recipe = await dataRepository.addRecipeAttachmentProductionRecipeFindByPk(recipeId, recipeIncludes);
     if (!recipe) throw new AppError(404, 'PRODUCTION_RECIPE_NOT_FOUND', 'Resep produksi tidak ditemukan');
     return this.updateRecipe(recipeId, {
       name: recipe.name, productId: recipe.productId, outputQuantity: recipe.outputQuantity,
@@ -169,27 +132,27 @@ export const productionService = {
   },
 
   async decideRecipeApproval(recipeId, input, actorId) {
-    return sequelize.transaction(async (transaction) => {
-      const recipe = await ProductionRecipe.findByPk(recipeId, { transaction, lock: transaction.LOCK.UPDATE });
+    return transactions.run(async (transaction) => {
+      const recipe = await dataRepository.decideRecipeApprovalProductionRecipeFindByPk4(recipeId, transaction);
       if (!recipe) throw new AppError(404, 'PRODUCTION_RECIPE_NOT_FOUND', 'Resep produksi tidak ditemukan');
       if (recipe.approvalStatus !== 'pending') throw new AppError(409, 'PRODUCTION_RECIPE_ALREADY_REVIEWED', 'Versi resep ini sudah ditinjau');
-      const version = await ProductionRecipeVersion.findOne({ where: { recipeId, version: recipe.version }, transaction, lock: transaction.LOCK.UPDATE });
+      const version = await dataRepository.decideRecipeApprovalProductionRecipeVersionFindOne(recipeId, recipe, transaction);
       if (version?.changedBy && String(version.changedBy) === String(actorId)) throw new AppError(403, 'PRODUCTION_RECIPE_SELF_APPROVAL', 'Admin lain harus meninjau resep yang Anda ubah');
-      await recipe.update({ approvalStatus: input.status, approvedBy: input.status === 'approved' ? actorId : null, approvedAt: input.status === 'approved' ? new Date() : null }, { transaction });
-      await version?.update({ approvalStatus: input.status, reviewedBy: actorId, reviewNote: input.note?.trim() || null, reviewedAt: new Date() }, { transaction });
-      return ProductionRecipe.findByPk(recipeId, { include: recipeIncludes, transaction });
+      await records.update(recipe, { approvalStatus: input.status, approvedBy: input.status === 'approved' ? actorId : null, approvedAt: input.status === 'approved' ? new Date() : null }, { transaction });
+      await records.update(version, { approvalStatus: input.status, reviewedBy: actorId, reviewNote: input.note?.trim() || null, reviewedAt: new Date() }, { transaction });
+      return dataRepository.decideRecipeApprovalProductionRecipeFindByPk5(recipeId, recipeIncludes, transaction);
     });
   },
 
   async setRecipeActive(recipeId, active) {
-    const recipe = await ProductionRecipe.findByPk(recipeId);
+    const recipe = await dataRepository.setRecipeActiveProductionRecipeFindByPk(recipeId);
     if (!recipe) throw new AppError(404, 'PRODUCTION_RECIPE_NOT_FOUND', 'Resep produksi tidak ditemukan');
-    await recipe.update({ active });
-    return ProductionRecipe.findByPk(recipeId, { include: recipeIncludes });
+    await records.update(recipe, { active });
+    return dataRepository.setRecipeActiveProductionRecipeFindByPk2(recipeId, recipeIncludes);
   },
 
   async list() {
-    const runs = await ProductionRun.findAll({ include: runIncludes, order: [['createdAt', 'DESC']], limit: 100 });
+    const runs = await dataRepository.listProductionRunFindAll(runIncludes);
     return runs.map((run) => ({ ...run.toJSON(), toleranceExceeded: Boolean(run.recipe && Math.abs(Number(run.yieldVariancePercent ?? 0)) > Number(run.recipe.yieldTolerancePercent ?? 0)) }));
   },
 
@@ -204,14 +167,14 @@ export const productionService = {
       let productId = input.productId;
       let expectedMaterials = input.materials ?? [];
       if (input.recipeId) {
-        recipe = input.recipeSnapshot ?? await ProductionRecipe.findOne({ where: { id: input.recipeId, active: true, approvalStatus: 'approved' }, include: recipeIncludes, transaction, lock: transaction.LOCK.UPDATE });
+        recipe = input.recipeSnapshot ?? await dataRepository.writeRunProductionRecipeFindOne(input, recipeIncludes, transaction);
         if (!recipe) throw new AppError(400, 'PRODUCTION_RECIPE_INVALID', 'Resep tidak ditemukan, nonaktif, atau belum disetujui');
         if (!input.recipeSnapshot && input.recipeVersion && Number(input.recipeVersion) !== Number(recipe.version)) throw new AppError(409, 'PRODUCTION_RECIPE_VERSION_CHANGED', 'Versi resep berubah setelah perintah kerja dibuat; buat perintah kerja baru');
         if (input.productId && String(input.productId) !== String(recipe.productId)) throw new AppError(400, 'PRODUCTION_RECIPE_PRODUCT_MISMATCH', 'Produk hasil tidak sesuai dengan resep');
         productId = recipe.productId;
         expectedMaterials = await expandRecipe(recipe.id, targetQuantity, transaction, [], input.recipeSnapshot ?? null);
       }
-      const productVariant = await ProductVariant.findOne({ where: { variantProductId: productId }, include: [{ model: Product, as: 'variantProduct', where: { active: true } }], transaction });
+      const productVariant = await dataRepository.writeRunProductVariantFindOne(productId, transaction);
       if (!productVariant) throw new AppError(400, 'PRODUCTION_VARIANT_REQUIRED', 'Pilih product variant yang aktif');
       const actualMaterials = input.actualMaterials ?? expectedMaterials;
       if (!Array.isArray(actualMaterials) || !actualMaterials.length) throw new AppError(400, 'PRODUCTION_MATERIALS_REQUIRED', 'Produksi memerlukan pemakaian minimal satu bahan baku');
@@ -224,27 +187,21 @@ export const productionService = {
           }
         }
       }
-      const sourceLocation = await InventoryLocation.findByPk(input.locationId, { transaction });
+      const sourceLocation = await dataRepository.writeRunInventoryLocationFindByPk(input, transaction);
       if (!sourceLocation?.active || sourceLocation.locationType !== 'storage') throw new AppError(400, 'PRODUCTION_STORAGE_REQUIRED', 'Pilih lokasi penyimpanan aktif untuk bahan baku');
-      const quarantine = await InventoryLocation.findOne({ where: { warehouseId: sourceLocation.warehouseId, locationType: 'quarantine', active: true }, transaction });
+      const quarantine = await dataRepository.writeRunInventoryLocationFindOne(sourceLocation, transaction);
       if (!quarantine) throw new AppError(409, 'PRODUCTION_QC_LOCATION_REQUIRED', 'Gudang ini belum memiliki lokasi karantina untuk pemeriksaan hasil produksi');
       const reference = input.reference?.trim() || `PROD-${new Date().toISOString().replace(/[-:.TZ]/g, '').slice(0, 14)}-${randomUUID().slice(0, 6).toUpperCase()}`;
       const variance = ((outputQuantity - targetQuantity) / targetQuantity) * 100;
       const startedAt = input.startedAt ? new Date(input.startedAt) : new Date();
       const completedAt = input.completedAt ? new Date(input.completedAt) : new Date();
-      const run = await ProductionRun.create({
-        id: randomUUID(), reference, locationId: sourceLocation.id, recipeId: recipe?.id ?? null,
-        recipeVersion: recipe?.version ?? null, recipeName: recipe?.name ?? null, productId, quantity: outputQuantity,
-        targetQuantity, yieldVariancePercent: variance, operatorId: input.operatorId ?? null, startedAt, completedAt,
-        notes: input.notes?.trim() || null, createdBy: actorId, byproducts: [], waste: input.waste ?? [],
-        actualMaterialUses: { expected: expectedMaterials.map(({ rawMaterialId, quantity }) => ({ rawMaterialId, quantity })), actual: actualMaterials }
-      }, { transaction });
+      const run = await dataRepository.writeRunProductionRunCreate(reference, sourceLocation, recipe, productId, outputQuantity, targetQuantity, variance, input, startedAt, completedAt, actorId, expectedMaterials, actualMaterials, transaction);
       let totalCost = 0;
       const materialLines = [];
       for (const line of actualMaterials) {
         const amount = Number(line.quantity);
         if (!Number.isFinite(amount) || amount <= 0) throw new AppError(400, 'INVALID_MATERIAL_QUANTITY', 'Jumlah bahan baku aktual harus lebih dari nol');
-        const material = await RawMaterial.findByPk(line.rawMaterialId, { transaction, lock: transaction.LOCK.UPDATE });
+        const material = await dataRepository.writeRunRawMaterialFindByPk(line, transaction);
         if (!material?.active) throw new AppError(400, 'PRODUCTION_MATERIAL_INVALID', 'Bahan baku tidak ditemukan atau nonaktif');
         const movement = await inventoryService.writeOff({ inventoryType: 'raw-material', rawMaterialId: material.id, locationId: sourceLocation.id, quantity: amount, reference, reason: 'production' }, actorId, transaction, branchIds);
         totalCost += Number(movement.totalCost);
@@ -256,35 +213,35 @@ export const productionService = {
       }
       const equipmentIds = [...new Set(input.equipmentIds ?? [])];
       for (const equipmentId of equipmentIds) {
-        const equipment = await Equipment.findByPk(equipmentId, { transaction });
+        const equipment = await dataRepository.writeRunEquipmentFindByPk(equipmentId, transaction);
         if (!equipment?.active || equipment.status !== 'active') throw new AppError(400, 'PRODUCTION_EQUIPMENT_INVALID', 'Peralatan tidak tersedia atau sedang dalam perawatan');
       }
       const byproductLines = [];
       for (const [index, byproduct] of (input.byproducts ?? []).entries()) {
-        const variant = await ProductVariant.findOne({ where: { variantProductId: byproduct.productId }, include: [{ model: Product, as: 'variantProduct', where: { active: true } }], transaction });
+        const variant = await dataRepository.writeRunProductVariantFindOne2(byproduct, transaction);
         if (!variant || Number(byproduct.quantity) <= 0) throw new AppError(400, 'PRODUCTION_BYPRODUCT_INVALID', 'Produk sampingan harus produk aktif dengan jumlah positif');
         byproductLines.push({ itemType: 'product', itemId: byproduct.productId, quantity: byproduct.quantity, unitCost: 0, lotNumber: `BY-${reference}-${index + 1}` });
       }
-      await ProductionMaterialLine.bulkCreate(materialLines, { transaction });
-      if (equipmentIds.length) await ProductionEquipmentLine.bulkCreate(equipmentIds.map((equipmentId) => ({ id: randomUUID(), productionRunId: run.id, equipmentId })), { transaction });
+      await dataRepository.writeRunProductionMaterialLineBulkCreate(materialLines, transaction);
+      if (equipmentIds.length) await dataRepository.writeRunProductionEquipmentLineBulkCreate(equipmentIds, run, transaction);
       const output = await inventoryService.receive({
         locationId: quarantine.id, eventType: 'receipt', reference,
         notes: `Hasil produksi menunggu QC ${reference}`, accountingManaged: false,
         lines: [{ itemType: 'product', itemId: productId, quantity: outputQuantity, unitCost: totalCost / outputQuantity, lotNumber: `PROD-${reference}` }, ...byproductLines]
       }, actorId, transaction, branchIds);
       const byproductRecords = output.lines.slice(1).map((line, index) => ({ ...input.byproducts[index], lotId: line.lot.id }));
-      await run.update({ outputEventId: output.eventId, outputLotId: output.lines[0].lot.id, byproducts: byproductRecords }, { transaction });
+      await records.update(run, { outputEventId: output.eventId, outputLotId: output.lines[0].lot.id, byproducts: byproductRecords }, { transaction });
       return { ...run.toJSON(), outputLot: output.lines[0].lot, qcStatus: 'pending', unitCost: totalCost / outputQuantity, toleranceExceeded: Boolean(recipe && Math.abs(variance) > Number(recipe.yieldTolerancePercent)) };
     };
-    return existingTransaction ? writeRun(existingTransaction) : sequelize.transaction(writeRun);
+    return existingTransaction ? writeRun(existingTransaction) : transactions.run(writeRun);
   },
 
   async listWorkOrders() {
-    return ProductionWorkOrder.findAll({ include: workOrderIncludes, order: [['scheduledAt', 'ASC'], ['createdAt', 'DESC']], limit: 200 });
+    return dataRepository.listWorkOrdersProductionWorkOrderFindAll(workOrderIncludes);
   },
 
   async materialRequirements() {
-    const orders = await ProductionWorkOrder.findAll({ where: { status: { [Op.in]: ['scheduled', 'in_progress'] } }, order: [['scheduledAt', 'ASC']] });
+    const orders = await dataRepository.materialRequirementsProductionWorkOrderFindAll();
     const requirements = new Map();
     for (const order of orders) {
       const lines = await expandRecipe(order.recipeId, order.targetQuantity, null, [], order.recipeSnapshot);
@@ -299,8 +256,8 @@ export const productionService = {
     const result = [];
     for (const row of requirements.values()) {
       const [material, balance] = await Promise.all([
-        RawMaterial.findByPk(row.rawMaterialId, { attributes: ['id', 'name', 'sku', 'unit'] }),
-        InventoryBalance.findOne({ where: { itemType: 'raw-material', rawMaterialId: row.rawMaterialId, locationId: row.locationId }, attributes: ['onHand', 'reserved'] })
+        dataRepository.materialRequirementsRawMaterialFindByPk(row),
+        dataRepository.materialRequirementsInventoryBalanceFindOne(row)
       ]);
       const availableQuantity = Math.max(0, Number(balance?.onHand ?? 0) - Number(balance?.reserved ?? 0));
       result.push({ ...row, material, availableQuantity, shortageQuantity: Math.max(0, row.requiredQuantity - availableQuantity) });
@@ -309,74 +266,80 @@ export const productionService = {
   },
 
   async traceLot(lotNumber) {
-    const lots = await InventoryLot.findAll({ where: { lotNumber }, include: [
-      { model: Product, as: 'product', attributes: ['id', 'name', 'sku'] },
-      { model: RawMaterial, as: 'rawMaterial', attributes: ['id', 'name', 'sku'] }
-    ] });
+    const lots = await dataRepository.traceLotInventoryLotFindAll(lotNumber);
     if (!lots.length) throw new AppError(404, 'PRODUCTION_LOT_NOT_FOUND', 'Nomor lot tidak ditemukan');
     const lotIds = lots.map((lot) => String(lot.id));
-    const consumedLines = await ProductionMaterialLine.findAll({ where: { sourceLots: { [Op.contains]: lotIds.map((lotId) => [{ lotId }]).flat() } }, include: [
-      { model: ProductionRun, as: 'productionRun', include: [{ model: Product, as: 'product', attributes: ['id', 'name', 'sku'] }, { model: InventoryLot, as: 'outputLot', attributes: ['id', 'lotNumber'] }] },
-      { model: RawMaterial, as: 'rawMaterial', attributes: ['id', 'name', 'sku'] }
-    ] });
-    const outputRuns = await ProductionRun.findAll({ where: { outputLotId: { [Op.in]: lotIds } }, include: [
-      { model: Product, as: 'product', attributes: ['id', 'name', 'sku'] },
-      { model: ProductionMaterialLine, as: 'materials', include: [{ model: RawMaterial, as: 'rawMaterial', attributes: ['id', 'name', 'sku'] }] }
-    ] });
+    const consumedLines = await dataRepository.traceLotProductionMaterialLineFindAll(lotIds);
+    const outputRuns = await dataRepository.traceLotProductionRunFindAll(lotIds);
     return { lots, consumedInBatches: consumedLines, producedBatches: outputRuns };
   },
 
   async inspectProductionStage(workOrderId, input, actorId) {
-    return sequelize.transaction(async (transaction) => {
-      const order = await ProductionWorkOrder.findByPk(workOrderId, { transaction, lock: transaction.LOCK.UPDATE });
+    return transactions.run(async (transaction) => {
+      const order = await dataRepository.inspectProductionStageProductionWorkOrderFindByPk(workOrderId, transaction);
       if (!order) throw new AppError(404, 'PRODUCTION_WORK_ORDER_NOT_FOUND', 'Perintah kerja tidak ditemukan');
       if (order.status !== 'in_progress') throw new AppError(409, 'PRODUCTION_STAGE_QC_STATE', 'QC tahap hanya dapat dicatat saat produksi berjalan');
       const stages = order.recipeSnapshot?.steps ?? [];
       const stage = stages[input.stageIndex];
       if (!stage) throw new AppError(400, 'PRODUCTION_STAGE_QC_INVALID', 'Tahap tidak ditemukan pada snapshot resep');
       const values = { stageName: stage.name, status: input.status, measurements: input.measurements ?? {}, note: input.note?.trim() || null, inspectedBy: actorId, inspectedAt: new Date() };
-      const existing = await ProductionStageInspection.findOne({ where: { workOrderId, stageIndex: input.stageIndex }, transaction, lock: transaction.LOCK.UPDATE });
-      if (existing) await existing.update(values, { transaction });
-      else await ProductionStageInspection.create({ id: randomUUID(), workOrderId, stageIndex: input.stageIndex, ...values }, { transaction });
-      return ProductionWorkOrder.findByPk(workOrderId, { include: workOrderIncludes, transaction });
+      const existing = await dataRepository.inspectProductionStageProductionStageInspectionFindOne(workOrderId, input, transaction);
+      if (existing) await records.update(existing, values, { transaction });
+      else await dataRepository.inspectProductionStageProductionStageInspectionCreate(workOrderId, input, values, transaction);
+      return dataRepository.inspectProductionStageProductionWorkOrderFindByPk2(workOrderId, workOrderIncludes, transaction);
     });
   },
 
   async createWorkOrder(input, actorId) {
-    const recipe = await ProductionRecipe.findOne({ where: { id: input.recipeId, active: true, approvalStatus: 'approved' }, include: recipeIncludes });
+    const recipe = await dataRepository.createWorkOrderProductionRecipeFindOne(input, recipeIncludes);
     if (!recipe) throw new AppError(400, 'PRODUCTION_RECIPE_INVALID', 'Perintah kerja harus memakai resep aktif yang disetujui');
-    const location = await InventoryLocation.findByPk(input.locationId);
+    const location = await dataRepository.createWorkOrderInventoryLocationFindByPk(input);
     if (!location?.active || location.locationType !== 'storage') throw new AppError(400, 'PRODUCTION_STORAGE_REQUIRED', 'Pilih lokasi penyimpanan aktif');
-    if (input.operatorId && !await User.findOne({ where: { id: input.operatorId, active: true } })) throw new AppError(400, 'PRODUCTION_OPERATOR_INVALID', 'Operator tidak ditemukan atau nonaktif');
-    const reference = `WO-${new Date().toISOString().replace(/[-:.TZ]/g, '').slice(0, 14)}-${randomUUID().slice(0, 6).toUpperCase()}`;
-    return ProductionWorkOrder.create({ id: randomUUID(), reference, recipeId: recipe.id, recipeVersion: recipe.version, recipeSnapshot: recipe.toJSON(), locationId: location.id, targetQuantity: input.targetQuantity, scheduledAt: input.scheduledAt, operatorId: input.operatorId ?? null, notes: input.notes?.trim() || null, createdBy: actorId });
+    const duration = input.estimatedDurationMinutes ?? 60;
+    return transactions.run(async (transaction) => {
+      const equipmentIds = input.equipmentIds ?? [];
+      if (input.operatorId) {
+        const operator = await dataRepository.createWorkOrderUserFindOne(input, transaction);
+        if (!operator) throw new AppError(400, 'PRODUCTION_OPERATOR_INVALID', 'Operator tidak ditemukan atau nonaktif');
+      }
+      if (equipmentIds.length) {
+        const activeEquipment = await dataRepository.createWorkOrderEquipmentFindAll(equipmentIds, transaction);
+        if (activeEquipment.length !== equipmentIds.length) throw new AppError(400, 'PRODUCTION_EQUIPMENT_INVALID', 'Satu atau lebih mesin/peralatan tidak aktif');
+      }
+      if (input.operatorId || equipmentIds.length) {
+        const conflict = await sqlRepository.statement({ operatorId: input.operatorId ?? null, equipmentIds, scheduledAt: input.scheduledAt, duration }, transaction);
+        if (conflict) throw new AppError(409, 'PRODUCTION_RESOURCE_CAPACITY_CONFLICT', `Operator atau mesin sudah dipesan oleh perintah kerja ${conflict.reference} pada waktu tersebut`);
+      }
+      const reference = `WO-${new Date().toISOString().replace(/[-:.TZ]/g, '').slice(0, 14)}-${randomUUID().slice(0, 6).toUpperCase()}`;
+      return dataRepository.createWorkOrderProductionWorkOrderCreate(reference, recipe, location, input, duration, equipmentIds, actorId, transaction);
+    });
   },
 
   async startWorkOrder(workOrderId) {
-    const order = await ProductionWorkOrder.findByPk(workOrderId);
+    const order = await dataRepository.startWorkOrderProductionWorkOrderFindByPk(workOrderId);
     if (!order) throw new AppError(404, 'PRODUCTION_WORK_ORDER_NOT_FOUND', 'Perintah kerja tidak ditemukan');
     if (order.status !== 'scheduled') throw new AppError(409, 'PRODUCTION_WORK_ORDER_STATE', 'Hanya perintah kerja terjadwal yang dapat dimulai');
-    await order.update({ status: 'in_progress', startedAt: new Date() });
-    return ProductionWorkOrder.findByPk(order.id, { include: workOrderIncludes });
+    await records.update(order, { status: 'in_progress', startedAt: new Date() });
+    return dataRepository.startWorkOrderProductionWorkOrderFindByPk2(order, workOrderIncludes);
   },
 
   async cancelWorkOrder(workOrderId) {
-    const order = await ProductionWorkOrder.findByPk(workOrderId);
+    const order = await dataRepository.cancelWorkOrderProductionWorkOrderFindByPk(workOrderId);
     if (!order) throw new AppError(404, 'PRODUCTION_WORK_ORDER_NOT_FOUND', 'Perintah kerja tidak ditemukan');
     if (!['scheduled', 'in_progress'].includes(order.status)) throw new AppError(409, 'PRODUCTION_WORK_ORDER_STATE', 'Perintah kerja ini tidak dapat dibatalkan');
-    await order.update({ status: 'cancelled' });
-    return ProductionWorkOrder.findByPk(order.id, { include: workOrderIncludes });
+    await records.update(order, { status: 'cancelled' });
+    return dataRepository.cancelWorkOrderProductionWorkOrderFindByPk2(order, workOrderIncludes);
   },
 
   async completeWorkOrder(workOrderId, input, actorId, branchIds = null) {
-    return sequelize.transaction(async (transaction) => {
-      const order = await ProductionWorkOrder.findByPk(workOrderId, { transaction, lock: transaction.LOCK.UPDATE });
+    return transactions.run(async (transaction) => {
+      const order = await dataRepository.completeWorkOrderProductionWorkOrderFindByPk3(workOrderId, transaction);
       if (!order) throw new AppError(404, 'PRODUCTION_WORK_ORDER_NOT_FOUND', 'Perintah kerja tidak ditemukan');
       if (order.status !== 'in_progress') throw new AppError(409, 'PRODUCTION_WORK_ORDER_STATE', 'Mulai perintah kerja sebelum mencatat hasil');
       if (!order.recipeSnapshot || Number(order.recipeSnapshot.version) !== Number(order.recipeVersion)) throw new AppError(409, 'PRODUCTION_RECIPE_SNAPSHOT_MISSING', 'Snapshot resep perintah kerja tidak tersedia');
       const requiredStageCount = order.recipeSnapshot.steps?.length ?? 0;
       if (requiredStageCount) {
-        const inspections = await ProductionStageInspection.findAll({ where: { workOrderId: order.id }, transaction });
+        const inspections = await dataRepository.completeWorkOrderProductionStageInspectionFindAll(order, transaction);
         const passedIndexes = new Set(inspections.filter((inspection) => inspection.status === 'passed').map((inspection) => Number(inspection.stageIndex)));
         if (Array.from({ length: requiredStageCount }, (_, index) => index).some((index) => !passedIndexes.has(index))) {
           throw new AppError(409, 'PRODUCTION_STAGE_QC_INCOMPLETE', 'Semua tahap resep harus lulus QC sebelum batch diselesaikan');
@@ -389,16 +352,13 @@ export const productionService = {
         startedAt: order.startedAt, completedAt: new Date(), reference: order.reference,
         notes: input.notes?.trim() || order.notes
       }, actorId, branchIds, transaction);
-      await order.update({ status: 'completed', completedAt: new Date(), productionRunId: run.id }, { transaction });
-      return ProductionWorkOrder.findByPk(order.id, { include: workOrderIncludes, transaction });
+      await records.update(order, { status: 'completed', completedAt: new Date(), productionRunId: run.id }, { transaction });
+      return dataRepository.completeWorkOrderProductionWorkOrderFindByPk4(order, workOrderIncludes, transaction);
     });
   },
 
   async productivitySummary() {
-    const rows = await ProductionRun.findAll({
-      where: { completedAt: { [Op.gte]: new Date(Date.now() - 30 * 86400000) } }, include: runIncludes,
-      order: [['completedAt', 'DESC']], limit: 1000
-    });
+    const rows = await dataRepository.productivitySummaryProductionRunFindAll(runIncludes);
     const totalMaterialCost = rows.reduce((sum, run) => sum + run.materials.reduce((lineSum, line) => lineSum + Number(line.quantity) * Number(line.unitCost), 0), 0);
     const targetOutput = rows.reduce((sum, run) => sum + Number(run.targetQuantity ?? run.quantity), 0);
     const actualOutput = rows.reduce((sum, run) => sum + Number(run.quantity), 0);
@@ -412,17 +372,17 @@ export const productionService = {
   },
 
   async decideQuality(runId, input, actorId, branchIds = null) {
-    return sequelize.transaction(async (transaction) => {
-      const run = await ProductionRun.findByPk(runId, { transaction, lock: transaction.LOCK.UPDATE });
+    return transactions.run(async (transaction) => {
+      const run = await dataRepository.decideQualityProductionRunFindByPk(runId, transaction);
       if (!run) throw new AppError(404, 'PRODUCTION_RUN_NOT_FOUND', 'Batch produksi tidak ditemukan');
       if (run.qcStatus !== 'pending') throw new AppError(409, 'PRODUCTION_QC_ALREADY_DECIDED', 'QC batch ini sudah diputuskan');
       if (input.status === 'passed') {
-        const quarantineLot = await InventoryLot.findByPk(run.outputLotId, { transaction });
+        const quarantineLot = await dataRepository.decideQualityInventoryLotFindByPk(run, transaction);
         if (!quarantineLot) throw new AppError(409, 'PRODUCTION_OUTPUT_LOT_NOT_FOUND', 'Lot hasil produksi tidak ditemukan');
         const lines = [{ itemType: 'product', itemId: run.productId, quantity: run.quantity }];
         for (const byproduct of run.byproducts ?? []) {
           if (!byproduct.lotId) continue;
-          const lot = await InventoryLot.findByPk(byproduct.lotId, { transaction });
+          const lot = await dataRepository.decideQualityInventoryLotFindByPk2(byproduct, transaction);
           if (lot) lines.push({ itemType: 'product', itemId: byproduct.productId, quantity: byproduct.quantity });
         }
         await inventoryService.transfer({
@@ -431,8 +391,8 @@ export const productionService = {
           lines
         }, actorId, transaction, branchIds);
       }
-      await run.update({ qcStatus: input.status, qcNote: input.note?.trim() || null, qcBy: actorId, qcAt: new Date() }, { transaction });
-      return ProductionRun.findByPk(run.id, { include: runIncludes, transaction });
+      await records.update(run, { qcStatus: input.status, qcNote: input.note?.trim() || null, qcBy: actorId, qcAt: new Date() }, { transaction });
+      return dataRepository.decideQualityProductionRunFindByPk2(run, runIncludes, transaction);
     });
   }
 };

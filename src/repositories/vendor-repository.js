@@ -1,9 +1,10 @@
+import { pageOptions } from './resource-list-query.js';
 import { Vendor } from '../config/models.js';
-import { pageOptions, pagedResult, searchWhere } from '../utils/resource-list-query.js';
+import { pagedResult, searchWhere } from './resource-list-query.js';
 
 export class VendorRepository {
   findPage(query) {
-    const where = searchWhere(query.search, ['name', 'phone', 'email', 'address']);
+    const where = searchWhere(query.search, ['name', 'phone', 'email', 'address', 'npwp']);
     if (query.activeOnly) where.active = true;
     return Vendor.findAndCountAll({
       where,

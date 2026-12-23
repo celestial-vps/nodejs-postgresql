@@ -1,7 +1,7 @@
-import { QueryTypes } from 'sequelize';
-import { sequelize } from '../config/database.js';
+import { CustomerAnalyticsRepository } from '../repositories/customer-analytics-repository.js';
 
-export function createCustomerAnalyticsService(db = sequelize) {
+export function createCustomerAnalyticsService(db) {
+  const sqlRepository = new CustomerAnalyticsRepository(db);
   return {
     async getRfm({
       asOf = new Date().toISOString().slice(0, 10),
@@ -41,21 +41,8 @@ export function createCustomerAnalyticsService(db = sequelize) {
          )`;
       const replacements = { asOf, limit, offset: (page - 1) * limit };
       const [data, segmentRows] = await Promise.all([
-        db.query(
-          `${scoredCustomers}
-           SELECT * FROM segmented
-           ORDER BY "lifetimeValue" DESC, "lastPurchaseDate" DESC, id
-           LIMIT :limit OFFSET :offset`,
-          { replacements, type: QueryTypes.SELECT }
-        ),
-        db.query(
-          `${scoredCustomers}
-           SELECT segment, COUNT(*)::integer AS customers,
-                  COALESCE(SUM("lifetimeValue"), 0)::numeric(14, 2) AS "lifetimeValue"
-           FROM segmented
-           GROUP BY segment`,
-          { replacements, type: QueryTypes.SELECT }
-        )
+        sqlRepository.offsetSegmented([scoredCustomers], replacements),
+        sqlRepository.offsetSegmented2([scoredCustomers], replacements)
       ]);
       const segments = new Map();
       for (const segment of segmentRows) {

@@ -1,8 +1,10 @@
 import { BranchRepository } from '../repositories/branch-repository.js';
-import { QueryTypes } from 'sequelize';
-import { sequelize } from '../config/database.js';
-import { InventoryWarehouse, StoreBranch } from '../config/models.js';
 import { AppError } from '../utils/errors.js';
+import { BranchSqlRepository } from '../repositories/branch-sql-repository.js';
+import { BranchDataRepository } from '../repositories/branch-data-repository.js';
+import { records } from '../repositories/record-repository.js';
+const dataRepository = new BranchDataRepository();
+const sqlRepository = new BranchSqlRepository();
 
 const branches = new BranchRepository();
 
@@ -25,11 +27,7 @@ export async function getBranchDashboard({ branchId, from, to } = {}, branchIds 
 
   const assignedBranchIds = branchId ? [branchId] : branchIds;
   const branchWhere = assignedBranchIds ? { id: assignedBranchIds, active: true } : { active: true };
-  const branchRows = await StoreBranch.findAll({
-    where: branchWhere,
-    attributes: ['id', 'code', 'name'],
-    order: [['name', 'ASC']]
-  });
+  const branchRows = await dataRepository.getBranchDashboardStoreBranchFindAll(branchWhere);
   const accessibleIds = branchRows.map((branch) => branch.id);
   if (!accessibleIds.length) {
     if (branchId) throw new AppError(404, 'BRANCH_NOT_FOUND', 'Cabang tidak ditemukan atau tidak aktif');
@@ -40,55 +38,11 @@ export async function getBranchDashboard({ branchId, from, to } = {}, branchIds 
   const periodFrom = from ?? `${periodTo.slice(0, 7)}-01`;
   const replacements = { branchIds: accessibleIds, from: periodFrom, to: periodTo };
   const [salesRows, purchaseRows, stockRows, expenseRows, approvalRows] = await Promise.all([
-    sequelize.query(
-      `SELECT w.branch_id AS "branchId",
-              count(*) FILTER (WHERE s.status = 'done')::integer AS "saleCount",
-              COALESCE(sum(s.total) FILTER (WHERE s.status = 'done'), 0)::numeric(18,2)::text AS "salesTotal",
-              count(*) FILTER (WHERE s.status = 'voided')::integer AS "voidedCount",
-              count(*) FILTER (WHERE s.status IN ('done', 'voided') AND s.finished_at IS NOT NULL)::integer
-                AS "timedTransactionCount",
-              avg(EXTRACT(EPOCH FROM (s.finished_at - s.created_at)) / 60)
-                FILTER (WHERE s.status IN ('done', 'voided') AND s.finished_at IS NOT NULL)::numeric(12,2)::text
-                AS "averageTransactionMinutes"
-       FROM sales s JOIN inventory_warehouses w ON w.id = s.warehouse_id
-       WHERE s.created_at >= CAST(:from AS date)
-         AND s.created_at < CAST(:to AS date) + INTERVAL '1 day'
-         AND w.branch_id IN (:branchIds)
-       GROUP BY w.branch_id`,
-      { replacements, type: QueryTypes.SELECT }
-    ),
-    sequelize.query(
-      `SELECT w.branch_id AS "branchId", count(*)::integer AS "openPurchaseOrders"
-       FROM purchase_orders po JOIN inventory_warehouses w ON w.id = po.warehouse_id
-       WHERE po.status IN ('draft', 'ordered', 'partially_received')
-         AND po.order_date BETWEEN :from AND :to AND w.branch_id IN (:branchIds)
-       GROUP BY w.branch_id`,
-      { replacements, type: QueryTypes.SELECT }
-    ),
-    sequelize.query(
-      `SELECT w.branch_id AS "branchId", count(*)::integer AS "stockLines",
-              COALESCE(sum(b.on_hand - b.reserved), 0)::numeric(18,3)::text AS "availableUnits",
-              COALESCE(sum((b.on_hand - b.reserved) * b.average_cost), 0)::numeric(18,2)::text AS "inventoryValue"
-       FROM inventory_balances b
-       JOIN inventory_locations l ON l.id = b.location_id
-       JOIN inventory_warehouses w ON w.id = l.warehouse_id
-       WHERE w.branch_id IN (:branchIds)
-       GROUP BY w.branch_id`,
-      { replacements, type: QueryTypes.SELECT }
-    ),
-    sequelize.query(
-      `SELECT branch_id AS "branchId", COALESCE(sum(amount), 0)::numeric(18,2)::text AS "operatingExpenses"
-       FROM branch_operating_expenses
-       WHERE expense_date BETWEEN :from AND :to AND branch_id IN (:branchIds)
-       GROUP BY branch_id`,
-      { replacements, type: QueryTypes.SELECT }
-    ),
-    sequelize.query(
-      `SELECT branch_id AS "branchId", count(*)::integer AS "pendingApprovals"
-       FROM inventory_approvals WHERE status = 'pending' AND branch_id IN (:branchIds)
-       GROUP BY branch_id`,
-      { replacements, type: QueryTypes.SELECT }
-    )
+    sqlRepository.statementSales(replacements),
+    sqlRepository.statementPurchaseOrders(replacements),
+    sqlRepository.statementInventoryBalances(replacements),
+    sqlRepository.statementBranchOperatingExpenses(replacements),
+    sqlRepository.statementInventoryApprovals(replacements)
   ]);
 
   const indexByBranch = (rows) => new Map(rows.map((row) => [row.branchId, row]));
@@ -164,12 +118,10 @@ export async function updateBranch(id, input, branchIds = null) {
       throw new AppError(409, 'BRANCH_CODE_IN_USE', 'Branch code is already registered');
     }
   }
-  if (values.active === false && await InventoryWarehouse.count({
-    where: { branchId: id, isPosDefault: true }
-  })) {
+  if (values.active === false && await dataRepository.updateBranchInventoryWarehouseCount(id)) {
     throw new AppError(409, 'DEFAULT_BRANCH_IN_USE', 'Cabang dengan gudang POS default tidak dapat dinonaktifkan');
   }
-  await branch.update(values);
+  await records.update(branch, values);
   return branch;
 }
 
@@ -186,11 +138,7 @@ export async function validateBranchAssignments(branchIds, transaction) {
 }
 
 export async function defaultBranchAssignment(transaction) {
-  const branch = await StoreBranch.findOne({
-    where: { code: 'MAIN', active: true },
-    attributes: ['id'],
-    transaction
-  });
+  const branch = await dataRepository.defaultBranchAssignmentStoreBranchFindOne(transaction);
   if (!branch) {
     throw new AppError(500, 'DEFAULT_BRANCH_MISSING', 'Default branch is not configured');
   }

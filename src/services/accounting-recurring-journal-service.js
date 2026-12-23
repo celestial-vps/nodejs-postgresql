@@ -1,7 +1,9 @@
 import { randomUUID } from 'node:crypto';
-import { AccountingJournal, AccountingRecurringJournal, AccountingRecurringJournalRun } from '../config/models.js';
 import { accountingService } from './accounting-service.js';
 import { AppError } from '../utils/errors.js';
+import { AccountingRecurringJournalDataRepository } from '../repositories/accounting-recurring-journal-data-repository.js';
+import { records } from '../repositories/record-repository.js';
+const dataRepository = new AccountingRecurringJournalDataRepository();
 
 const isIsoDate = (value) => {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(value ?? '')) return false;
@@ -34,9 +36,9 @@ export function dueRecurringJournalPeriods(template, asOf) {
 }
 
 export function createAccountingRecurringJournalService({
-  templateModel = AccountingRecurringJournal,
-  runModel = AccountingRecurringJournalRun,
-  journalModel = AccountingJournal,
+  templateModel = AccountingRecurringJournalDataRepository.models.AccountingRecurringJournal,
+  runModel = AccountingRecurringJournalDataRepository.models.AccountingRecurringJournalRun,
+  journalModel = AccountingRecurringJournalDataRepository.models.AccountingJournal,
   accounting = accountingService,
   idGenerator = randomUUID
 } = {}) {
@@ -46,31 +48,15 @@ export function createAccountingRecurringJournalService({
           (input.endDate && input.endDate < input.startDate)) {
         throw new AppError(400, 'INVALID_RECURRING_JOURNAL_DATES', 'Rentang tanggal template jurnal tidak valid');
       }
-      const template = await templateModel.create({
-        id: idGenerator(),
-        name: input.name.trim(),
-        description: input.description.trim(),
-        startDate: input.startDate,
-        endDate: input.endDate ?? null,
-        dayOfMonth: input.dayOfMonth,
-        lines: input.lines,
-        active: true,
-        createdBy
-      });
+      const template = await dataRepository.createAccountingRecurringJournalCreate(templateModel, idGenerator, input, createdBy);
       return template.get ? template.get({ plain: true }) : template;
     },
 
     async list() {
-      const templates = await templateModel.findAll({
-        order: [['active', 'DESC'], ['name', 'ASC']]
-      });
+      const templates = await dataRepository.listAccountingRecurringJournalFindAll(templateModel);
       return Promise.all(templates.map(async (value) => {
         const template = value.get ? value.get({ plain: true }) : value;
-        const runs = await runModel.findAll({
-          where: { templateId: template.id },
-          order: [['periodDate', 'DESC']],
-          limit: 6
-        });
+        const runs = await dataRepository.listAccountingRecurringJournalRunFindAll(runModel, template);
         return {
           ...template,
           recentRuns: runs.map((run) => run.get ? run.get({ plain: true }) : run)
@@ -79,41 +65,27 @@ export function createAccountingRecurringJournalService({
     },
 
     async setActive(id, active) {
-      const template = await templateModel.findByPk(id);
+      const template = await dataRepository.setActiveAccountingRecurringJournalFindByPk(templateModel, id);
       if (!template) throw new AppError(404, 'RECURRING_JOURNAL_NOT_FOUND', 'Template jurnal berulang tidak ditemukan');
-      await template.update({ active });
+      await records.update(template, { active });
       return template.get ? template.get({ plain: true }) : template;
     },
 
     async processDue(asOf, actorId = null) {
       if (!isIsoDate(asOf)) throw new AppError(400, 'INVALID_RUN_DATE', 'Tanggal proses harus berupa tanggal ISO yang valid');
-      const templates = await templateModel.findAll({
-        where: { active: true },
-        order: [['startDate', 'ASC'], ['id', 'ASC']]
-      });
+      const templates = await dataRepository.processDueAccountingRecurringJournalFindAll(templateModel);
       const summary = { asOf, posted: [], skipped: [], failures: [] };
       for (const value of templates) {
         const template = value.get ? value.get({ plain: true }) : value;
         for (const periodDate of dueRecurringJournalPeriods(template, asOf)) {
-          const [run] = await runModel.findOrCreate({
-            where: { templateId: template.id, periodDate },
-            defaults: {
-              id: idGenerator(),
-              templateId: template.id,
-              periodDate,
-              status: 'pending'
-            }
-          });
+          const [run] = await dataRepository.processDueAccountingRecurringJournalRunFindOrCreate(runModel, template, periodDate, idGenerator);
           if (run.status === 'succeeded') {
             summary.skipped.push({ templateId: template.id, periodDate, reason: 'already_posted' });
             continue;
           }
-          const existingJournal = await journalModel.findOne({
-            where: { sourceType: 'recurring_journal', sourceId: run.id },
-            attributes: ['id']
-          });
+          const existingJournal = await dataRepository.processDueAccountingJournalFindOne(journalModel, run);
           if (existingJournal) {
-            await run.update({ status: 'succeeded', journalId: existingJournal.id, errorMessage: null });
+            await records.update(run, { status: 'succeeded', journalId: existingJournal.id, errorMessage: null });
             summary.skipped.push({ templateId: template.id, periodDate, reason: 'recovered_existing_journal' });
             continue;
           }
@@ -125,19 +97,16 @@ export function createAccountingRecurringJournalService({
               sourceId: run.id,
               lines: template.lines
             }, actorId ?? template.createdBy);
-            await run.update({
+            await records.update(run, {
               status: 'succeeded',
               journalId: journal.id,
               errorMessage: null
             });
             summary.posted.push({ templateId: template.id, periodDate, journalId: journal.id });
           } catch (error) {
-            const recoveredJournal = await journalModel.findOne({
-              where: { sourceType: 'recurring_journal', sourceId: run.id },
-              attributes: ['id']
-            });
+            const recoveredJournal = await dataRepository.processDueAccountingJournalFindOne2(journalModel, run);
             if (recoveredJournal) {
-              await run.update({
+              await records.update(run, {
                 status: 'succeeded',
                 journalId: recoveredJournal.id,
                 errorMessage: null
@@ -146,7 +115,7 @@ export function createAccountingRecurringJournalService({
               continue;
             }
             const errorMessage = String(error?.message ?? 'Jurnal berulang gagal diposting').slice(0, 500);
-            await run.update({ status: 'failed', errorMessage });
+            await records.update(run, { status: 'failed', errorMessage });
             summary.failures.push({ templateId: template.id, periodDate, error: errorMessage });
           }
         }

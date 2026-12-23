@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { Op } from 'sequelize';
 import { createBranchOperatingCostService } from '../src/services/branch-operating-cost-service.js';
+import { BranchOperatingCostRepository } from '../src/repositories/branch-operating-cost-repository.js';
 import { requestSchemas } from '../src/dto/request-schemas.js';
 
 const branchId = '00000000-0000-4000-8000-000000000001';
@@ -59,26 +60,20 @@ test('branch operating expense lists are branch/date/category filtered and pagin
   assert.equal(result.pagination.totalPages, 3);
 });
 
-test('branch operating expense trend aggregates by month, branch, and category', async () => {
-  let statement;
+test('branch operating expense trend aggregates by month, branch, and category', async (t) => {
+  const statement = t.mock.method(BranchOperatingCostRepository.prototype, 'statement', async () => (
+    [{ branchId, category: 'rent', month: '2026-12', entryCount: 2, total: '300.00' }]
+  ));
   const service = createBranchOperatingCostService({
-    db: {
-      async query(sql, options) {
-        statement = { sql, options };
-        return [{ branchId, category: 'rent', month: '2026-12', entryCount: 2, total: '300.00' }];
-      }
-    },
+    db: { async query(sql) { throw new Error(`Unexpected query: ${sql}`); } },
     branchModel: {},
     expenseModel: {}
   });
-
   const trends = await service.trends({ from: '2026-12-01', to: '2026-12-31', branchId });
-  assert.match(statement.sql, /GROUP BY e\.branch_id.*e\.category/);
-  assert.equal(statement.options.bind.branchId, branchId);
+  assert.deepEqual(statement.mock.calls[0].arguments[0], { from: '2026-12-01', to: '2026-12-31', branchId, branchIds: null });
   assert.equal(trends[0].entryCount, 2);
   assert.equal(trends[0].total, 300);
 });
-
 test('branch operating expense schemas reject invalid amounts and reversed dates', () => {
   assert.ok(requestSchemas.branchOperatingCostCreate.validate({
     branchId,

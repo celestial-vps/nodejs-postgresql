@@ -1,41 +1,42 @@
-import { randomUUID } from 'node:crypto';
-import { sequelize } from '../config/database.js';
+import { saleReceiptMapper } from '../mappers/sale-mapper.js';
 import { SaleRepository } from '../repositories/sale-repository.js';
 import { NotificationOutboxRepository } from '../repositories/notification-outbox-repository.js';
-import { saleReceiptMapper } from '../mappers/sale-mapper.js';
 import { config } from '../config/env.js';
 import { toCents } from '../utils/money.js';
 import { publishPaymentStatus } from './payment-status-publisher.js';
 import { AppError } from '../utils/errors.js';
 import { postSaleJournal } from './accounting-service.js';
 import { getPosBusinessPolicy } from './pos-business-policy.js';
+import { notificationRoutingService as defaultNotificationRouting } from './notification-routing-service.js';
 import { inventoryService as defaultInventoryService } from './inventory-service.js';
 import { loyaltyPointsService as defaultLoyaltyPointsService } from './loyalty-points-service.js';
-import {
-  Customer,
-  CustomerStoreCreditTransaction,
-  FulfillmentOrder,
-  PosPromotion,
-  UserNotification
-} from '../config/models.js';
+import { TransactionManager } from '../repositories/transaction-manager.js';
+import { PaymentDataRepository } from '../repositories/payment-data-repository.js';
+import { records } from '../repositories/record-repository.js';
+const dataRepository = new PaymentDataRepository();
 
 const sales = new SaleRepository();
 
 export function createPaymentService(gateway, {
   onStatus = publishPaymentStatus,
-  sequelizeClient = sequelize,
+  sequelizeClient,
   saleRepository = sales,
   inventory = defaultInventoryService,
   notificationRepository = new NotificationOutboxRepository(),
   accountingPoster = postSaleJournal,
   loyaltyPolicyProvider = getPosBusinessPolicy,
   loyaltyPoints = defaultLoyaltyPointsService,
-  storeCreditTransactionModel = CustomerStoreCreditTransaction,
-  userNotificationModel = UserNotification,
-  pushEnabled = Boolean(config.firebaseServiceAccount)
+  storeCreditTransactionModel = PaymentDataRepository.models.CustomerStoreCreditTransaction,
+  userNotificationModel = PaymentDataRepository.models.UserNotification,
+  pushEnabled = Boolean(config.firebaseServiceAccount),
+  notificationRouting = null
 } = {}) {
+  // Without an injected connection this is the real database, so use the configured routing rules.
+  const routing = notificationRouting ?? (sequelizeClient === undefined
+    ? defaultNotificationRouting
+    : { isEnabled: async () => true });
   async function settle(saleId, result) {
-    const processed = await sequelizeClient.transaction(async (transaction) => {
+    const processed = await new TransactionManager(sequelizeClient).run(async (transaction) => {
       const sale = await saleRepository.findById(saleId, transaction, true);
       if (!sale) throw new Error(`Payment references unknown sale ${saleId}`);
       if (sale.status !== 'waiting') return { status: sale.status, saleId, changed: false };
@@ -46,7 +47,7 @@ export function createPaymentService(gateway, {
         const loyaltyPointsEarned = loyaltyPolicy
           ? Math.floor(toCents(String(sale.total)) / toCents(String(loyaltyPolicy.spendPerEarnedPoint)))
           : 0;
-        await sale.update({
+        await records.update(sale, {
           status: 'done',
           finishedAt: new Date(),
           paymentReference: result.reference ?? sale.paymentReference,
@@ -54,16 +55,11 @@ export function createPaymentService(gateway, {
           loyaltyPointsEarned
         }, { transaction });
         if (sale.fulfillmentType !== 'counter' && sale.fulfillmentDetails) {
-          await FulfillmentOrder.create({
-            saleId: sale.id,
-            fulfillmentType: sale.fulfillmentType,
-            ...sale.fulfillmentDetails,
-            createdBy: sale.userId
-          }, { transaction });
+          await dataRepository.settleFulfillmentOrderCreate(sale, transaction);
         }
         await accountingPoster(sale, transaction);
         if (sale.customerId) {
-          const customer = await Customer.findByPk(sale.customerId, { transaction, lock: transaction.LOCK.UPDATE });
+          const customer = await dataRepository.settleCustomerFindByPk(sale, transaction);
           const updatedPoints = loyaltyPointsEarned
             ? await loyaltyPoints.earn({
                 customer,
@@ -76,18 +72,18 @@ export function createPaymentService(gateway, {
             : updatedPoints >= loyaltyPolicy.goldTierPoints ? 'gold'
               : updatedPoints >= loyaltyPolicy.silverTierPoints ? 'silver'
                 : 'standard';
-          await customer.update({ membershipTier }, { transaction });
+          await records.update(customer, { membershipTier }, { transaction });
         }
         status = 'done';
       } else {
         await inventory.releasePosSale({ saleId: sale.id, actorId: sale.userId }, transaction);
-        await sale.update({
+        await records.update(sale, {
           status: 'failed',
           finishedAt: new Date(),
           failureReason: String(result.reason ?? 'Payment declined').slice(0, 300)
         }, { transaction });
         if (sale.customerId && sale.loyaltyPointsRedeemed) {
-          const customer = await Customer.findByPk(sale.customerId, { transaction, lock: transaction.LOCK.UPDATE });
+          const customer = await dataRepository.settleCustomerFindByPk2(sale, transaction);
           await loyaltyPoints.restoreFailedRedemption({
             customer,
             saleId: sale.id,
@@ -96,24 +92,15 @@ export function createPaymentService(gateway, {
           });
         }
         if (sale.customerId && toCents(String(sale.storeCreditAmount ?? '0')) > 0) {
-          const customer = await Customer.findByPk(sale.customerId, { transaction, lock: transaction.LOCK.UPDATE });
+          const customer = await dataRepository.settleCustomerFindByPk3(sale, transaction);
           const amount = toCents(String(sale.storeCreditAmount));
           const balanceAfter = toCents(String(customer.storeCreditBalance ?? '0')) + amount;
-          await customer.update({ storeCreditBalance: (balanceAfter / 100).toFixed(2) }, { transaction });
-          await storeCreditTransactionModel.create({
-            id: randomUUID(),
-            customerId: customer.id,
-            transactionType: 'reverse',
-            amount: (amount / 100).toFixed(2),
-            balanceAfter: (balanceAfter / 100).toFixed(2),
-            saleId: sale.id,
-            createdBy: sale.userId,
-            createdAt: new Date()
-          }, { transaction });
+          await records.update(customer, { storeCreditBalance: (balanceAfter / 100).toFixed(2) }, { transaction });
+          await dataRepository.settleCustomerStoreCreditTransactionCreate(storeCreditTransactionModel, customer, amount, balanceAfter, sale, transaction);
         }
         if (sale.promotionId) {
-          const promotion = await PosPromotion.findByPk(sale.promotionId, { transaction, lock: transaction.LOCK.UPDATE });
-          if (promotion && promotion.redemptionCount > 0) await promotion.decrement('redemptionCount', { by: 1, transaction });
+          const promotion = await dataRepository.settlePosPromotionFindByPk(sale, transaction);
+          if (promotion && promotion.redemptionCount > 0) await records.decrement(promotion, 'redemptionCount', { by: 1, transaction });
         }
         status = 'failed';
       }
@@ -129,18 +116,15 @@ export function createPaymentService(gateway, {
         status,
         total: String(sale.total)
       };
+      const eventKey = status === 'done' ? 'payment.done' : 'payment.failed';
+      const [pushRule, whatsappRule] = await Promise.all([
+        pushEnabled ? routing.isEnabled(eventKey, 'push', transaction) : false,
+        sale.customerWhatsappOptIn && sale.customerPhone ? routing.isEnabled(eventKey, 'whatsapp', transaction) : false
+      ]);
       if (sale.userId) {
-        await userNotificationModel.create({
-          userId: sale.userId,
-          category: 'payment',
-          title: status === 'done' ? 'Pembayaran berhasil' : 'Pembayaran gagal',
-          body: status === 'done'
-            ? `Pembayaran transaksi ${sale.id} sebesar Rp${sale.total} berhasil.`
-            : `Pembayaran transaksi ${sale.id} gagal. Silakan periksa status pesanan Anda.`,
-          data: { saleId: sale.id, status }
-        }, { transaction });
+        await dataRepository.settleUserNotificationCreate(userNotificationModel, sale, status, transaction);
       }
-      if (sale.customerWhatsappOptIn && sale.customerPhone) {
+      if (whatsappRule) {
         await notificationRepository.create({
           saleId: sale.id,
           channel: 'whatsapp',
@@ -148,7 +132,7 @@ export function createPaymentService(gateway, {
           payload: notificationPayload
         }, transaction);
       }
-      if (pushEnabled) {
+      if (pushRule) {
         await notificationRepository.create({
           saleId: sale.id,
           userId: sale.userId,
@@ -198,11 +182,11 @@ export function createPaymentService(gateway, {
           if (parsedUrl.protocol !== 'https:') throw new Error('Payment gateway returned an insecure payment URL');
           paymentUrl = parsedUrl.toString();
         }
-        return sequelizeClient.transaction(async (transaction) => {
+        return new TransactionManager(sequelizeClient).run(async (transaction) => {
           const sale = await saleRepository.findById(saleId, transaction, true);
           if (!sale) throw new Error(`Payment references unknown sale ${saleId}`);
           if (sale.status !== 'waiting') return { status: sale.status, saleId };
-          if (paymentUrl || result.reference) await sale.update({
+          if (paymentUrl || result.reference) await records.update(sale, {
             ...(paymentUrl ? { paymentUrl } : {}),
             ...(result.reference ? { paymentReference: result.reference } : {})
           }, { transaction });

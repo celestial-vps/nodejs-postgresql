@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { Op } from 'sequelize';
 import { createPosExtendedService } from '../src/services/pos-extended-service.js';
+import { PosExtendedRepository } from '../src/repositories/pos-extended-repository.js';
 import { createSaleService } from '../src/services/sale-service.js';
 import { requestSchemas } from '../src/dto/request-schemas.js';
 import { defaultPosBusinessPolicy } from '../src/services/pos-business-policy.js';
@@ -32,7 +33,7 @@ test('current cashier shift is queried for the signed-in user without loading wa
   });
 });
 
-test('profitability analytics exposes net category margin, promotion, return and journal reconciliation reports', async () => {
+test('profitability analytics exposes net category margin, promotion, return and journal reconciliation reports', async (t) => {
   const queryCalls = [];
   const resultSets = [
     [{ branch_name: 'Main', category: 'Hardware', net_revenue: '90.00', cost_of_goods: '60.00', gross_profit: '30.00', units_sold: 2 }],
@@ -42,14 +43,13 @@ test('profitability analytics exposes net category margin, promotion, return and
     [{ category: 'Hardware', exchanges: 1, returned_revenue: '20.00', returned_cost: '12.00', replacement_revenue: '25.00', replacement_cost: '15.00' }],
     [{ shift_id: 'shift-1', user_id: userId, warehouse_id: null, opened_at: '2025-01-01T08:00:00Z', closed_at: '2025-01-01T17:00:00Z', completed_sales: 2, sales_total: '150.00', missing_journals: 1, unbalanced_journals: 0 }]
   ];
-  const service = createPosExtendedService({
-    db: {
-      async query(_sql, options) {
-        queryCalls.push(options.replacements);
-        return resultSets[queryCalls.length - 1];
-      }
-    }
-  });
+  const reports = ['getProfitabilityAnalyticsSaleItems', 'getProfitabilityAnalyticsSaleItems2', 'getProfitabilityAnalyticsSales',
+    'getProfitabilityAnalyticsSaleReturns', 'getProfitabilityAnalyticsSaleExchanges', 'getProfitabilityAnalyticsCashierShifts'];
+  reports.forEach((name, index) => t.mock.method(PosExtendedRepository.prototype, name, async (params) => {
+    queryCalls.push(params);
+    return resultSets[index];
+  }));
+  const service = createPosExtendedService({ db: { async query(sql) { throw new Error(`Unexpected query: ${sql}`); } } });
 
   const result = await service.getProfitabilityAnalytics({
     from: '2025-01-01',
@@ -397,7 +397,15 @@ test('Xendit settlement sync accepts at most 31 calendar days', () => {
   }).error);
 });
 
-test('cash shift close stores expected drawer cash and signed variance', async () => {
+/** Shift cash totals come from the repository: cash sales and cash refunds of the shift. */
+function stubShiftCashTotals(t, total) {
+  for (const name of ['statementJsonbArrayElements', 'statementSaleReturns']) {
+    t.mock.method(PosExtendedRepository.prototype, name, async () => [{ total }]);
+  }
+}
+
+test('cash shift close stores expected drawer cash and signed variance', async (t) => {
+  stubShiftCashTotals(t, '10.00');
   const shift = {
     id: 'shift-1',
     userId,
@@ -433,7 +441,8 @@ test('cash shift close stores expected drawer cash and signed variance', async (
   assert.ok(closed.closedAt instanceof Date);
 });
 
-test('cash shift close stores denomination breakdown and rejects a mismatched total', async () => {
+test('cash shift close stores denomination breakdown and rejects a mismatched total', async (t) => {
+  stubShiftCashTotals(t, '0.00');
   const shift = {
     id: 'shift-2',
     userId,

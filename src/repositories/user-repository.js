@@ -1,6 +1,7 @@
+import { pageOptions } from './resource-list-query.js';
 import { literal } from 'sequelize';
 import { StoreBranch, User } from '../config/models.js';
-import { pageOptions, pagedResult, searchWhere } from '../utils/resource-list-query.js';
+import { pagedResult, searchWhere } from './resource-list-query.js';
 
 export class UserRepository {
   findByEmail(email) {

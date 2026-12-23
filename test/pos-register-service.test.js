@@ -2,6 +2,12 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createPosRegisterService } from '../src/services/pos-register-service.js';
 import { posRegisterSchemas } from '../src/dto/pos-register-schemas.js';
+import {
+  PosRegister, PosRegisterFavoriteCategory, PosRegisterFavoriteProduct, PosRegisterUserPreference, Product, ProductCategory
+} from '../src/config/models.js';
+import { modelInstance } from './support/model-stubs.js';
+
+const unexpectedQuery = async (sql) => { throw new Error(`Unexpected query: ${sql}`); };
 
 const registerId = '00000000-0000-4000-8000-000000000001';
 const branchId = '00000000-0000-4000-8000-000000000002';
@@ -16,19 +22,13 @@ function registerResult(overrides = {}) {
   };
 }
 
-test('register preferences are user-scoped and reject use outside assigned branches', async () => {
+test('register preferences are user-scoped and reject use outside assigned branches', async (t) => {
   let saved;
-  const db = {
-    async query(sql, options = {}) {
-      if (sql.includes('FROM pos_registers r')) return [registerResult()];
-      if (sql.includes('FROM pos_register_user_preferences')) return [];
-      if (sql.includes('INSERT INTO pos_register_user_preferences')) {
-        saved = options.replacements;
-        return [{ preferences: { compactMode: true }, updatedAt: 'now' }];
-      }
-      throw new Error(`Unexpected query: ${sql}`);
-    }
-  };
+  t.mock.method(PosRegister, 'findAll', async () => [registerResult()]);
+  t.mock.method(PosRegisterUserPreference, 'findAll', async () => []);
+  t.mock.method(PosRegisterUserPreference, 'bulkCreate', async ([values]) => { saved = values; return [values]; });
+  t.mock.method(PosRegisterUserPreference, 'findOne', async () => modelInstance({ preferences: { compactMode: true }, updatedAt: 'now' }));
+  const db = { query: unexpectedQuery };
   const service = createPosRegisterService({ db, getUserBranchIds: async () => [branchId] });
 
   assert.deepEqual(await service.getPreferences(registerId, cashier), {
@@ -77,14 +77,12 @@ test('cashier register listing is limited to active registers in assigned branch
   assert.equal(queried, false);
 });
 
-test('favorite writes validate active product and category IDs before replacing favorites', async () => {
+test('favorite writes validate active product and category IDs before replacing favorites', async (t) => {
   let transactionCount = 0;
+  t.mock.method(PosRegister, 'findAll', async () => [registerResult()]);
+  t.mock.method(Product, 'findAll', async () => []);
   const db = {
-    async query(sql) {
-      if (sql.includes('FROM pos_registers r')) return [registerResult()];
-      if (sql.includes('FROM products')) return [];
-      throw new Error(`Favorites must not be changed after invalid product validation: ${sql}`);
-    },
+    query: unexpectedQuery,
     async transaction(callback) {
       transactionCount += 1;
       return callback({});
@@ -98,18 +96,20 @@ test('favorite writes validate active product and category IDs before replacing 
   assert.equal(transactionCount, 0);
 });
 
-test('favorite updates persist only the authenticated cashier favorites for the selected register', async () => {
-  const inserts = [];
+test('favorite updates persist only the authenticated cashier favorites for the selected register', async (t) => {
+  const tx = { id: 'tx' };
+  const writes = [];
+  for (const [model, label] of [[PosRegisterFavoriteProduct, 'product'], [PosRegisterFavoriteCategory, 'category']]) {
+    t.mock.method(model, 'destroy', async ({ where, transaction }) => { writes.push({ label, op: 'clear', where, transaction }); return 0; });
+    t.mock.method(model, 'create', async (values, { transaction }) => { writes.push({ label, op: 'add', values, transaction }); return values; });
+  }
+  t.mock.method(PosRegister, 'findAll', async () => [registerResult()]);
+  t.mock.method(Product, 'findAll', async () => [{ id: productId }]);
+  t.mock.method(ProductCategory, 'findAll', async () => [{ id: categoryId }]);
   const db = {
-    async query(sql, options = {}) {
-      if (sql.includes('FROM pos_registers r')) return [registerResult()];
-      if (sql.includes('FROM products')) return [{ id: productId }];
-      if (sql.includes('FROM product_categories')) return [{ id: categoryId }];
-      if (sql.includes('INSERT INTO pos_register_favorite_')) inserts.push(options.replacements);
-      return [];
-    },
+    query: unexpectedQuery,
     async transaction(callback) {
-      return callback({});
+      return callback(tx);
     }
   };
   const service = createPosRegisterService({ db, getUserBranchIds: async () => [branchId] });
@@ -118,10 +118,16 @@ test('favorite updates persist only the authenticated cashier favorites for the 
   }, cashier);
 
   assert.deepEqual(result, { registerId, productIds: [productId], categoryIds: [categoryId] });
-  assert.deepEqual(inserts, [
-    { registerId, userId: cashier.id, favoriteId: productId },
-    { registerId, userId: cashier.id, favoriteId: categoryId }
+  const scope = { registerId, userId: cashier.id };
+  assert.deepEqual(writes.filter((write) => write.op === 'clear').map(({ label, where }) => ({ label, where })), [
+    { label: 'product', where: scope },
+    { label: 'category', where: scope }
   ]);
+  assert.deepEqual(writes.filter((write) => write.op === 'add').map(({ values }) => values), [
+    { ...scope, productId },
+    { ...scope, categoryId }
+  ]);
+  assert.ok(writes.every((write) => write.transaction === tx));
 });
 
 test('register DTOs bound metadata and require complete favorite replacement sets', () => {

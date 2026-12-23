@@ -35,6 +35,8 @@ import {
 import { requestSchemas as schemas } from '../dto/request-schemas.js';
 import { attachBranchScope, authenticate, authorize } from '../middleware/auth.js';
 import { validate, validateQuery, validateUuidParam } from '../middleware/validate.js';
+import Joi from 'joi';
+import { getMaintenanceBacklog, getWasteSummary } from '../controllers/store-operations-report-controller.js';
 
 const router = Router();
 
@@ -50,8 +52,16 @@ router.get('/incidents', validateQuery(schemas.storeOperationsList), listInciden
 router.post('/incidents', validate(schemas.storeIncidentCreate), createIncident);
 router.post('/incidents/:id/resolve', validateUuidParam, validate(schemas.storeIncidentResolve), resolveIncident);
 router.get('/maintenance', validateQuery(schemas.storeOperationsList), listMaintenance);
+router.get('/maintenance-backlog', validateQuery(Joi.object({
+  from: Joi.date().iso().allow(null).default(null),
+  to: Joi.date().iso().default(() => new Date(Date.now()+90*86400000).toISOString().slice(0,10))
+}).custom((value,helpers)=>value.from&&value.from>value.to?helpers.error('date.order'):value)), getMaintenanceBacklog);
 router.post('/maintenance', validate(schemas.equipmentMaintenanceCreate), createMaintenance);
 router.get('/waste', validateQuery(schemas.storeOperationsList), listWaste);
+router.get('/sustainability/waste-summary', validateQuery(Joi.object({
+  from: Joi.date().iso().default(() => new Date(new Date().getFullYear(), new Date().getMonth() - 11, 1).toISOString().slice(0, 10)),
+  to: Joi.date().iso().default(() => new Date().toISOString().slice(0, 10))
+}).custom((value, helpers) => value.from > value.to ? helpers.error('date.order') : value)), getWasteSummary);
 router.post('/waste', validate(schemas.storeWasteCreate), createWaste);
 router.get('/temperatures', validateQuery(schemas.storeOperationsList), listTemperatureLogs);
 router.post('/temperatures', validate(schemas.storeTemperatureLogCreate), createTemperatureLog);

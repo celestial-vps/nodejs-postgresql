@@ -1,19 +1,14 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createInventoryAdvancedService } from '../src/services/inventory-advanced-service.js';
+import { InventoryBalance } from '../src/config/models.js';
 
-test('scan lookup resolves a product and returns warehouse availability', async () => {
+test('scan lookup resolves a product and returns warehouse availability', async (t) => {
+  const balances = t.mock.method(InventoryBalance, 'findAll', async () => [{
+    warehouseId: 'warehouse-1', warehouseCode: 'WH1', warehouseName: 'Gudang Utama', onHand: '10.000', reserved: '2.000'
+  }]);
   const service = createInventoryAdvancedService({
-    db: {
-      async query() {
-        return [{
-          warehouseId: 'warehouse-1',
-          warehouseCode: 'WH1',
-          warehouseName: 'Gudang Utama',
-          available: '8.000'
-        }];
-      }
-    },
+    db: { async query(sql) { throw new Error(`Unexpected query: ${sql}`); } },
     models: {
       Product: { findOne: async () => ({
         id: 'product-1',
@@ -32,6 +27,7 @@ test('scan lookup resolves a product and returns warehouse availability', async 
   assert.equal(result.itemType, 'product');
   assert.equal(result.id, 'product-1');
   assert.deepEqual(result.availableByWarehouse.map((row) => row.available), [8]);
+  assert.equal(balances.mock.calls[0].arguments[0].where.itemType, 'product');
 });
 
 test('transfer approval rejects self-approval and records a different approver', async () => {

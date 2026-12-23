@@ -1,85 +1,93 @@
 import { Router } from 'express';
 import Joi from 'joi';
-import { randomUUID } from 'node:crypto';
-import { QueryTypes } from 'sequelize';
-import { sequelize } from '../config/database.js';
+import * as controller from '../controllers/internal-workflow-controller.js';
 import { attachBranchScope, authenticate, authorize } from '../middleware/auth.js';
 import { validate, validateQuery, validateUuidParam } from '../middleware/validate.js';
-import { asyncHandler } from '../utils/async-handler.js';
-import { AppError } from '../utils/errors.js';
 
 const router = Router();
 router.use(authenticate);
-const ok = (res, data, status = 200) => res.status(status).json({ message: 'Success', data });
+const admin = authorize('admin');
+const staff = authorize('admin', 'cashier', 'kasir', 'salesman');
+const uuid = () => Joi.string().guid({ version: ['uuidv4', 'uuidv5'] });
+const casePriority = Joi.string().valid('low', 'normal', 'high', 'urgent');
+const caseStatus = Joi.string().valid('open', 'in_progress', 'waiting_customer', 'resolved', 'closed');
+const preferenceKey = validate(Joi.object({ key: Joi.string().trim().pattern(/^[a-zA-Z0-9_.-]{1,100}$/).required() }), 'params');
 
 // Product governance: price changes use a two-person approval, replacements remain traceable.
-router.get('/products/:id/history', authorize('admin'), validateUuidParam, asyncHandler(async (req,res)=>ok(res,await sequelize.query(`SELECT id,actor_id AS "actorId",changed_fields AS "changedFields",before_values AS "beforeValues",after_values AS "afterValues",changed_at AS "changedAt" FROM product_change_history WHERE product_id=:id ORDER BY changed_at DESC LIMIT 200`,{replacements:{id:req.params.id},type:QueryTypes.SELECT}))));
-router.post('/products/:id/price-requests', authorize('admin','cashier','kasir'), validateUuidParam, validate(Joi.object({ requestedPrice:Joi.number().min(0).max(999999999).precision(2).required(),reason:Joi.string().trim().min(5).max(500).required() })), asyncHandler(async(req,res)=>{
- const [[product]]=await sequelize.query('SELECT id,sale_price AS "salePrice" FROM products WHERE id=:id AND active=true',{replacements:{id:req.params.id}});if(!product)throw new AppError(404,'PRODUCT_NOT_FOUND','Produk tidak ditemukan');
- const id=randomUUID();const [rows]=await sequelize.query(`INSERT INTO product_price_change_requests(id,product_id,requested_price,previous_price,reason,requested_by) VALUES(:id,:product,:price,:previous,:reason,:actor) RETURNING id,status,requested_price AS "requestedPrice",previous_price AS "previousPrice",created_at AS "createdAt"`,{replacements:{id,product:req.params.id,price:req.body.requestedPrice,previous:product.salePrice,reason:req.body.reason,actor:req.user.id}});ok(res,rows[0],201);
-}));
-router.get('/price-requests', authorize('admin'), validateQuery(Joi.object({status:Joi.string().valid('pending','approved','rejected','cancelled').default('pending'),limit:Joi.number().integer().min(1).max(300).default(100)})), asyncHandler(async(req,res)=>ok(res,await sequelize.query(`SELECT r.id,r.product_id AS "productId",p.name AS "productName",p.sku,r.requested_price AS "requestedPrice",r.previous_price AS "previousPrice",r.reason,r.status,r.requested_by AS "requestedBy",u.name AS "requesterName",r.decided_by AS "decidedBy",r.decision_note AS "decisionNote",r.created_at AS "createdAt" FROM product_price_change_requests r JOIN products p ON p.id=r.product_id JOIN users u ON u.id=r.requested_by WHERE (:status IS NULL OR r.status=:status) ORDER BY r.created_at DESC LIMIT :limit`,{replacements:req.validatedQuery,type:QueryTypes.SELECT}))));
-router.post('/price-requests/:id/decision', authorize('admin'), validateUuidParam, validate(Joi.object({decision:Joi.string().valid('approved','rejected').required(),note:Joi.string().trim().max(500).allow('').default('')})), asyncHandler(async(req,res)=>{
- const result=await sequelize.transaction(async(transaction)=>{
-  const [rows]=await sequelize.query('SELECT * FROM product_price_change_requests WHERE id=:id FOR UPDATE',{replacements:{id:req.params.id},transaction});const r=rows[0];if(!r||r.status!=='pending')throw new AppError(409,'PRICE_REQUEST_NOT_PENDING','Permintaan harga sudah diputuskan atau tidak ditemukan');if(r.requested_by===req.user.id)throw new AppError(403,'SELF_APPROVAL_DENIED','Pemohon tidak dapat menyetujui permintaan sendiri');
-  if(req.body.decision==='approved'){
-   const [updated]=await sequelize.query('UPDATE products SET sale_price=:price,updated_at=now() WHERE id=:product AND sale_price=:previous RETURNING id',{replacements:{price:r.requested_price,product:r.product_id,previous:r.previous_price},transaction});if(!updated.length)throw new AppError(409,'PRODUCT_PRICE_CHANGED','Harga berubah setelah permintaan dibuat; ajukan permintaan baru');
-  }
-  const [saved]=await sequelize.query(`UPDATE product_price_change_requests SET status=:decision,decided_by=:actor,decision_note=:note,decided_at=now() WHERE id=:id RETURNING id,status,decided_at AS "decidedAt"`,{replacements:{decision:req.body.decision,actor:req.user.id,note:req.body.note,id:r.id},transaction});return saved[0];
- });ok(res,result);
-}));
-router.put('/products/:id/replacement', authorize('admin'), validateUuidParam, validate(Joi.object({replacementProductId:Joi.string().guid({version:['uuidv4','uuidv5']}).required(),reason:Joi.string().trim().min(3).max(400).required()})), asyncHandler(async(req,res)=>{
- if(req.params.id===req.body.replacementProductId)throw new AppError(400,'PRODUCT_REPLACEMENT_SELF','Produk tidak dapat menggantikan dirinya sendiri');
- const [rows]=await sequelize.query(`INSERT INTO product_replacements(product_id,replacement_product_id,reason,created_by) SELECT old.id,new.id,:reason,:actor FROM products old,products new WHERE old.id=:oldId AND new.id=:newId ON CONFLICT(product_id) DO UPDATE SET replacement_product_id=EXCLUDED.replacement_product_id,reason=EXCLUDED.reason,created_by=EXCLUDED.created_by,created_at=now() RETURNING product_id AS "productId",replacement_product_id AS "replacementProductId",reason`,{replacements:{oldId:req.params.id,newId:req.body.replacementProductId,reason:req.body.reason,actor:req.user.id}});if(!rows.length)throw new AppError(404,'PRODUCT_NOT_FOUND','Produk asal atau pengganti tidak ditemukan');ok(res,rows[0]);
-}));
-router.get('/products/:id/replacement', authorize('admin','cashier','kasir','salesman'), validateUuidParam, asyncHandler(async(req,res)=>{const [rows]=await sequelize.query(`SELECT r.product_id AS "productId",r.replacement_product_id AS "replacementProductId",p.name AS "replacementName",p.sku AS "replacementSku",r.reason,r.created_at AS "createdAt" FROM product_replacements r JOIN products p ON p.id=r.replacement_product_id WHERE r.product_id=:id`,{replacements:{id:req.params.id}});ok(res,rows[0]??null);}));
-router.delete('/products/:id/replacement', authorize('admin'), validateUuidParam, asyncHandler(async(req,res)=>{await sequelize.query('DELETE FROM product_replacements WHERE product_id=:id',{replacements:{id:req.params.id}});ok(res,{deleted:true});}));
+router.get('/products/:id/history', admin, validateUuidParam, controller.productHistory);
+router.post('/products/:id/price-requests', authorize('admin', 'cashier', 'kasir'), validateUuidParam, validate(Joi.object({
+  requestedPrice: Joi.number().min(0).max(999999999).precision(2).required(),
+  reason: Joi.string().trim().min(5).max(500).required()
+})), controller.requestPriceChange);
+router.get('/price-requests', admin, validateQuery(Joi.object({
+  status: Joi.string().valid('pending', 'approved', 'rejected', 'cancelled').default('pending'),
+  limit: Joi.number().integer().min(1).max(300).default(100)
+})), controller.listPriceRequests);
+router.post('/price-requests/:id/decision', admin, validateUuidParam, validate(Joi.object({
+  decision: Joi.string().valid('approved', 'rejected').required(),
+  note: Joi.string().trim().max(500).allow('').default('')
+})), controller.decidePriceRequest);
+router.put('/products/:id/replacement', admin, validateUuidParam, validate(Joi.object({
+  replacementProductId: uuid().required(),
+  reason: Joi.string().trim().min(3).max(400).required()
+})), controller.setReplacement);
+router.get('/products/:id/replacement', staff, validateUuidParam, controller.getReplacement);
+router.delete('/products/:id/replacement', admin, validateUuidParam, controller.removeReplacement);
 
 // Internal notices show only to the intended role/branch; the read receipt is per user.
-router.get('/announcements', attachBranchScope, asyncHandler(async(req,res)=>{
- const branches=(req.branchIds??[]).filter((id)=>typeof id==='string'&&/^[0-9a-f-]{36}$/i.test(id));
- ok(res,await sequelize.query(`SELECT a.id,a.title,a.body,a.branch_id AS "branchId",a.starts_at AS "startsAt",a.ends_at AS "endsAt",a.created_at AS "createdAt",(r.user_id IS NOT NULL) AS "read" FROM internal_announcements a LEFT JOIN internal_announcement_reads r ON r.announcement_id=a.id AND r.user_id=:userId WHERE a.starts_at<=now() AND (a.ends_at IS NULL OR a.ends_at>now()) AND :role=ANY(a.audience_roles) AND (:isAdmin OR a.branch_id IS NULL OR a.branch_id=ANY(CAST(:branchIds AS uuid[]))) ORDER BY a.starts_at DESC LIMIT 100`,{replacements:{userId:req.user.id,role:req.user.role,isAdmin:req.user.role==='admin',branchIds:`{${branches.join(',')}}`},type:QueryTypes.SELECT}));
-}));
-router.post('/announcements', authorize('admin'), validate(Joi.object({title:Joi.string().trim().min(3).max(180).required(),body:Joi.string().trim().min(1).max(10000).required(),audienceRoles:Joi.array().items(Joi.string().valid('admin','cashier','kasir','salesman','customer','supplier')).min(1).unique().default(['admin','cashier','kasir','salesman']),branchId:Joi.string().guid({version:['uuidv4','uuidv5']}).allow(null).default(null),startsAt:Joi.date().iso().default(() => new Date()),endsAt:Joi.date().iso().allow(null).default(null)})),asyncHandler(async(req,res)=>{const id=randomUUID();const [rows]=await sequelize.query(`INSERT INTO internal_announcements(id,title,body,audience_roles,branch_id,starts_at,ends_at,created_by) VALUES(:id,:title,:body,:roles,:branch,:starts,:ends,:actor) RETURNING id,title,body,starts_at AS "startsAt",ends_at AS "endsAt"`,{replacements:{id,title:req.body.title,body:req.body.body,roles:req.body.audienceRoles,branch:req.body.branchId,starts:req.body.startsAt,ends:req.body.endsAt,actor:req.user.id}});ok(res,rows[0],201);}));
-router.post('/announcements/:id/read', validateUuidParam, asyncHandler(async(req,res)=>{await sequelize.query(`INSERT INTO internal_announcement_reads(announcement_id,user_id) SELECT id,:user FROM internal_announcements WHERE id=:id ON CONFLICT(announcement_id,user_id) DO NOTHING`,{replacements:{id:req.params.id,user:req.user.id}});ok(res,{read:true});}));
+router.get('/announcements', attachBranchScope, controller.listAnnouncements);
+router.post('/announcements', admin, validate(Joi.object({
+  title: Joi.string().trim().min(3).max(180).required(),
+  body: Joi.string().trim().min(1).max(10000).required(),
+  audienceRoles: Joi.array().items(Joi.string().valid('admin', 'cashier', 'kasir', 'salesman', 'customer', 'supplier')).min(1).unique()
+    .default(['admin', 'cashier', 'kasir', 'salesman']),
+  branchId: uuid().allow(null).default(null),
+  startsAt: Joi.date().iso().default(() => new Date()),
+  endsAt: Joi.date().iso().allow(null).default(null)
+})), controller.createAnnouncement);
+router.post('/announcements/:id/read', validateUuidParam, controller.markAnnouncementRead);
 
 // Personal work queues for customer complaints and service follow-up.
-router.get('/service-cases', authorize('admin','cashier','kasir','salesman'), validateQuery(Joi.object({status:Joi.string().valid('open','in_progress','waiting_customer','resolved','closed').optional(),priority:Joi.string().valid('low','normal','high','urgent').optional(),limit:Joi.number().integer().min(1).max(300).default(100)})), asyncHandler(async(req,res)=>ok(res,await sequelize.query(`SELECT c.id,c.customer_id AS "customerId",cu.name AS "customerName",c.sale_id AS "saleId",c.title,c.description,c.category,c.priority,c.status,c.assigned_to AS "assignedTo",u.name AS "assigneeName",c.due_at AS "dueAt",c.resolution,c.created_at AS "createdAt",c.updated_at AS "updatedAt" FROM customer_service_cases c LEFT JOIN customers cu ON cu.id=c.customer_id LEFT JOIN users u ON u.id=c.assigned_to WHERE (:status IS NULL OR c.status=:status) AND (:priority IS NULL OR c.priority=:priority) AND (:isAdmin OR c.assigned_to=:actor OR c.created_by=:actor) ORDER BY CASE c.priority WHEN 'urgent' THEN 1 WHEN 'high' THEN 2 WHEN 'normal' THEN 3 ELSE 4 END,c.due_at NULLS LAST,c.created_at DESC LIMIT :limit`,{replacements:{status:req.validatedQuery.status??null,priority:req.validatedQuery.priority??null,limit:req.validatedQuery.limit,actor:req.user.id,isAdmin:req.user.role==='admin'},type:QueryTypes.SELECT}))));
-router.post('/service-cases', authorize('admin','cashier','kasir','salesman'), validate(Joi.object({customerId:Joi.string().guid({version:['uuidv4','uuidv5']}).allow(null).default(null),saleId:Joi.string().guid({version:['uuidv4','uuidv5']}).allow(null).default(null),title:Joi.string().trim().min(3).max(180).required(),description:Joi.string().trim().min(1).max(10000).required(),category:Joi.string().valid('complaint','return','product_question','delivery','payment','other').required(),priority:Joi.string().valid('low','normal','high','urgent').default('normal'),assignedTo:Joi.string().guid({version:['uuidv4','uuidv5']}).allow(null).default(null),dueAt:Joi.date().iso().allow(null).default(null)})),asyncHandler(async(req,res)=>{
- const id=randomUUID();await sequelize.transaction(async(t)=>{await sequelize.query(`INSERT INTO customer_service_cases(id,customer_id,sale_id,title,description,category,priority,assigned_to,due_at,created_by) VALUES(:id,:customer,:sale,:title,:description,:category,:priority,:assignee,:due,:actor)`,{replacements:{id,customer:req.body.customerId,sale:req.body.saleId,title:req.body.title,description:req.body.description,category:req.body.category,priority:req.body.priority,assignee:req.body.assignedTo,due:req.body.dueAt,actor:req.user.id},transaction:t});await sequelize.query(`INSERT INTO customer_service_case_events(id,case_id,actor_id,event_type,note) VALUES(:event,:id,:actor,'created',:note)`,{replacements:{event:randomUUID(),id,actor:req.user.id,note:'Kasus dibuat'},transaction:t});});ok(res,{id,status:'open'},201);
-}));
-router.patch('/service-cases/:id', authorize('admin','cashier','kasir','salesman'), validateUuidParam, validate(Joi.object({status:Joi.string().valid('open','in_progress','waiting_customer','resolved','closed'),priority:Joi.string().valid('low','normal','high','urgent'),assignedTo:Joi.string().guid({version:['uuidv4','uuidv5']}).allow(null),dueAt:Joi.date().iso().allow(null),resolution:Joi.string().trim().max(5000),note:Joi.string().trim().max(5000)}).or('status','priority','assignedTo','dueAt','resolution')),asyncHandler(async(req,res)=>{
- const map={status:'status',priority:'priority',assignedTo:'assigned_to',dueAt:'due_at',resolution:'resolution'};const changes=Object.entries(map).filter(([key])=>Object.hasOwn(req.body,key));const sets=changes.map(([key,col])=>`${col}=:${key}`).join(',');const replacements={id:req.params.id,actor:req.user.id,...Object.fromEntries(changes.map(([k])=>[k,req.body[k]]))};
- const result=await sequelize.transaction(async(t)=>{const [rows]=await sequelize.query(`UPDATE customer_service_cases SET ${sets}${req.body.status==='resolved'?' ,resolved_at=now()':''},updated_at=now() WHERE id=:id AND (:isAdmin OR assigned_to=:actor OR created_by=:actor) RETURNING id,status,priority,assigned_to AS "assignedTo",resolution,updated_at AS "updatedAt"`,{replacements:{...replacements,isAdmin:req.user.role==='admin'},transaction:t});if(!rows.length)throw new AppError(404,'SERVICE_CASE_NOT_FOUND','Kasus layanan tidak ditemukan atau bukan tanggung jawab pengguna ini');await sequelize.query(`INSERT INTO customer_service_case_events(id,case_id,actor_id,event_type,note) VALUES(:event,:id,:actor,'updated',:note)`,{replacements:{event:randomUUID(),id:req.params.id,actor:req.user.id,note:req.body.note??`Status: ${rows[0].status}`},transaction:t});return rows[0];});ok(res,result);
-}));
-router.get('/service-cases/:id/events', authorize('admin','cashier','kasir','salesman'), validateUuidParam, asyncHandler(async(req,res)=>ok(res,await sequelize.query(`SELECT e.id,e.actor_id AS "actorId",e.event_type AS "eventType",e.note,e.created_at AS "createdAt" FROM customer_service_case_events e JOIN customer_service_cases c ON c.id=e.case_id WHERE e.case_id=:id AND (:isAdmin OR c.assigned_to=:actor OR c.created_by=:actor) ORDER BY e.created_at,e.id`,{replacements:{id:req.params.id,actor:req.user.id,isAdmin:req.user.role==='admin'},type:QueryTypes.SELECT}))));
+router.get('/service-cases', staff, validateQuery(Joi.object({
+  status: caseStatus.optional(),
+  priority: casePriority.optional(),
+  limit: Joi.number().integer().min(1).max(300).default(100)
+})), controller.listServiceCases);
+router.post('/service-cases', staff, validate(Joi.object({
+  customerId: uuid().allow(null).default(null),
+  saleId: uuid().allow(null).default(null),
+  title: Joi.string().trim().min(3).max(180).required(),
+  description: Joi.string().trim().min(1).max(10000).required(),
+  category: Joi.string().valid('complaint', 'return', 'product_question', 'delivery', 'payment', 'other').required(),
+  priority: casePriority.default('normal'),
+  assignedTo: uuid().allow(null).default(null),
+  dueAt: Joi.date().iso().allow(null).default(null)
+})), controller.createServiceCase);
+router.patch('/service-cases/:id', staff, validateUuidParam, validate(Joi.object({
+  status: caseStatus,
+  priority: casePriority,
+  assignedTo: uuid().allow(null),
+  dueAt: Joi.date().iso().allow(null),
+  resolution: Joi.string().trim().max(5000),
+  note: Joi.string().trim().max(5000)
+}).or('status', 'priority', 'assignedTo', 'dueAt', 'resolution')), controller.updateServiceCase);
+router.get('/service-cases/:id/events', staff, validateUuidParam, controller.listServiceCaseEvents);
 
 // Saved views/preferences are user-scoped and never shared implicitly.
-router.get('/saved-views',asyncHandler(async(req,res)=>ok(res,await sequelize.query(`SELECT id,resource,name,configuration,"is_default" AS "isDefault",updated_at AS "updatedAt" FROM user_saved_views WHERE user_id=:user ORDER BY resource,name`,{replacements:{user:req.user.id},type:QueryTypes.SELECT}))));
-router.put('/saved-views',validate(Joi.object({resource:Joi.string().trim().pattern(/^[a-z0-9_.-]{2,80}$/i).required(),name:Joi.string().trim().min(1).max(120).required(),configuration:Joi.object().unknown(true).default({}),isDefault:Joi.boolean().default(false)})),asyncHandler(async(req,res)=>{
- const id=randomUUID();const row=await sequelize.transaction(async(t)=>{if(req.body.isDefault)await sequelize.query('UPDATE user_saved_views SET is_default=false WHERE user_id=:user AND resource=:resource',{replacements:{user:req.user.id,resource:req.body.resource},transaction:t});const [rows]=await sequelize.query(`INSERT INTO user_saved_views(id,user_id,resource,name,configuration,is_default) VALUES(:id,:user,:resource,:name,CAST(:config AS jsonb),:default) ON CONFLICT(user_id,resource,name) DO UPDATE SET configuration=EXCLUDED.configuration,is_default=EXCLUDED.is_default,updated_at=now() RETURNING id,resource,name,configuration,is_default AS "isDefault"`,{replacements:{id,user:req.user.id,resource:req.body.resource,name:req.body.name,config:JSON.stringify(req.body.configuration),default:req.body.isDefault},transaction:t});return rows[0];});ok(res,row,201);
-}));
-router.delete('/saved-views/:id',validateUuidParam,asyncHandler(async(req,res)=>{await sequelize.query('DELETE FROM user_saved_views WHERE id=:id AND user_id=:user',{replacements:{id:req.params.id,user:req.user.id}});ok(res,{deleted:true});}));
-router.get('/preferences/:key',validate(Joi.object({key:Joi.string().trim().pattern(/^[a-zA-Z0-9_.-]{1,100}$/).required()}),'params'),asyncHandler(async(req,res)=>{const [rows]=await sequelize.query('SELECT preference_value AS value,updated_at AS "updatedAt" FROM user_ui_preferences WHERE user_id=:user AND preference_key=:key',{replacements:{user:req.user.id,key:req.params.key}});ok(res,rows[0]??null);}));
-router.put('/preferences/:key',validate(Joi.object({key:Joi.string().trim().pattern(/^[a-zA-Z0-9_.-]{1,100}$/).required()}),'params'),validate(Joi.object({value:Joi.any().required()})),asyncHandler(async(req,res)=>{await sequelize.query(`INSERT INTO user_ui_preferences(user_id,preference_key,preference_value) VALUES(:user,:key,CAST(:value AS jsonb)) ON CONFLICT(user_id,preference_key) DO UPDATE SET preference_value=EXCLUDED.preference_value,updated_at=now()`,{replacements:{user:req.user.id,key:req.params.key,value:JSON.stringify(req.body.value)}});ok(res,{key:req.params.key,value:req.body.value});}));
+router.get('/saved-views', controller.listSavedViews);
+router.put('/saved-views', validate(Joi.object({
+  resource: Joi.string().trim().pattern(/^[a-z0-9_.-]{2,80}$/i).required(),
+  name: Joi.string().trim().min(1).max(120).required(),
+  configuration: Joi.object().unknown(true).default({}),
+  isDefault: Joi.boolean().default(false)
+})), controller.saveView);
+router.delete('/saved-views/:id', validateUuidParam, controller.deleteSavedView);
+router.get('/preferences/:key', preferenceKey, controller.getPreference);
+router.put('/preferences/:key', preferenceKey, validate(Joi.object({ value: Joi.any().required() })), controller.savePreference);
 
-router.get('/vendors/scorecard', authorize('admin'), validateQuery(Joi.object({from:Joi.date().iso().optional(),to:Joi.date().iso().min(Joi.ref('from')).optional()})), asyncHandler(async(req,res)=>ok(res,await sequelize.query(`WITH orders AS (
- SELECT po.id,po.vendor_id,po.expected_date,po.status,MAX(r.received_date) AS received_date,
- COALESCE(SUM(l.ordered_quantity),0) AS ordered_qty,COALESCE(SUM(l.received_quantity),0) AS received_qty
- FROM purchase_orders po LEFT JOIN purchase_order_lines l ON l.purchase_order_id=po.id
- LEFT JOIN purchase_order_receipts r ON r.purchase_order_id=po.id
- WHERE po.status NOT IN ('draft','cancelled') AND po.order_date BETWEEN COALESCE(CAST(:from AS date),'1900-01-01') AND COALESCE(CAST(:to AS date),CURRENT_DATE)
- GROUP BY po.id
-), quality AS (
- SELECT po.vendor_id,COUNT(*) FILTER(WHERE ql.status='rejected')::int AS rejected_lines,COUNT(*) FILTER(WHERE ql.status='accepted')::int AS accepted_lines
- FROM purchase_orders po JOIN purchase_order_receipts r ON r.purchase_order_id=po.id JOIN purchase_order_receipt_lines rl ON rl.receipt_id=r.id
- JOIN inventory_quality_inspection_lines ql ON ql.receipt_line_id=rl.id GROUP BY po.vendor_id
-)
-SELECT v.id AS "vendorId",v.name AS "vendorName",COUNT(o.id)::int AS "orderCount",
-COALESCE(100.0*COUNT(o.id) FILTER(WHERE o.expected_date IS NOT NULL AND o.received_date<=o.expected_date)/NULLIF(COUNT(o.id) FILTER(WHERE o.received_date IS NOT NULL),0),0) AS "onTimePercent",
-COALESCE(100.0*SUM(o.received_qty)/NULLIF(SUM(o.ordered_qty),0),0) AS "fillRatePercent",
-COALESCE(q.rejected_lines,0) AS "rejectedInspectionLines",COALESCE(q.accepted_lines,0) AS "acceptedInspectionLines"
-FROM vendors v LEFT JOIN orders o ON o.vendor_id=v.id LEFT JOIN quality q ON q.vendor_id=v.id WHERE v.active=true
-GROUP BY v.id,q.rejected_lines,q.accepted_lines ORDER BY "onTimePercent" DESC,"fillRatePercent" DESC,v.name`,{replacements:{from:req.validatedQuery.from??null,to:req.validatedQuery.to??null},type:QueryTypes.SELECT}))));
+router.get('/vendors/scorecard', admin, validateQuery(Joi.object({
+  from: Joi.date().iso().optional(),
+  to: Joi.date().iso().min(Joi.ref('from')).optional()
+})), controller.vendorScorecard);
 
 export default router;

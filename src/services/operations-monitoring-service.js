@@ -1,18 +1,19 @@
 import { createTransport } from 'nodemailer';
 import { config } from '../config/env.js';
-import { EmailOutbox, NotificationOutbox, OutboxEvent } from '../config/models.js';
-import { sequelize } from '../config/database.js';
 import { redis } from '../config/redis.js';
 import { logger } from '../config/logger.js';
 import { readRecentErrorLogs, writeErrorLog } from '../utils/error-logger.js';
+import { OperationsMonitoringDataRepository } from '../repositories/operations-monitoring-data-repository.js';
+import { DatabaseHealthRepository } from '../repositories/database-health-repository.js';
+const dataRepository = new OperationsMonitoringDataRepository();
 
 const alertCooldownMs = 5 * 60 * 1000;
 
 export function createOperationsMonitoringService({
   alerting = config.operationsAlerting,
-  database = sequelize,
+  database: databaseHealth = new DatabaseHealthRepository(),
   redisClient = redis,
-  models = { OutboxEvent, EmailOutbox, NotificationOutbox },
+  models = OperationsMonitoringDataRepository.modelsDefaults,
   readErrors = readRecentErrorLogs,
   writeError = writeErrorLog,
   mailer,
@@ -135,9 +136,9 @@ export function createOperationsMonitoringService({
 
   async function countQueues() {
     const [paymentOutbox, emailOutbox, notificationOutbox] = await Promise.all([
-      models.OutboxEvent.count({ where: { publishedAt: null } }),
-      models.EmailOutbox.count({ where: { status: ['pending', 'sending'] } }),
-      models.NotificationOutbox.count({ where: { status: ['pending', 'sending'] } })
+      dataRepository.countQueuesOutboxEventCount(models),
+      dataRepository.countQueuesEmailOutboxCount(models),
+      dataRepository.countQueuesNotificationOutboxCount(models)
     ]);
     return {
       paymentOutbox,
@@ -149,7 +150,7 @@ export function createOperationsMonitoringService({
 
   async function getStatus() {
     const [databaseResult, redisResult, queueBacklog, errorEntries] = await Promise.all([
-      database.authenticate().then(() => true, () => false),
+      databaseHealth.authenticate().then(() => true, () => false),
       redisClient.ping().then(() => true, () => false),
       countQueues(),
       readErrors(100)

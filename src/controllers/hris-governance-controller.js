@@ -46,6 +46,9 @@ export const decideInternalInterest = asyncHandler(async (req,res)=>res.json(suc
 export const postCandidateAssessment = asyncHandler(async (req,res)=>res.status(201).json(successResponse(await hrisGovernanceService.createCandidateAssessment(req.body,req.user.id))));
 export const getRecruitmentAnalytics = asyncHandler(async (_req,res)=>res.json(successResponse(await hrisGovernanceService.recruitmentAnalytics())));
 export const postOfferTemplate = asyncHandler(async (req,res)=>res.status(201).json(successResponse(await hrisGovernanceService.saveOfferTemplate(req.body,req.user.id))));
+export const getOfferTemplates = asyncHandler(async (_req,res)=>res.json(successResponse(await hrisGovernanceService.listOfferTemplates())));
+  export const getRecruitmentOffers = asyncHandler(async (req,res)=>res.json(successResponse(await hrisGovernanceService.listOffers(typeof req.query.status === 'string' ? req.query.status : null))));
+  export const getPerformanceCalibrations = asyncHandler(async (req,res)=>res.json(successResponse(await hrisGovernanceService.listCalibrations(typeof req.query.cycleId === 'string' ? req.query.cycleId : null))));
 export const postRecruitmentOffer = asyncHandler(async (req,res)=>res.status(201).json(successResponse(await hrisGovernanceService.createOffer(req.body,req.user.id))));
 export const decideRecruitmentOffer = asyncHandler(async (req,res)=>res.json(successResponse(await hrisGovernanceService.decideOffer(req.params.id,req.body.decision,req.user.id,req.body.note))));
 export const getPerformanceCycles = asyncHandler(async (_req,res)=>res.json(successResponse(await hrisGovernanceService.listPerformanceCycles())));

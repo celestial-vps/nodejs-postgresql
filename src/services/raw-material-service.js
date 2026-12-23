@@ -1,16 +1,17 @@
-import { sequelize } from '../config/database.js';
 import { RawMaterialRepository } from '../repositories/raw-material-repository.js';
 import { rawMaterialCreateMapper, rawMaterialUpdateMapper } from '../mappers/raw-material-mapper.js';
 import { AppError } from '../utils/errors.js';
 import { inventoryService as defaultInventoryService } from './inventory-service.js';
+import { TransactionManager } from '../repositories/transaction-manager.js';
 
 const repository = new RawMaterialRepository();
 
 export function createRawMaterialService({
   rawMaterialRepository = repository,
-  db = sequelize,
+  db,
   inventory = defaultInventoryService
 } = {}) {
+  const transactionManager = new TransactionManager(db);
   return {
     list(query) {
       return rawMaterialRepository.findPage(query);
@@ -20,7 +21,7 @@ export function createRawMaterialService({
       const values = rawMaterialCreateMapper(input);
       const initialStock = Number(values.stock ?? 0);
       if (initialStock <= 0) return rawMaterialRepository.create(values);
-      return db.transaction(async (transaction) => {
+      return transactionManager.run(async (transaction) => {
         const material = await rawMaterialRepository.create({ ...values, stock: 0 }, transaction);
         await inventory.receive({
           notes: 'Initial raw-material stock',
@@ -53,7 +54,7 @@ export function createRawMaterialService({
       if (requestedStock === undefined) {
         material = await rawMaterialRepository.update(id, values);
       } else {
-        material = await db.transaction(async (transaction) => {
+        material = await transactionManager.run(async (transaction) => {
           const current = await rawMaterialRepository.findById(id, transaction);
           if (!current) return null;
           const adjustment = Number(requestedStock) - Number(current.stock);

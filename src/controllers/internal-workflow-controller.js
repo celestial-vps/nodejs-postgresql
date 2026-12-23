@@ -1,0 +1,26 @@
+import { internalWorkflowService as service } from '../services/internal-workflow-service.js';
+import { asyncHandler } from '../utils/async-handler.js';
+import { successResponse } from '../utils/api-response.js';
+const send = (handler, status = 200) => asyncHandler(async (request, response) => {
+  response.status(status).json(successResponse(await handler(request)));
+});
+export const productHistory = send((request) => service.productHistory(request.params.id));
+export const requestPriceChange = send((request) => service.requestPriceChange(request.params.id, request.body, request.user.id), 201);
+export const listPriceRequests = send((request) => service.listPriceRequests(request.validatedQuery));
+export const decidePriceRequest = send((request) => service.decidePriceRequest(request.params.id, request.body, request.user.id));
+export const setReplacement = send((request) => service.setReplacement(request.params.id, request.body, request.user.id));
+export const getReplacement = send((request) => service.getReplacement(request.params.id));
+export const removeReplacement = send((request) => service.removeReplacement(request.params.id));
+export const listAnnouncements = send((request) => service.listAnnouncements(request.user, request.branchIds ?? []));
+export const createAnnouncement = send((request) => service.createAnnouncement(request.body, request.user.id), 201);
+export const markAnnouncementRead = send((request) => service.markAnnouncementRead(request.params.id, request.user.id));
+export const listServiceCases = send((request) => service.listServiceCases(request.validatedQuery, request.user));
+export const createServiceCase = send((request) => service.createServiceCase(request.body, request.user.id), 201);
+export const updateServiceCase = send((request) => service.updateServiceCase(request.params.id, request.body, request.user));
+export const listServiceCaseEvents = send((request) => service.listServiceCaseEvents(request.params.id, request.user));
+export const listSavedViews = send((request) => service.listSavedViews(request.user.id));
+export const saveView = send((request) => service.saveView(request.body, request.user.id), 201);
+export const deleteSavedView = send((request) => service.deleteSavedView(request.params.id, request.user.id));
+export const getPreference = send((request) => service.getPreference(request.user.id, request.params.key));
+export const savePreference = send((request) => service.savePreference(request.user.id, request.params.key, request.body.value));
+export const vendorScorecard = send((request) => service.vendorScorecard(request.validatedQuery));

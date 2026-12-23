@@ -1,5 +1,7 @@
-import { Product, StoreShippingZone } from '../config/models.js';
 import { AppError } from '../utils/errors.js';
+import { StoreShippingDataRepository } from '../repositories/store-shipping-data-repository.js';
+import { records } from '../repositories/record-repository.js';
+const dataRepository = new StoreShippingDataRepository();
 
 function quoteFor({ postalCode, items, productsById, zones }) {
   const code = String(postalCode ?? '').trim();
@@ -26,25 +28,25 @@ function quoteFor({ postalCode, items, productsById, zones }) {
   };
 }
 
-export function createStoreShippingService({ productModel = Product, zoneModel = StoreShippingZone } = {}) {
+export function createStoreShippingService({ productModel = StoreShippingDataRepository.models.Product, zoneModel = StoreShippingDataRepository.models.StoreShippingZone } = {}) {
   return {
     async listZones() {
-      return zoneModel.findAll({ order: [['postalPrefix', 'ASC'], ['name', 'ASC']] });
+      return dataRepository.listZonesStoreShippingZoneFindAll(zoneModel);
     },
     async saveZone(input, id = null) {
       if (id) {
-        const zone = await zoneModel.findByPk(id);
+        const zone = await dataRepository.saveZoneStoreShippingZoneFindByPk(zoneModel, id);
         if (!zone) throw new AppError(404, 'SHIPPING_ZONE_NOT_FOUND', 'Zona ongkir tidak ditemukan');
-        await zone.update(input);
+        await records.update(zone, input);
         return zone;
       }
-      return zoneModel.create(input);
+      return dataRepository.saveZoneStoreShippingZoneCreate(zoneModel, input);
     },
     async quote({ postalCode, items }, transaction) {
       const productIds = [...new Set(items.map((item) => item.productId))];
       const [zones, products] = await Promise.all([
-        zoneModel.findAll({ where: { active: true }, transaction }),
-        productModel.findAll({ where: { id: productIds }, attributes: ['id', 'active', 'shippingWeightKg'], transaction })
+        dataRepository.quoteStoreShippingZoneFindAll(zoneModel, transaction),
+        dataRepository.quoteProductFindAll(productModel, productIds, transaction)
       ]);
       const productsById = new Map(products.map((product) => [product.id, product]));
       return quoteFor({ postalCode, items, productsById, zones });

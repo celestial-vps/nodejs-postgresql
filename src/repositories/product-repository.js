@@ -5,6 +5,16 @@ import { Product, ProductBarcodeAlias, ProductCategory, Vendor } from '../config
 import { AppError } from '../utils/errors.js';
 
 const fuzzySearchMaxEstimatedRows = 100000;
+/**
+ * SQL condition on products aliased `p` for the productType filter. Built from constants, never from input:
+ * product = not a variant, variant = is a variant, sellable = has no variants of its own.
+ */
+const PRODUCT_TYPE_SQL = {
+  product: 'NOT EXISTS (SELECT 1 FROM product_variants pv WHERE pv.variant_product_id=p.id)',
+  variant: 'EXISTS (SELECT 1 FROM product_variants pv WHERE pv.variant_product_id=p.id)',
+  sellable: 'NOT EXISTS (SELECT 1 FROM product_variants pv WHERE pv.product_id=p.id)'
+};
+const productTypeSql = (productType) => PRODUCT_TYPE_SQL[productType] ?? 'true';
 
 export class ProductRepository {
   findById(id, transaction) {
@@ -98,16 +108,14 @@ export class ProductRepository {
     if (isLargeCatalog) return { count: 0, rows: [] };
 
     const fuzzyRows = await sequelize.query(`SELECT p.id,COUNT(*) OVER()::integer AS total
-      FROM products p WHERE (:activeOnly=false OR p.active=true)
-        AND (:productType IS NULL OR (:productType='product' AND NOT EXISTS (SELECT 1 FROM product_variants pv WHERE pv.variant_product_id=p.id))
-          OR (:productType='variant' AND EXISTS (SELECT 1 FROM product_variants pv WHERE pv.variant_product_id=p.id))
-          OR (:productType='sellable' AND NOT EXISTS (SELECT 1 FROM product_variants pv WHERE pv.product_id=p.id))) AND (
+      FROM products p WHERE ${activeOnly ? 'p.active=true' : 'true'}
+        AND ${productTypeSql(productType)} AND (
         p.name % :search OR p.sku % :search OR COALESCE(p.category,'') % :search OR COALESCE(p.barcode,'') % :search
         OR EXISTS (SELECT 1 FROM product_barcode_aliases a WHERE a.product_id=p.id AND a.active=true AND a.barcode % :search)
       ) ORDER BY GREATEST(similarity(p.name,:search),similarity(p.sku,:search),
         similarity(COALESCE(p.category,''),:search),similarity(COALESCE(p.barcode,''),:search)) DESC,p.name
       LIMIT :limit OFFSET :offset`, {
-      replacements: { activeOnly, productType: productType ?? null, search: search.trim(), limit, offset: (page - 1) * limit },
+      replacements: { search: search.trim(), limit, offset: (page - 1) * limit },
       type: QueryTypes.SELECT
     });
     if (!fuzzyRows.length) return { count: 0, rows: [] };
@@ -136,12 +144,10 @@ export class ProductRepository {
     const activeFilter = activeOnly ? 'p.active=true AND' : '';
     const pattern = `%${search.replace(/[\\%_]/g, '\\$&')}%`;
     const [result] = await sequelize.query(`SELECT COUNT(*)::integer AS count FROM products p
-      WHERE ${activeFilter} (:productType IS NULL OR (:productType='product' AND NOT EXISTS (SELECT 1 FROM product_variants pv WHERE pv.variant_product_id=p.id))
-        OR (:productType='variant' AND EXISTS (SELECT 1 FROM product_variants pv WHERE pv.variant_product_id=p.id))
-        OR (:productType='sellable' AND NOT EXISTS (SELECT 1 FROM product_variants pv WHERE pv.product_id=p.id))) AND (
+      WHERE ${activeFilter} ${productTypeSql(productType)} AND (
         p.name ILIKE :pattern OR p.sku ILIKE :pattern OR p.barcode ILIKE :pattern OR p.category ILIKE :pattern
       )`, {
-      replacements: { pattern, productType: productType ?? null },
+      replacements: { pattern },
       type: QueryTypes.SELECT
     });
     return Number(result?.count ?? 0);

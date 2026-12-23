@@ -1,27 +1,16 @@
-import { Op } from 'sequelize';
-import { sequelize } from '../config/database.js';
-import { AuditLog, StoreBranch, User, UserBranchAccess, UserBranchPermission } from '../config/models.js';
 import { AppError } from '../utils/errors.js';
+import { transactions } from '../repositories/transaction-manager.js';
+import { BranchPermissionDataRepository } from '../repositories/branch-permission-data-repository.js';
+const dataRepository = new BranchPermissionDataRepository();
 
 export const BRANCH_ACTIONS = Object.freeze(['view', 'approve', 'change', 'export']);
 
 export async function listUserBranchPermissions(userId) {
-  const user = await User.findByPk(userId, { attributes: ['id'] });
+  const user = await dataRepository.listUserBranchPermissionsUserFindByPk(userId);
   if (!user) throw new AppError(404, 'USER_NOT_FOUND', 'User not found');
-  const [assignments, policies] = await Promise.all([
-    UserBranchAccess.findAll({ where: { userId }, attributes: ['branchId'] }),
-    UserBranchPermission.findAll({
-      where: { userId },
-      include: [{ model: StoreBranch, as: 'branch', attributes: ['id', 'code', 'name'] }],
-      order: [['branchId', 'ASC']]
-    })
-  ]);
+  const [assignments, policies] = await Promise.all(dataRepository.listUserBranchPermissionsCondition(userId));
   const byBranch = new Map(policies.map((policy) => [policy.branchId, policy]));
-  const branches = await StoreBranch.findAll({
-    where: { id: { [Op.in]: assignments.map((assignment) => assignment.branchId) }, active: true },
-    attributes: ['id', 'code', 'name'],
-    order: [['name', 'ASC']]
-  });
+  const branches = await dataRepository.listUserBranchPermissionsStoreBranchFindAll(assignments);
   return branches.map((branch) => {
     const policy = byBranch.get(branch.id);
     return {
@@ -40,14 +29,10 @@ export async function replaceUserBranchPermissions(userId, input, actor) {
     throw new AppError(400, 'BRANCH_PERMISSION_REASON_REQUIRED', 'Alasan perubahan izin cabang wajib diisi minimal 5 karakter');
   }
 
-  return sequelize.transaction(async (transaction) => {
-    const user = await User.findByPk(userId, { transaction, lock: transaction.LOCK.UPDATE });
+  return transactions.run(async (transaction) => {
+    const user = await dataRepository.replaceUserBranchPermissionsUserFindByPk(userId, transaction);
     if (!user) throw new AppError(404, 'USER_NOT_FOUND', 'User not found');
-    const assignments = await UserBranchAccess.findAll({
-      where: { userId },
-      attributes: ['branchId'],
-      transaction
-    });
+    const assignments = await dataRepository.replaceUserBranchPermissionsUserBranchAccessFindAll(userId, transaction);
     const assignedIds = new Set(assignments.map((assignment) => assignment.branchId));
     const requestedIds = input.branches.map((entry) => entry.branchId);
     if (requestedIds.some((branchId) => !assignedIds.has(branchId)) ||
@@ -56,7 +41,7 @@ export async function replaceUserBranchPermissions(userId, input, actor) {
       throw new AppError(400, 'BRANCH_PERMISSION_ASSIGNMENT_MISMATCH', 'Izin harus diatur tepat untuk setiap cabang yang ditugaskan kepada pengguna');
     }
 
-    const existing = await UserBranchPermission.findAll({ where: { userId }, transaction });
+    const existing = await dataRepository.replaceUserBranchPermissionsUserBranchPermissionFindAll(userId, transaction);
     const previous = existing.map(({ branchId, actions }) => ({ branchId, actions: [...actions].sort() }));
     const next = input.branches.map(({ branchId, actions }) => ({ branchId, actions: [...new Set(actions)].sort() }));
     if (JSON.stringify(previous.sort((a, b) => a.branchId.localeCompare(b.branchId))) ===
@@ -64,26 +49,9 @@ export async function replaceUserBranchPermissions(userId, input, actor) {
       return listUserBranchPermissions(userId);
     }
 
-    await UserBranchPermission.destroy({ where: { userId }, transaction });
-    await UserBranchPermission.bulkCreate(input.branches.map(({ branchId, actions }) => ({
-      userId,
-      branchId,
-      actions: [...new Set(actions)],
-      updatedBy: actor.id
-    })), { transaction });
-    await AuditLog.create({
-      userId: actor.id,
-      actorRole: actor.role,
-      action: 'user.branch_permissions_changed',
-      resourceType: 'user',
-      resourceId: String(userId),
-      method: 'PUT',
-      path: `/api/v1/users/${userId}/branch-permissions`,
-      statusCode: 200,
-      outcome: 'success',
-      changedFields: ['branchPermissions'],
-      changeReason: reason
-    }, { transaction });
+    await dataRepository.replaceUserBranchPermissionsUserBranchPermissionDestroy(userId, transaction);
+    await dataRepository.replaceUserBranchPermissionsUserBranchPermissionBulkCreate(input, userId, actor, transaction);
+    await dataRepository.replaceUserBranchPermissionsAuditLogCreate(actor, userId, reason, transaction);
 
     return input.branches.map((entry) => ({
       branchId: entry.branchId,
@@ -94,9 +62,6 @@ export async function replaceUserBranchPermissions(userId, input, actor) {
 }
 
 export async function isBranchActionAllowed(userId, branchId, action) {
-  const policy = await UserBranchPermission.findOne({
-    where: { userId, branchId },
-    attributes: ['actions']
-  });
+  const policy = await dataRepository.isBranchActionAllowedUserBranchPermissionFindOne(userId, branchId);
   return !policy || policy.actions.includes(action);
 }

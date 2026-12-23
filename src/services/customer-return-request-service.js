@@ -1,17 +1,10 @@
-import { createHash, randomUUID } from 'node:crypto';
-import { Op, UniqueConstraintError } from 'sequelize';
-import { sequelize } from '../config/database.js';
-import {
-  Customer,
-  CustomerReturnRequest,
-  InventoryWarehouse,
-  Sale,
-  SaleItem,
-  SaleReturnLine,
-  UserNotification
-} from '../config/models.js';
+import { createHash } from 'node:crypto';
 import { AppError } from '../utils/errors.js';
 import { createSalesReturnService } from './sales-return-service.js';
+import { TransactionManager } from '../repositories/transaction-manager.js';
+import { CustomerReturnRequestDataRepository } from '../repositories/customer-return-request-data-repository.js';
+import { records } from '../repositories/record-repository.js';
+const dataRepository = new CustomerReturnRequestDataRepository();
 
 const returns = createSalesReturnService();
 const canonicalize = (value) => Array.isArray(value)
@@ -38,22 +31,22 @@ function mapRequest(request) {
 }
 
 export function createCustomerReturnRequestService({
-  db = sequelize,
-  requestModel = CustomerReturnRequest,
-  customerModel = Customer,
-  saleModel = Sale,
-  saleItemModel = SaleItem,
-  returnLineModel = SaleReturnLine,
-  notificationModel = UserNotification,
+  db,
+  requestModel = CustomerReturnRequestDataRepository.models.CustomerReturnRequest,
+  customerModel = CustomerReturnRequestDataRepository.models.Customer,
+  saleModel = CustomerReturnRequestDataRepository.models.Sale,
+  saleItemModel = CustomerReturnRequestDataRepository.models.SaleItem,
+  returnLineModel = CustomerReturnRequestDataRepository.models.SaleReturnLine,
+  notificationModel = CustomerReturnRequestDataRepository.models.UserNotification,
   returnService = returns,
   clock = () => new Date()
 } = {}) {
   return {
     async createMine(userId, saleId, input, idempotencyKey) {
-      const customer = await customerModel.findOne({ where: { userId, active: true } });
+      const customer = await dataRepository.createMineCustomerFindOne(customerModel, userId);
       if (!customer) throw new AppError(404, 'CUSTOMER_PROFILE_NOT_FOUND', 'Profil pelanggan tidak ditemukan');
       const requestHash = requestFingerprint({ saleId, input });
-      const existing = await requestModel.findOne({ where: { idempotencyKey } });
+      const existing = await dataRepository.createMineCustomerReturnRequestFindOne(requestModel, idempotencyKey);
       if (existing) {
         if (existing.requestedBy !== userId ||
             requestFingerprint({ saleId: existing.saleId, input: existing.requestData }) !== requestHash) {
@@ -62,30 +55,19 @@ export function createCustomerReturnRequestService({
         return mapRequest(existing);
       }
       try {
-        return await db.transaction(async (transaction) => {
-          const sale = await saleModel.findByPk(saleId, {
-            include: [{ model: saleItemModel, as: 'items' }],
-            transaction,
-            lock: { level: transaction.LOCK.UPDATE, of: saleModel }
-          });
+        return await new TransactionManager(db).run(async (transaction) => {
+          const sale = await dataRepository.createMineSaleFindByPk(saleModel, saleId, saleItemModel, transaction);
           if (!sale || sale.status !== 'done' || sale.customerId !== customer.id) {
             throw new AppError(404, 'SALE_NOT_RETURNABLE', 'Transaksi milik pelanggan tidak ditemukan atau belum selesai');
           }
-          const existingPending = await requestModel.findOne({
-            where: { saleId, status: 'pending' },
-            transaction,
-            lock: transaction.LOCK.UPDATE
-          });
+          const existingPending = await dataRepository.createMineCustomerReturnRequestFindOne3(requestModel, saleId, transaction);
           if (existingPending) {
             throw new AppError(409, 'RETURN_REQUEST_PENDING', 'Sudah ada pengajuan retur yang menunggu untuk transaksi ini');
           }
 
           const itemsById = new Map(sale.items.map((item) => [item.id, item]));
           const itemIds = input.items.map((line) => line.saleItemId);
-          const previousLines = await returnLineModel.findAll({
-            where: { saleItemId: { [Op.in]: itemIds } },
-            transaction
-          });
+          const previousLines = await dataRepository.createMineSaleReturnLineFindAll(returnLineModel, itemIds, transaction);
           const returnedByItem = new Map();
           for (const line of previousLines) {
             returnedByItem.set(line.saleItemId, (returnedByItem.get(line.saleItemId) ?? 0) + Number(line.quantity));
@@ -110,20 +92,12 @@ export function createCustomerReturnRequestService({
               throw new AppError(400, 'RETURN_SERIALS_NOT_ALLOWED', 'Penjualan ini tidak menggunakan nomor seri');
             }
           }
-          const request = await requestModel.create({
-            id: randomUUID(),
-            saleId,
-            customerId: customer.id,
-            requestedBy: userId,
-            idempotencyKey,
-            requestData: input,
-            status: 'pending'
-          }, { transaction });
+          const request = await dataRepository.createMineCustomerReturnRequestCreate(requestModel, saleId, customer, userId, idempotencyKey, input, transaction);
           return mapRequest(request);
         });
       } catch (error) {
-        if (error instanceof UniqueConstraintError) {
-          const duplicate = await requestModel.findOne({ where: { idempotencyKey } });
+        if (dataRepository.createMineCondition(error)) {
+          const duplicate = await dataRepository.createMineCustomerReturnRequestFindOne2(requestModel, idempotencyKey);
           if (duplicate) {
             if (duplicate.requestedBy === userId &&
                 requestFingerprint({ saleId: duplicate.saleId, input: duplicate.requestData }) === requestHash) {
@@ -138,14 +112,9 @@ export function createCustomerReturnRequestService({
     },
 
     async listMine(userId, { page = 1, limit = 20, status = 'all' } = {}) {
-      const customer = await customerModel.findOne({ where: { userId, active: true } });
+      const customer = await dataRepository.listMineCustomerFindOne(customerModel, userId);
       if (!customer) throw new AppError(404, 'CUSTOMER_PROFILE_NOT_FOUND', 'Profil pelanggan tidak ditemukan');
-      const result = await requestModel.findAndCountAll({
-        where: { customerId: customer.id, ...(status === 'all' ? {} : { status }) },
-        order: [['createdAt', 'DESC'], ['id', 'DESC']],
-        limit,
-        offset: (page - 1) * limit
-      });
+      const result = await dataRepository.listMineCustomerReturnRequestFindAndCountAll(requestModel, customer, status, limit, page);
       return {
         data: result.rows.map(mapRequest),
         pagination: { page, limit, total: result.count }
@@ -155,17 +124,10 @@ export function createCustomerReturnRequestService({
     async listAll({ page = 1, limit = 20, status = 'all' } = {}, branchIds = null) {
       if (Array.isArray(branchIds) && !branchIds.length) return { data: [], pagination: { page, limit, total: 0 } };
       const warehouseIds = Array.isArray(branchIds)
-        ? (await InventoryWarehouse.findAll({ where: { branchId: { [Op.in]: branchIds } }, attributes: ['id'] })).map((row) => row.id)
+        ? (await dataRepository.listAllInventoryWarehouseFindAll(branchIds)).map((row) => row.id)
         : null;
-      const saleIds = Array.isArray(branchIds) ? (await saleModel.findAll({
-        where: { warehouseId: { [Op.in]: warehouseIds } }, attributes: ['id']
-      })).map((sale) => sale.id) : null;
-      const result = await requestModel.findAndCountAll({
-        where: { ...(status === 'all' ? {} : { status }), ...(Array.isArray(branchIds) ? { saleId: { [Op.in]: saleIds } } : {}) },
-        order: [['createdAt', 'ASC'], ['id', 'ASC']],
-        limit,
-        offset: (page - 1) * limit
-      });
+      const saleIds = Array.isArray(branchIds) ? (await dataRepository.listAllSaleFindAll(saleModel, warehouseIds)).map((sale) => sale.id) : null;
+      const result = await dataRepository.listAllCustomerReturnRequestFindAndCountAll(requestModel, status, branchIds, saleIds, limit, page);
       return {
         data: result.rows.map(mapRequest),
         pagination: { page, limit, total: result.count }
@@ -173,17 +135,11 @@ export function createCustomerReturnRequestService({
     },
 
     async review(requestId, { status, decisionNote = null }, actorId, branchIds = null) {
-      return db.transaction(async (transaction) => {
-        const request = await requestModel.findByPk(requestId, {
-          transaction,
-          lock: transaction.LOCK.UPDATE
-        });
+      return new TransactionManager(db).run(async (transaction) => {
+        const request = await dataRepository.reviewCustomerReturnRequestFindByPk(requestModel, requestId, transaction);
         if (!request) throw new AppError(404, 'RETURN_REQUEST_NOT_FOUND', 'Pengajuan retur tidak ditemukan');
         if (Array.isArray(branchIds)) {
-          const sale = await saleModel.findByPk(request.saleId, {
-            include: [{ model: InventoryWarehouse, as: 'warehouse', attributes: ['id', 'branchId'], required: false }],
-            transaction
-          });
+          const sale = await dataRepository.reviewSaleFindByPk2(saleModel, request, transaction);
           if (!sale || !branchIds.some((id) => String(id).toLowerCase() === String(sale.warehouse?.branchId).toLowerCase())) {
             throw new AppError(404, 'RETURN_REQUEST_NOT_FOUND', 'Pengajuan retur tidak ditemukan');
           }
@@ -201,22 +157,14 @@ export function createCustomerReturnRequestService({
             transaction
           });
         }
-        await request.update({
+        await records.update(request, {
           status,
           decisionBy: actorId,
           decisionNote,
           decisionAt: clock(),
           saleReturnId: saleReturn?.id ?? null
         }, { transaction });
-        await notificationModel.create({
-          userId: request.requestedBy,
-          category: 'order',
-          title: status === 'approved' ? 'Pengajuan retur disetujui' : 'Pengajuan retur ditolak',
-          body: status === 'approved'
-            ? `Pengajuan retur untuk transaksi ${request.saleId} telah diproses.`
-            : `Pengajuan retur untuk transaksi ${request.saleId} ditolak.`,
-          data: { returnRequestId: request.id, saleId: request.saleId, status, saleReturnId: saleReturn?.id ?? null }
-        }, { transaction });
+        await dataRepository.reviewUserNotificationCreate(notificationModel, request, status, saleReturn, transaction);
         return mapRequest(request);
       });
     }

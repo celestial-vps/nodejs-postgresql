@@ -1,16 +1,9 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { Op, UniqueConstraintError } from 'sequelize';
-import { sequelize } from '../config/database.js';
-import {
-  Product,
-  PurchaseOrder,
-  PurchaseOrderLine,
-  RawMaterial,
-  SupplierPortalResponse,
-  User,
-  Vendor
-} from '../config/models.js';
 import { AppError } from '../utils/errors.js';
+import { TransactionManager } from '../repositories/transaction-manager.js';
+import { SupplierPortalDataRepository } from '../repositories/supplier-portal-data-repository.js';
+import { records } from '../repositories/record-repository.js';
+const dataRepository = new SupplierPortalDataRepository();
 
 const asPlain = (value) => value?.get ? value.get({ plain: true }) : value;
 const canonicalize = (value) => Array.isArray(value)
@@ -24,75 +17,44 @@ const requestFingerprint = (purchaseOrderId, input) => createHash('sha256')
 const today = () => new Date().toISOString().slice(0, 10);
 
 export function createSupplierPortalService({
-  db = sequelize,
-  vendorModel = Vendor,
-  userModel = User,
-  purchaseOrderModel = PurchaseOrder,
-  purchaseOrderLineModel = PurchaseOrderLine,
-  responseModel = SupplierPortalResponse,
+  db,
+  vendorModel = SupplierPortalDataRepository.models.Vendor,
+  userModel = SupplierPortalDataRepository.models.User,
+  purchaseOrderModel = SupplierPortalDataRepository.models.PurchaseOrder,
+  purchaseOrderLineModel = SupplierPortalDataRepository.models.PurchaseOrderLine,
+  responseModel = SupplierPortalDataRepository.models.SupplierPortalResponse,
   idGenerator = randomUUID,
   clock = () => new Date()
 } = {}) {
   async function getSupplier(userId, transaction, lock = false) {
-    const vendor = await vendorModel.findOne({
-      where: { portalUserId: userId, active: true },
-      transaction,
-      ...(lock ? { lock: transaction.LOCK.UPDATE } : {})
-    });
+    const vendor = await dataRepository.getSupplierVendorFindOne(vendorModel, userId, transaction, lock);
     if (!vendor) throw new AppError(403, 'SUPPLIER_PORTAL_NOT_LINKED', 'Akun supplier belum ditautkan ke vendor aktif');
     return vendor;
   }
 
-  const orderIncludes = [{
-    model: PurchaseOrderLine,
-    as: 'items',
-    include: [
-      { model: Product, as: 'product', attributes: ['id', 'sku', 'name', 'unit'], required: false },
-      { model: RawMaterial, as: 'rawMaterial', attributes: ['id', 'sku', 'name', 'unit'], required: false }
-    ]
-  }, { model: responseModel, as: 'supplierResponse', required: false }];
+  const orderIncludes = dataRepository.createSupplierPortalServiceCondition(responseModel);
 
   return {
     async linkAccount(vendorId, userId) {
-      return db.transaction(async (transaction) => {
-        const vendor = await vendorModel.findByPk(vendorId, {
-          transaction,
-          lock: transaction.LOCK.UPDATE
-        });
+      return new TransactionManager(db).run(async (transaction) => {
+        const vendor = await dataRepository.linkAccountVendorFindByPk(vendorModel, vendorId, transaction);
         if (!vendor) throw new AppError(404, 'VENDOR_NOT_FOUND', 'Vendor tidak ditemukan');
         if (userId) {
-          const user = await userModel.findByPk(userId, {
-            transaction,
-            lock: transaction.LOCK.UPDATE
-          });
+          const user = await dataRepository.linkAccountUserFindByPk(userModel, userId, transaction);
           if (!user || !user.active || user.role !== 'supplier') {
             throw new AppError(400, 'INVALID_SUPPLIER_ACCOUNT', 'Pilih akun pengguna aktif dengan role supplier');
           }
-          const linked = await vendorModel.findOne({
-            where: { portalUserId: userId, id: { [Op.ne]: vendorId } },
-            transaction,
-            lock: transaction.LOCK.UPDATE
-          });
+          const linked = await dataRepository.linkAccountVendorFindOne(vendorModel, userId, vendorId, transaction);
           if (linked) throw new AppError(409, 'SUPPLIER_ACCOUNT_ALREADY_LINKED', 'Akun supplier sudah ditautkan ke vendor lain');
         }
-        await vendor.update({ portalUserId: userId }, { transaction });
+        await records.update(vendor, { portalUserId: userId }, { transaction });
         return asPlain(vendor);
       });
     },
 
     async listPurchaseOrders(userId, { page = 1, limit = 20 } = {}) {
       const vendor = await getSupplier(userId);
-      const result = await purchaseOrderModel.findAndCountAll({
-        where: {
-          vendorId: vendor.id,
-          status: { [Op.in]: ['ordered', 'partially_received', 'received'] }
-        },
-        include: orderIncludes,
-        order: [['orderDate', 'DESC'], ['createdAt', 'DESC']],
-        limit,
-        offset: (page - 1) * limit,
-        distinct: true
-      });
+      const result = await dataRepository.listPurchaseOrdersPurchaseOrderFindAndCountAll(purchaseOrderModel, vendor, orderIncludes, limit, page);
       return {
         data: result.rows.map(asPlain),
         pagination: { page, limit, total: result.count }
@@ -102,12 +64,8 @@ export function createSupplierPortalService({
     async respond({ userId, purchaseOrderId, input, idempotencyKey }) {
       const requestHash = requestFingerprint(purchaseOrderId, input);
       try {
-        return await db.transaction(async (transaction) => {
-          const duplicate = await responseModel.findOne({
-            where: { idempotencyKey },
-            transaction,
-            lock: transaction.LOCK.UPDATE
-          });
+        return await new TransactionManager(db).run(async (transaction) => {
+          const duplicate = await dataRepository.respondSupplierPortalResponseFindOne2(responseModel, idempotencyKey, transaction);
           if (duplicate) {
             if (duplicate.requestHash !== requestHash || duplicate.supplierUserId !== userId) {
               throw new AppError(409, 'IDEMPOTENCY_CONFLICT', 'Kunci idempotensi sudah digunakan untuk respons lain');
@@ -116,11 +74,7 @@ export function createSupplierPortalService({
           }
 
           const vendor = await getSupplier(userId, transaction, true);
-          const order = await purchaseOrderModel.findByPk(purchaseOrderId, {
-            include: [{ model: purchaseOrderLineModel, as: 'items' }],
-            transaction,
-            lock: { level: transaction.LOCK.UPDATE, of: purchaseOrderModel }
-          });
+          const order = await dataRepository.respondPurchaseOrderFindByPk(purchaseOrderModel, purchaseOrderId, purchaseOrderLineModel, transaction);
           if (!order || order.vendorId !== vendor.id) {
             throw new AppError(404, 'PURCHASE_ORDER_NOT_FOUND', 'PO tidak ditemukan untuk akun supplier ini');
           }
@@ -130,7 +84,7 @@ export function createSupplierPortalService({
           if (input.expectedArrivalDate && input.expectedArrivalDate < today()) {
             throw new AppError(400, 'INVALID_ARRIVAL_DATE', 'Jadwal kedatangan tidak boleh berada di masa lalu');
           }
-          if (await responseModel.findOne({ where: { purchaseOrderId }, transaction })) {
+          if (await dataRepository.respondSupplierPortalResponseFindOne3(responseModel, purchaseOrderId, transaction)) {
             throw new AppError(409, 'PURCHASE_ORDER_ALREADY_RESPONDED', 'PO ini sudah memiliki respons supplier');
           }
 
@@ -148,25 +102,12 @@ export function createSupplierPortalService({
             }
           }
 
-          const response = await responseModel.create({
-            id: idGenerator(),
-            purchaseOrderId,
-            vendorId: vendor.id,
-            supplierUserId: userId,
-            status: input.status,
-            expectedArrivalDate: input.status === 'accepted' ? input.expectedArrivalDate ?? null : null,
-            asnNumber: input.status === 'accepted' ? input.asnNumber ?? null : null,
-            asnItems: input.status === 'accepted' ? lines : [],
-            note: input.note ?? null,
-            idempotencyKey,
-            requestHash,
-            respondedAt: clock()
-          }, { transaction });
+          const response = await dataRepository.respondSupplierPortalResponseCreate(responseModel, idGenerator, purchaseOrderId, vendor, userId, input, lines, idempotencyKey, requestHash, clock, transaction);
           return asPlain(response);
         });
       } catch (error) {
-        if (error instanceof UniqueConstraintError) {
-          const duplicate = await responseModel.findOne({ where: { idempotencyKey } });
+        if (dataRepository.respondCondition(error)) {
+          const duplicate = await dataRepository.respondSupplierPortalResponseFindOne(responseModel, idempotencyKey);
           if (duplicate && duplicate.requestHash === requestHash && duplicate.supplierUserId === userId) {
             return asPlain(duplicate);
           }

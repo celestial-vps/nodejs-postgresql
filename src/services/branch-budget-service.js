@@ -1,8 +1,10 @@
 import { randomUUID } from 'node:crypto';
-import { Op, QueryTypes } from 'sequelize';
-import { sequelize } from '../config/database.js';
-import { BranchBudget, BranchOperatingExpense, StoreBranch } from '../config/models.js';
 import { AppError } from '../utils/errors.js';
+import { BranchBudgetRepository } from '../repositories/branch-budget-repository.js';
+import { TransactionManager } from '../repositories/transaction-manager.js';
+import { BranchBudgetDataRepository } from '../repositories/branch-budget-data-repository.js';
+import { records } from '../repositories/record-repository.js';
+const dataRepository = new BranchBudgetDataRepository();
 
 const categories = ['rent', 'utilities', 'maintenance', 'supplies', 'logistics', 'marketing', 'other'];
 const monthDate = (month) => `${month}-01`;
@@ -10,12 +12,14 @@ const isMonth = (month) => /^\d{4}-(0[1-9]|1[0-2])$/.test(month);
 const plain = (row) => row?.get ? row.get({ plain: true }) : row;
 
 export function createBranchBudgetService({
-  db = sequelize,
-  budgetModel = BranchBudget,
-  expenseModel = BranchOperatingExpense,
-  branchModel = StoreBranch,
+  db,
+  budgetModel = BranchBudgetDataRepository.models.BranchBudget,
+  expenseModel = BranchBudgetDataRepository.models.BranchOperatingExpense,
+  branchModel = BranchBudgetDataRepository.models.StoreBranch,
   idGenerator = randomUUID
 } = {}) {
+  const transactionManager = new TransactionManager(db);
+  const sqlRepository = new BranchBudgetRepository(db);
   function assertBranch(branchId, branchIds) {
     if (Array.isArray(branchIds) && !branchIds.some((id) => String(id).toLowerCase() === String(branchId).toLowerCase())) {
       throw new AppError(403, 'BRANCH_ACCESS_DENIED', 'Akun tidak memiliki akses ke cabang ini');
@@ -29,30 +33,14 @@ export function createBranchBudgetService({
       if (!Number.isFinite(amount) || amount < 0 || amount > 99999999.99) {
         throw new AppError(400, 'INVALID_BUDGET_AMOUNT', 'Jumlah anggaran harus bernilai positif dan valid');
       }
-      return db.transaction(async (transaction) => {
-        const branch = await branchModel.findByPk(input.branchId, {
-          transaction,
-          lock: transaction.LOCK.UPDATE
-        });
+      return transactionManager.run(async (transaction) => {
+        const branch = await dataRepository.saveStoreBranchFindByPk(branchModel, input, transaction);
         if (!branch?.active) throw new AppError(404, 'BRANCH_NOT_FOUND', 'Cabang aktif tidak ditemukan');
         assertBranch(branch.id, branchIds);
         const budgetMonth = monthDate(input.month);
-        const [budget, created] = await budgetModel.findOrCreate({
-          where: { branchId: branch.id, budgetMonth, category: input.category },
-          defaults: {
-            id: idGenerator(),
-            branchId: branch.id,
-            budgetMonth,
-            category: input.category,
-            budgetAmount: amount.toFixed(2),
-            notes: input.notes?.trim() || null,
-            createdBy: actorId
-          },
-          transaction,
-          lock: transaction.LOCK.UPDATE
-        });
+        const [budget, created] = await dataRepository.saveBranchBudgetFindOrCreate(budgetModel, branch, budgetMonth, input, idGenerator, amount, actorId, transaction);
         if (!created) {
-          await budget.update({
+          await records.update(budget, {
             budgetAmount: amount.toFixed(2),
             notes: input.notes?.trim() || null,
             createdBy: actorId
@@ -69,30 +57,8 @@ export function createBranchBudgetService({
       const nextMonth = new Date(`${start}T00:00:00.000Z`);
       nextMonth.setUTCMonth(nextMonth.getUTCMonth() + 1);
       const endExclusive = nextMonth.toISOString().slice(0, 10);
-      const where = {
-        budgetMonth: start,
-        ...(branchId ? { branchId } : Array.isArray(branchIds) ? { branchId: { [Op.in]: branchIds } } : {})
-      };
-      const [budgets, actuals] = await Promise.all([
-        budgetModel.findAll({
-          where,
-          include: [{ model: branchModel, as: 'branch', attributes: ['id', 'code', 'name'] }],
-          order: [['branchId', 'ASC'], ['category', 'ASC']]
-        }),
-        db.query(`
-          SELECT e.branch_id AS "branchId", b.code AS "branchCode", b.name AS "branchName",
-                 e.category, SUM(e.amount)::numeric(14,2)::text AS actual
-          FROM branch_operating_expenses e
-          JOIN store_branches b ON b.id = e.branch_id
-          WHERE e.expense_date >= $start AND e.expense_date < $endExclusive
-            AND ($branchId::uuid IS NULL OR e.branch_id = $branchId)
-            AND ($branchIds::uuid[] IS NULL OR e.branch_id = ANY($branchIds::uuid[]))
-          GROUP BY e.branch_id, b.code, b.name, e.category
-        `, {
-          bind: { start, endExclusive, branchId: branchId ?? null, branchIds: Array.isArray(branchIds) ? branchIds : null },
-          type: QueryTypes.SELECT
-        })
-      ]);
+      const where = dataRepository.reportCondition(start, branchId, branchIds);
+      const [budgets, actuals] = await Promise.all(dataRepository.reportCondition2(budgetModel, where, branchModel, sqlRepository, start, endExclusive, branchId, branchIds));
       const actualByKey = new Map(actuals.map((row) => [
         `${row.branchId}:${row.category}`,
         row
@@ -145,14 +111,7 @@ export function createBranchBudgetService({
     async list({ month, branchId } = {}, branchIds = null) {
       if (!isMonth(month)) throw new AppError(400, 'INVALID_BUDGET_MONTH', 'Bulan anggaran harus berformat YYYY-MM');
       if (branchId) assertBranch(branchId, branchIds);
-      const rows = await budgetModel.findAll({
-        where: {
-          budgetMonth: monthDate(month),
-          ...(branchId ? { branchId } : Array.isArray(branchIds) ? { branchId: { [Op.in]: branchIds } } : {})
-        },
-        include: [{ model: branchModel, as: 'branch', attributes: ['id', 'code', 'name'] }],
-        order: [['branchId', 'ASC'], ['category', 'ASC']]
-      });
+      const rows = await dataRepository.listBranchBudgetFindAll(budgetModel, monthDate, month, branchId, branchIds, branchModel);
       return rows.map(plain);
     },
 

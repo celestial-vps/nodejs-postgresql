@@ -1,12 +1,10 @@
-import { randomUUID } from 'node:crypto';
-import { Op } from 'sequelize';
-import { sequelize } from '../config/database.js';
-import {
-  InventoryApproval, InventoryApprovalStep, InventoryLocation, InventoryStocktake, InventoryWarehouse, User, UserNotification
-} from '../config/models.js';
 import { AppError } from '../utils/errors.js';
 import { erpService } from './erp-service.js';
 import { inventoryService } from './inventory-service.js';
+import { TransactionManager } from '../repositories/transaction-manager.js';
+import { InventoryApprovalDataRepository } from '../repositories/inventory-approval-data-repository.js';
+import { records } from '../repositories/record-repository.js';
+const dataRepository = new InventoryApprovalDataRepository();
 
 function mapApproval(value) {
   const row = value.get ? value.get({ plain: true }) : value;
@@ -33,43 +31,35 @@ function mapApproval(value) {
 }
 
 export function createInventoryApprovalService({
-  db = sequelize,
+  db,
   inventory = inventoryService,
   erp = erpService,
-  approvalModel = InventoryApproval,
-  approvalStepModel = InventoryApprovalStep,
-  userModel = User,
-  userNotificationModel = UserNotification,
-  locationModel = InventoryLocation,
-  stocktakeModel = InventoryStocktake,
-  warehouseModel = InventoryWarehouse
+  approvalModel = InventoryApprovalDataRepository.models.InventoryApproval,
+  approvalStepModel = InventoryApprovalDataRepository.models.InventoryApprovalStep,
+  userModel = InventoryApprovalDataRepository.models.User,
+  userNotificationModel = InventoryApprovalDataRepository.models.UserNotification,
+  locationModel = InventoryApprovalDataRepository.models.InventoryLocation,
+  stocktakeModel = InventoryApprovalDataRepository.models.InventoryStocktake,
+  warehouseModel = InventoryApprovalDataRepository.models.InventoryWarehouse
 } = {}) {
+  const transactionManager = new TransactionManager(db);
   async function resolveBranchId(requestType, payload, transaction) {
     let locationId = payload.locationId;
     if (requestType === 'writeoff' && !locationId) {
       locationId = (await inventory.resolveDefaultLocation(transaction)).id;
     }
     if (requestType === 'stocktake') {
-      const stocktake = await stocktakeModel.findByPk(payload.stocktakeId, {
-        attributes: ['locationId'],
-        transaction
-      });
+      const stocktake = await dataRepository.resolveBranchIdInventoryStocktakeFindByPk(stocktakeModel, payload, transaction);
       locationId = stocktake?.locationId;
     }
     if (!locationId) {
       throw new AppError(400, 'APPROVAL_LOCATION_REQUIRED', 'Lokasi gudang permintaan persetujuan tidak ditemukan');
     }
-    const location = await locationModel.findByPk(locationId, {
-      attributes: ['warehouseId'],
-      transaction
-    });
+    const location = await dataRepository.resolveBranchIdInventoryLocationFindByPk(locationModel, locationId, transaction);
     if (!location) {
       throw new AppError(404, 'APPROVAL_LOCATION_NOT_FOUND', 'Lokasi gudang permintaan persetujuan tidak ditemukan');
     }
-    const warehouse = await warehouseModel.findByPk(location.warehouseId, {
-      attributes: ['branchId'],
-      transaction
-    });
+    const warehouse = await dataRepository.resolveBranchIdInventoryWarehouseFindByPk(warehouseModel, location, transaction);
     if (!warehouse?.branchId) {
       throw new AppError(404, 'APPROVAL_BRANCH_NOT_FOUND', 'Cabang lokasi permintaan persetujuan tidak ditemukan');
     }
@@ -77,14 +67,7 @@ export function createInventoryApprovalService({
   }
 
   async function loadApproval(id, transaction) {
-    return approvalModel.findByPk(id, {
-      include: [
-        { model: userModel, as: 'requester', attributes: ['id', 'name'] },
-        { model: userModel, as: 'decider', attributes: ['id', 'name'], required: false },
-        { model: userModel, as: 'firstApprover', attributes: ['id', 'name'], required: false }
-      ],
-      transaction
-    });
+    return dataRepository.loadApprovalInventoryApprovalFindByPk(approvalModel, id, userModel, transaction);
   }
 
   return {
@@ -92,19 +75,12 @@ export function createInventoryApprovalService({
       if (!['adjustment', 'writeoff', 'stocktake'].includes(requestType)) {
         throw new AppError(400, 'INVALID_APPROVAL_TYPE', 'Jenis persetujuan inventory tidak dikenal');
       }
-      return db.transaction(async (transaction) => {
+      return transactionManager.run(async (transaction) => {
         const branchId = await resolveBranchId(requestType, payload, transaction);
         if (Array.isArray(branchIds) && !branchIds.some((id) => String(id).toLowerCase() === String(branchId).toLowerCase())) {
           throw new AppError(403, 'BRANCH_ACCESS_DENIED', 'Akun tidak memiliki akses ke cabang ini');
         }
-        const approval = await approvalModel.create({
-          id: randomUUID(),
-          requestType,
-          payload,
-          branchId,
-          status: 'pending',
-          requestedBy
-        }, { transaction });
+        const approval = await dataRepository.createRequestInventoryApprovalCreate(approvalModel, requestType, payload, branchId, requestedBy, transaction);
         return mapApproval(await loadApproval(approval.id, transaction));
       });
     },
@@ -114,18 +90,8 @@ export function createInventoryApprovalService({
         return { data: [], pagination: { page, limit, total: 0 } };
       }
       const where = status === 'all' ? {} : { status };
-      if (Array.isArray(branchIds)) where.branchId = { [Op.in]: branchIds };
-      const result = await approvalModel.findAndCountAll({
-        where,
-        include: [
-          { model: userModel, as: 'requester', attributes: ['id', 'name'] },
-          { model: userModel, as: 'decider', attributes: ['id', 'name'], required: false }
-        ],
-        order: [['createdAt', 'DESC'], ['id', 'DESC']],
-        limit,
-        offset: (page - 1) * limit,
-        distinct: true
-      });
+      if (Array.isArray(branchIds)) where.branchId = dataRepository.listCondition(branchIds);
+      const result = await dataRepository.listInventoryApprovalFindAndCountAll(approvalModel, where, userModel, limit, page);
       return {
         data: result.rows.map(mapApproval),
         pagination: { page, limit, total: result.count }
@@ -133,11 +99,8 @@ export function createInventoryApprovalService({
     },
 
     async approve(id, actorId, decisionNote = null, branchIds = null) {
-      return db.transaction(async (transaction) => {
-        const approval = await approvalModel.findByPk(id, {
-          transaction,
-          lock: transaction.LOCK.UPDATE
-        });
+      return transactionManager.run(async (transaction) => {
+        const approval = await dataRepository.approveInventoryApprovalFindByPk(approvalModel, id, transaction);
         if (!approval) throw new AppError(404, 'APPROVAL_NOT_FOUND', 'Permintaan persetujuan tidak ditemukan');
         if (approval.status !== 'pending') {
           throw new AppError(409, 'APPROVAL_ALREADY_DECIDED', 'Permintaan ini sudah diputuskan');
@@ -150,11 +113,8 @@ export function createInventoryApprovalService({
         }
         const approvalStep = Number(approval.approvalStep ?? 0);
         if (approvalStep === 0) {
-          await approvalStepModel.create({
-            id: randomUUID(), approvalId: approval.id, step: 1, decision: 'approved',
-            actorId, note: decisionNote
-          }, { transaction });
-          await approval.update({ approvalStep: 1, firstApprovedBy: actorId, firstApprovedAt: new Date() }, { transaction });
+          await dataRepository.approveInventoryApprovalStepCreate(approvalStepModel, approval, actorId, decisionNote, transaction);
+          await records.update(approval, { approvalStep: 1, firstApprovedBy: actorId, firstApprovedAt: new Date() }, { transaction });
           return mapApproval(await loadApproval(approval.id, transaction));
         }
         if (approval.firstApprovedBy === actorId) {
@@ -170,34 +130,22 @@ export function createInventoryApprovalService({
         } else {
           throw new AppError(500, 'INVALID_APPROVAL_TYPE', 'Jenis persetujuan inventory tersimpan tidak dikenal');
         }
-        await approvalStepModel.create({
-          id: randomUUID(), approvalId: approval.id, step: 2, decision: 'approved',
-          actorId, note: decisionNote
-        }, { transaction });
-        await approval.update({
+        await dataRepository.approveInventoryApprovalStepCreate2(approvalStepModel, approval, actorId, decisionNote, transaction);
+        await records.update(approval, {
           status: 'approved',
           decisionBy: actorId,
           decisionAt: new Date(),
           decisionNote,
           result: result?.get ? result.get({ plain: true }) : result
         }, { transaction });
-        await userNotificationModel.create({
-          userId: approval.requestedBy,
-          category: 'approval',
-          title: 'Permintaan inventory disetujui',
-          body: `Permintaan ${approval.requestType} telah disetujui.`,
-          data: { approvalId: approval.id, requestType: approval.requestType, status: 'approved' }
-        }, { transaction });
+        await dataRepository.approveUserNotificationCreate(userNotificationModel, approval, transaction);
         return mapApproval(await loadApproval(approval.id, transaction));
       });
     },
 
     async reject(id, actorId, decisionNote, branchIds = null) {
-      return db.transaction(async (transaction) => {
-        const approval = await approvalModel.findByPk(id, {
-          transaction,
-          lock: transaction.LOCK.UPDATE
-        });
+      return transactionManager.run(async (transaction) => {
+        const approval = await dataRepository.rejectInventoryApprovalFindByPk2(approvalModel, id, transaction);
         if (!approval) throw new AppError(404, 'APPROVAL_NOT_FOUND', 'Permintaan persetujuan tidak ditemukan');
         if (approval.status !== 'pending') {
           throw new AppError(409, 'APPROVAL_ALREADY_DECIDED', 'Permintaan ini sudah diputuskan');
@@ -212,23 +160,14 @@ export function createInventoryApprovalService({
         if (approvalStep >= 1 && approval.firstApprovedBy === actorId) {
           throw new AppError(403, 'DISTINCT_APPROVERS_REQUIRED', 'Keputusan tahap kedua harus dilakukan admin lain');
         }
-        await approvalStepModel.create({
-          id: randomUUID(), approvalId: approval.id, step: Math.min(approvalStep + 1, 2),
-          decision: 'rejected', actorId, note: decisionNote
-        }, { transaction });
-        await approval.update({
+        await dataRepository.rejectInventoryApprovalStepCreate3(approvalStepModel, approval, approvalStep, actorId, decisionNote, transaction);
+        await records.update(approval, {
           status: 'rejected',
           decisionBy: actorId,
           decisionAt: new Date(),
           decisionNote
         }, { transaction });
-        await userNotificationModel.create({
-          userId: approval.requestedBy,
-          category: 'approval',
-          title: 'Permintaan inventory ditolak',
-          body: `Permintaan ${approval.requestType} telah ditolak.`,
-          data: { approvalId: approval.id, requestType: approval.requestType, status: 'rejected' }
-        }, { transaction });
+        await dataRepository.rejectUserNotificationCreate2(userNotificationModel, approval, transaction);
         return mapApproval(await loadApproval(approval.id, transaction));
       });
     }

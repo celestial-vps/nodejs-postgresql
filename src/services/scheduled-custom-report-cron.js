@@ -2,10 +2,12 @@ import { createTransport } from 'nodemailer';
 import { schedule } from 'node-cron';
 import { config } from '../config/env.js';
 import { logger } from '../config/logger.js';
-import { sequelize } from '../config/database.js';
-import { ScheduledCustomReport } from '../config/models.js';
 import { erpService } from './erp-service.js';
 import { operationsMonitoringService } from './operations-monitoring-service.js';
+import { TransactionManager } from '../repositories/transaction-manager.js';
+import { ScheduledCustomReportCronDataRepository } from '../repositories/scheduled-custom-report-cron-data-repository.js';
+import { records } from '../repositories/record-repository.js';
+const dataRepository = new ScheduledCustomReportCronDataRepository();
 
 const WEEKDAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 const addDays = (date, count) => {
@@ -99,21 +101,18 @@ export async function buildScheduledReportCsv(report, period, reportProvider = e
 
 export function createScheduledCustomReportCron({
   mailer,
-  reportModel = ScheduledCustomReport,
-  db = sequelize,
+  reportModel = ScheduledCustomReportCronDataRepository.models.ScheduledCustomReport,
+  db,
   reportProvider = erpService,
   clock = () => new Date(),
   log = logger,
   sender = config.SMTP_FROM
 }) {
   async function claim(reportId, periodKey) {
-    return db.transaction(async (transaction) => {
-      const report = await reportModel.findByPk(reportId, {
-        transaction,
-        lock: transaction.LOCK.UPDATE
-      });
+    return new TransactionManager(db).run(async (transaction) => {
+      const report = await dataRepository.claimScheduledCustomReportFindByPk(reportModel, reportId, transaction);
       if (!report?.active || report.lastRunPeriod === periodKey) return false;
-      await report.update({ lastRunPeriod: periodKey }, { transaction });
+      await records.update(report, { lastRunPeriod: periodKey }, { transaction });
       return true;
     });
   }
@@ -137,10 +136,10 @@ export function createScheduledCustomReportCron({
           contentType: 'text/csv; charset=utf-8'
         }]
       });
-      await reportModel.update({ lastRunAt: now }, { where: { id: report.id, lastRunPeriod: period.key } });
+      await dataRepository.runReportScheduledCustomReportUpdate(reportModel, now, report, period);
       return { sent: true, period: period.key };
     } catch (error) {
-      await reportModel.update({ lastRunPeriod: null }, { where: { id: report.id, lastRunPeriod: period.key } });
+      await dataRepository.runReportScheduledCustomReportUpdate2(reportModel, report, period);
       log.error({ errorCode: error.code ?? 'SCHEDULED_REPORT_FAILED', reportId: report.id }, 'scheduled custom report failed');
       void operationsMonitoringService.reportJobFailure(error, `scheduled-custom-report-${report.id}`);
       return { sent: false, error };
@@ -148,7 +147,7 @@ export function createScheduledCustomReportCron({
   }
 
   async function runDue() {
-    const reports = await reportModel.findAll({ where: { active: true } });
+    const reports = await dataRepository.runDueScheduledCustomReportFindAll(reportModel);
     const results = [];
     for (const report of reports) results.push(await runReport(report));
     return results;

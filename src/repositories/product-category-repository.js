@@ -1,7 +1,8 @@
+import { pageOptions } from './resource-list-query.js';
 import { Op } from 'sequelize';
 import { Product, ProductCategory } from '../config/models.js';
 import { sequelize } from '../config/database.js';
-import { pageOptions, pagedResult } from '../utils/resource-list-query.js';
+import { pagedResult } from './resource-list-query.js';
 
 export class ProductCategoryRepository {
   findPage(query) {

@@ -1,23 +1,11 @@
-import { createHash, randomUUID } from 'node:crypto';
-import { Op, UniqueConstraintError } from 'sequelize';
-import { sequelize } from '../config/database.js';
-import {
-  Customer,
-  CustomerStoreCreditTransaction,
-  InventoryEvent,
-  InventoryMovement,
-  InventorySerial,
-  InventoryWarehouse,
-  PosGiftCard,
-  PosGiftCardTransaction,
-  Sale,
-  SaleItem,
-  SaleReturn,
-  SaleReturnLine
-} from '../config/models.js';
+import { createHash } from 'node:crypto';
 import { AppError } from '../utils/errors.js';
 import { postSaleReturnJournal } from './accounting-service.js';
 import { inventoryService } from './inventory-service.js';
+import { TransactionManager } from '../repositories/transaction-manager.js';
+import { SalesReturnDataRepository } from '../repositories/sales-return-data-repository.js';
+import { records } from '../repositories/record-repository.js';
+const dataRepository = new SalesReturnDataRepository();
 
 const toCents = (amount) => Math.round(Number(amount) * 100);
 const fromCents = (amount) => (amount / 100).toFixed(2);
@@ -80,30 +68,18 @@ function mapReturn(returnRow) {
 }
 
 export function createSalesReturnService({
-  db = sequelize,
+  db,
   inventory = inventoryService,
   accountingPoster = postSaleReturnJournal
 } = {}) {
+  const transactionManager = new TransactionManager(db);
   async function findReturn(id, transaction) {
-    return SaleReturn.findByPk(id, {
-      include: [
-        { model: Sale, as: 'sale', attributes: ['id', 'total', 'paymentMethod', 'giftCardAmount', 'storeCreditAmount', 'customerId'] },
-        {
-          model: SaleReturnLine,
-          as: 'lines',
-          include: [
-            { model: SaleItem, as: 'saleItem', attributes: ['productName', 'sku'] },
-            { model: InventorySerial, as: 'serial', attributes: ['serialNumber'] }
-          ]
-        }
-      ],
-      transaction
-    });
+    return dataRepository.findReturnSaleReturnFindByPk(id, transaction);
   }
 
   async function existingIdempotent(key, requestHash, transaction) {
     if (!key) return null;
-    const existing = await SaleReturn.findOne({ where: { idempotencyKey: key }, transaction });
+    const existing = await dataRepository.existingIdempotentSaleReturnFindOne(key, transaction);
     if (!existing) return null;
     if (existing.requestHash !== requestHash) {
       throw new AppError(409, 'IDEMPOTENCY_CONFLICT', 'Idempotency key was already used with a different request');
@@ -113,15 +89,13 @@ export function createSalesReturnService({
 
   return {
     async getReturnableSale(saleId) {
-      const sale = await Sale.findByPk(saleId, {
-        include: [{ model: SaleItem, as: 'items' }]
-      });
+      const sale = await dataRepository.getReturnableSaleSaleFindByPk(saleId);
       if (!sale || sale.status !== 'done') {
         throw new AppError(404, 'SALE_NOT_RETURNABLE', 'Transaksi selesai tidak ditemukan');
       }
       const itemIds = sale.items.map((item) => item.id);
       const previousLines = itemIds.length
-        ? await SaleReturnLine.findAll({ where: { saleItemId: { [Op.in]: itemIds } } })
+        ? await dataRepository.getReturnableSaleSaleReturnLineFindAll(itemIds)
         : [];
       const returned = new Map();
       const returnedMovements = new Set();
@@ -129,13 +103,8 @@ export function createSalesReturnService({
         returned.set(line.saleItemId, (returned.get(line.saleItemId) ?? 0) + Number(line.quantity));
         if (line.sourceMovementId) returnedMovements.add(line.sourceMovementId);
       }
-      const saleEvent = await InventoryEvent.findOne({
-        where: { eventType: 'sale', reference: sale.id }
-      });
-      const saleMovements = saleEvent ? await InventoryMovement.findAll({
-        where: { eventId: saleEvent.id, itemType: 'product' },
-        include: [{ model: InventorySerial, as: 'serial', attributes: ['serialNumber'] }]
-      }) : [];
+      const saleEvent = await dataRepository.getReturnableSaleInventoryEventFindOne(sale);
+      const saleMovements = saleEvent ? await dataRepository.getReturnableSaleInventoryMovementFindAll(saleEvent) : [];
       return {
         id: sale.id,
         createdAt: sale.createdAt,
@@ -170,12 +139,9 @@ export function createSalesReturnService({
     },
 
     async getReturnableSaleForCustomer(saleId, userId) {
-      const customer = await Customer.findOne({ where: { userId, active: true } });
+      const customer = await dataRepository.getReturnableSaleForCustomerCustomerFindOne(userId);
       if (!customer) throw new AppError(404, 'CUSTOMER_PROFILE_NOT_FOUND', 'Profil pelanggan tidak ditemukan');
-      const sale = await Sale.findOne({
-        where: { id: saleId, customerId: customer.id, status: 'done' },
-        attributes: ['id']
-      });
+      const sale = await dataRepository.getReturnableSaleForCustomerSaleFindOne(saleId, customer);
       if (!sale) throw new AppError(404, 'SALE_NOT_RETURNABLE', 'Transaksi milik pelanggan tidak ditemukan');
       return this.getReturnableSale(saleId);
     },
@@ -183,33 +149,11 @@ export function createSalesReturnService({
     async list({ page = 1, limit = 20, search = '', branchIds = null }) {
       if (Array.isArray(branchIds) && !branchIds.length) return { data: [], pagination: { page, limit, total: 0 } };
       const warehouseIds = Array.isArray(branchIds)
-        ? (await InventoryWarehouse.findAll({ where: { branchId: { [Op.in]: branchIds } }, attributes: ['id'] })).map((row) => row.id)
+        ? (await dataRepository.listInventoryWarehouseFindAll(branchIds)).map((row) => row.id)
         : null;
       const term = search.trim();
-      const where = term ? {
-        [Op.or]: [
-          { reason: { [Op.iLike]: `%${term}%` } },
-          ...(isUuid(term) ? [{ id: term }, { saleId: term }] : [])
-        ]
-      } : {};
-      const result = await SaleReturn.findAndCountAll({
-        where,
-        include: [
-          { model: Sale, as: 'sale', attributes: ['id', 'total', 'paymentMethod', 'warehouseId'], ...(Array.isArray(branchIds) ? { required: true, where: { warehouseId: { [Op.in]: warehouseIds } } } : {}) },
-          {
-            model: SaleReturnLine,
-            as: 'lines',
-            include: [
-              { model: SaleItem, as: 'saleItem', attributes: ['productName', 'sku'] },
-              { model: InventorySerial, as: 'serial', attributes: ['serialNumber'] }
-            ]
-          }
-        ],
-        order: [['createdAt', 'DESC'], ['id', 'DESC']],
-        limit,
-        offset: (page - 1) * limit,
-        distinct: true
-      });
+      const where = dataRepository.listCondition(term, isUuid);
+      const result = await dataRepository.listSaleReturnFindAndCountAll(where, branchIds, warehouseIds, limit, page);
       return {
         data: result.rows.map(mapReturn),
         pagination: { page, limit, total: result.count }
@@ -217,29 +161,7 @@ export function createSalesReturnService({
     },
 
     async listMine(userId, { page = 1, limit = 20 }) {
-      const result = await SaleReturn.findAndCountAll({
-        include: [
-          {
-            model: Sale,
-            as: 'sale',
-            attributes: ['id', 'total', 'paymentMethod', 'userId'],
-            where: { userId },
-            required: true
-          },
-          {
-            model: SaleReturnLine,
-            as: 'lines',
-            include: [
-              { model: SaleItem, as: 'saleItem', attributes: ['productName', 'sku'] },
-              { model: InventorySerial, as: 'serial', attributes: ['serialNumber'] }
-            ]
-          }
-        ],
-        order: [['createdAt', 'DESC'], ['id', 'DESC']],
-        limit,
-        offset: (page - 1) * limit,
-        distinct: true
-      });
+      const result = await dataRepository.listMineSaleReturnFindAndCountAll(userId, limit, page);
       return {
         data: result.rows.map(mapReturn),
         pagination: { page, limit, total: result.count }
@@ -256,11 +178,7 @@ export function createSalesReturnService({
           const retry = await existingIdempotent(idempotencyKey, requestHash, transaction);
           if (retry) return mapReturn(retry);
 
-          const sale = await Sale.findByPk(saleId, {
-            include: [{ model: SaleItem, as: 'items' }],
-            transaction,
-            lock: { level: transaction.LOCK.UPDATE, of: Sale }
-          });
+          const sale = await dataRepository.executeSaleFindByPk(saleId, transaction);
           if (!sale || sale.status !== 'done') {
             throw new AppError(404, 'SALE_NOT_RETURNABLE', 'Transaksi selesai tidak ditemukan');
           }
@@ -271,10 +189,7 @@ export function createSalesReturnService({
             if (!saleItem) throw new AppError(400, 'INVALID_RETURN_ITEM', 'Barang tidak termasuk dalam transaksi ini');
             return { ...line, saleItem };
           });
-          const previousLines = await SaleReturnLine.findAll({
-            where: { saleItemId: { [Op.in]: requestedLines.map((line) => line.saleItemId) } },
-            transaction
-          });
+          const previousLines = await dataRepository.executeSaleReturnLineFindAll(requestedLines, transaction);
           const returnedByItem = new Map();
           const returnedByMovement = new Map();
           for (const line of previousLines) {
@@ -290,17 +205,8 @@ export function createSalesReturnService({
             }
           }
 
-          const saleEvent = await InventoryEvent.findOne({
-            where: { eventType: 'sale', reference: sale.id },
-            transaction,
-            lock: transaction.LOCK.UPDATE
-          });
-          const saleMovements = saleEvent ? await InventoryMovement.findAll({
-            where: { eventId: saleEvent.id, itemType: 'product' },
-            include: [{ model: InventorySerial, as: 'serial', attributes: ['id', 'serialNumber'] }],
-            transaction,
-            lock: transaction.LOCK.UPDATE
-          }) : [];
+          const saleEvent = await dataRepository.executeInventoryEventFindOne(sale, transaction);
+          const saleMovements = saleEvent ? await dataRepository.executeInventoryMovementFindAll(saleEvent, transaction) : [];
 
           const saleItemWeights = allocateCents(
             toCents(sale.discountAmount),
@@ -405,11 +311,7 @@ export function createSalesReturnService({
           }
 
           const refundAmount = refundRevenue + refundTax;
-          const previousReturns = await SaleReturn.findAll({
-            where: { saleId: sale.id },
-            attributes: ['refundAmount'],
-            transaction
-          });
+          const previousReturns = await dataRepository.executeSaleReturnFindAll(sale, transaction);
           const previousRefundAmount = previousReturns.reduce(
             (sum, previousReturn) => sum + toCents(previousReturn.refundAmount),
             0
@@ -442,10 +344,7 @@ export function createSalesReturnService({
             if (!sale.giftCardId) {
               throw new AppError(409, 'GIFT_CARD_REFUND_UNAVAILABLE', 'Gift card transaksi asal tidak tersedia; pilih metode refund lain');
             }
-            giftCard = await PosGiftCard.findByPk(sale.giftCardId, {
-              transaction,
-              lock: transaction.LOCK.UPDATE
-            });
+            giftCard = await dataRepository.executePosGiftCardFindByPk(sale, transaction);
             if (!giftCard || giftCard.status === 'void' ||
                 (giftCard.expiresAt && new Date(giftCard.expiresAt) <= new Date())) {
               throw new AppError(409, 'GIFT_CARD_REFUND_UNAVAILABLE', 'Gift card transaksi asal tidak aktif atau kedaluwarsa; pilih metode refund lain');
@@ -471,62 +370,23 @@ export function createSalesReturnService({
               storeCreditRefundAmount === 0 && giftCardRefundAmount === 0) {
             throw new AppError(400, 'REFUND_METHOD_REQUIRED', 'Pilih metode untuk mengembalikan pembayaran transaksi campuran');
           }
-          const saleReturn = await SaleReturn.create({
-            id: randomUUID(),
-            saleId: sale.id,
-            idempotencyKey,
-            requestHash,
-            reason: input.reason,
-            refundPaymentMethod,
-            refundAmount: fromCents(refundAmount),
-            giftCardRefundAmount: fromCents(giftCardRefundAmount),
-            storeCreditRefundAmount: fromCents(storeCreditRefundAmount),
-            revenueAmount: fromCents(refundRevenue),
-            taxAmount: fromCents(refundTax),
-            restockedCost: fromCents(restockedCost),
-            actorId
-          }, { transaction });
-          await SaleReturnLine.bulkCreate(
-            linePlans.map((line) => ({ id: randomUUID(), returnId: saleReturn.id, ...line })),
-            { transaction }
-          );
+          const saleReturn = await dataRepository.executeSaleReturnCreate(sale, idempotencyKey, requestHash, input, refundPaymentMethod, fromCents, refundAmount, giftCardRefundAmount, storeCreditRefundAmount, refundRevenue, refundTax, restockedCost, actorId, transaction);
+          await dataRepository.executeSaleReturnLineBulkCreate(linePlans, saleReturn, transaction);
           if (giftCardRefundAmount > 0) {
-            await giftCard.update({
+            await records.update(giftCard, {
               balance: fromCents(giftCardBalanceAfter),
               status: 'active'
             }, { transaction });
-            await PosGiftCardTransaction.create({
-              id: randomUUID(),
-              giftCardId: giftCard.id,
-              transactionType: 'refund',
-              amount: fromCents(giftCardRefundAmount),
-              balanceAfter: fromCents(giftCardBalanceAfter),
-              saleId: sale.id,
-              saleReturnId: saleReturn.id,
-              createdBy: actorId,
-              createdAt: new Date()
-            }, { transaction });
+            await dataRepository.executePosGiftCardTransactionCreate(giftCard, fromCents, giftCardRefundAmount, giftCardBalanceAfter, sale, saleReturn, actorId, transaction);
           }
           if (storeCreditRefundAmount > 0) {
-            const customer = await Customer.findByPk(sale.customerId, {
-              transaction,
-              lock: transaction.LOCK.UPDATE
-            });
+            const customer = await dataRepository.executeCustomerFindByPk(sale, transaction);
             if (!customer || !customer.active) {
               throw new AppError(409, 'STORE_CREDIT_CUSTOMER_UNAVAILABLE', 'Akun pelanggan untuk store credit tidak tersedia');
             }
             const balanceAfter = toCents(String(customer.storeCreditBalance ?? '0')) + storeCreditRefundAmount;
-            await customer.update({ storeCreditBalance: fromCents(balanceAfter) }, { transaction });
-            await CustomerStoreCreditTransaction.create({
-              id: randomUUID(),
-              customerId: customer.id,
-              transactionType: 'credit',
-              amount: fromCents(storeCreditRefundAmount),
-              balanceAfter: fromCents(balanceAfter),
-              saleReturnId: saleReturn.id,
-              createdBy: actorId,
-              createdAt: new Date()
-            }, { transaction });
+            await records.update(customer, { storeCreditBalance: fromCents(balanceAfter) }, { transaction });
+            await dataRepository.executeCustomerStoreCreditTransactionCreate(customer, fromCents, storeCreditRefundAmount, balanceAfter, saleReturn, actorId, transaction);
           }
           await inventory.restorePosSaleReturn({
             returnId: saleReturn.id,
@@ -536,9 +396,9 @@ export function createSalesReturnService({
           await accountingPoster(saleReturn, transaction);
           return mapReturn(await findReturn(saleReturn.id, transaction));
         };
-        return parentTransaction ? await execute(parentTransaction) : await db.transaction(execute);
+        return parentTransaction ? await execute(parentTransaction) : await transactionManager.run(execute);
       } catch (error) {
-        if (idempotencyKey && error instanceof UniqueConstraintError) {
+        if (dataRepository.createCondition(idempotencyKey, error)) {
           const duplicate = await existingIdempotent(idempotencyKey, requestHash);
           if (duplicate) return mapReturn(duplicate);
         }

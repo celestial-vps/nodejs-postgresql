@@ -1,44 +1,27 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { readdir } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
-import { QueryTypes } from 'sequelize';
-import { sequelize } from '../config/database.js';
 import { AppError } from '../utils/errors.js';
+import { PlatformGovernanceRepository } from '../repositories/platform-governance-repository.js';
+import { TransactionManager } from '../repositories/transaction-manager.js';
 
 const migrationDirectory = fileURLToPath(new URL('../config/migrations/', import.meta.url));
 
-export function createPlatformGovernanceService({ db = sequelize, readFiles = readdir } = {}) {
+export function createPlatformGovernanceService({ db, readFiles = readdir } = {}) {
+  const transactionManager = new TransactionManager(db);
+  const sqlRepository = new PlatformGovernanceRepository(db);
   async function listFeatureFlags(branchId) {
-    return db.query(`SELECT f.id, f.branch_id AS "branchId", b.code AS "branchCode", b.name AS "branchName",
-      f.feature_key AS "featureKey", f.enabled, f.rollout_percent AS "rolloutPercent", f.notes, f.updated_at AS "updatedAt"
-      FROM branch_feature_flags f JOIN store_branches b ON b.id = f.branch_id
-      WHERE (CAST(:branchId AS uuid) IS NULL OR f.branch_id = :branchId) ORDER BY b.code, f.feature_key`, {
-      replacements: { branchId: branchId || null }, type: QueryTypes.SELECT
-    });
+    return sqlRepository.listFeatureFlags({ branchId: branchId || null });
   }
 
   async function setFeatureFlag(input, userId) {
-    const [row] = await db.query(`INSERT INTO branch_feature_flags
-      (id, branch_id, feature_key, enabled, rollout_percent, notes, updated_by)
-      VALUES (:id, :branchId, :featureKey, :enabled, :rolloutPercent, :notes, :userId)
-      ON CONFLICT (branch_id, feature_key) DO UPDATE SET enabled = EXCLUDED.enabled,
-        rollout_percent = EXCLUDED.rollout_percent, notes = EXCLUDED.notes,
-        updated_by = EXCLUDED.updated_by, updated_at = now()
-      RETURNING id, branch_id AS "branchId", feature_key AS "featureKey", enabled,
-        rollout_percent AS "rolloutPercent", notes, updated_at AS "updatedAt"`, {
-      replacements: { id: randomUUID(), ...input, notes: input.notes ?? null, userId }, type: QueryTypes.SELECT
-    });
+    const [row] = await sqlRepository.setFeatureFlag({ id: randomUUID(), ...input, notes: input.notes ?? null, userId });
     if (!row) throw new AppError(400, 'INVALID_BRANCH', 'Cabang tidak ditemukan');
     return row;
   }
 
   async function evaluateFeatureFlag({ branchId, featureKey }, userId) {
-    const [flag] = await db.query(`SELECT f.enabled, f.rollout_percent AS "rolloutPercent"
-      FROM branch_feature_flags f
-      JOIN user_branch_access a ON a.branch_id = f.branch_id AND a.user_id = :userId
-      WHERE f.branch_id = :branchId AND f.feature_key = :featureKey`, {
-      replacements: { branchId, featureKey, userId }, type: QueryTypes.SELECT
-    });
+    const [flag] = await sqlRepository.evaluateFeatureFlag({ branchId, featureKey, userId });
     if (!flag || !flag.enabled) return { branchId, featureKey, enabled: false, rolloutPercent: flag?.rolloutPercent ?? 0 };
     const digest = createHash('sha256').update(`${branchId}:${featureKey}:${userId}`).digest();
     const bucket = digest.readUInt32BE(0) % 100;
@@ -46,45 +29,27 @@ export function createPlatformGovernanceService({ db = sequelize, readFiles = re
   }
 
   async function listCustomFields(entityType) {
-    return db.query(`SELECT id, entity_type AS "entityType", field_key AS "fieldKey", label,
-      field_type AS "fieldType", required, options, active, created_at AS "createdAt"
-      FROM custom_field_definitions WHERE (CAST(:entityType AS varchar) IS NULL OR entity_type = :entityType)
-      ORDER BY entity_type, label`, { replacements: { entityType: entityType || null }, type: QueryTypes.SELECT });
+    return sqlRepository.listCustomFields({ entityType: entityType || null });
   }
 
   async function createCustomField(input, userId) {
-    const [field] = await db.query(`INSERT INTO custom_field_definitions
-      (id, entity_type, field_key, label, field_type, required, options, created_by)
-      VALUES (:id, :entityType, :fieldKey, :label, :fieldType, :required, :options, :userId)
-      RETURNING id, entity_type AS "entityType", field_key AS "fieldKey", label,
-        field_type AS "fieldType", required, options, active`, {
-      replacements: { id: randomUUID(), ...input, options: JSON.stringify(input.options), userId }, type: QueryTypes.SELECT
-    });
+    const [field] = await sqlRepository.createCustomField({ id: randomUUID(), ...input, options: JSON.stringify(input.options), userId });
     return field;
   }
 
   async function getCustomValues(entityType, recordId, transaction) {
     const table = entityType === 'product' ? 'products' : 'customers';
-    const [record] = await db.query(`SELECT id FROM ${table} WHERE id = :recordId`, { replacements: { recordId }, type: QueryTypes.SELECT, transaction });
+    const [record] = await sqlRepository.getCustomValues2([table], { recordId }, transaction);
     if (!record) throw new AppError(404, 'RECORD_NOT_FOUND', 'Data tidak ditemukan');
-    return db.query(`SELECT d.field_key AS "fieldKey", d.label, d.field_type AS "fieldType", v.value
-      FROM custom_field_definitions d LEFT JOIN custom_field_values v ON v.field_id = d.id AND v.record_id = :recordId
-      WHERE d.entity_type = :entityType AND d.active = true ORDER BY d.label`, {
-      replacements: { entityType, recordId }, type: QueryTypes.SELECT, transaction
-    });
+    return sqlRepository.getCustomValues({ entityType, recordId }, transaction);
   }
 
   async function setCustomValues(entityType, recordId, values, userId) {
     const table = entityType === 'product' ? 'products' : 'customers';
-    return db.transaction(async (transaction) => {
-      const [record] = await db.query(`SELECT id FROM ${table} WHERE id = :recordId FOR UPDATE`, {
-        replacements: { recordId }, type: QueryTypes.SELECT, transaction
-      });
+    return transactionManager.run(async (transaction) => {
+      const [record] = await sqlRepository.setCustomValues2([table], { recordId }, transaction);
       if (!record) throw new AppError(404, 'RECORD_NOT_FOUND', 'Data tidak ditemukan');
-      const definitions = await db.query(`SELECT id, field_key, field_type, required, options
-        FROM custom_field_definitions WHERE entity_type = :entityType AND active = true`, {
-        replacements: { entityType }, type: QueryTypes.SELECT, transaction
-      });
+      const definitions = await sqlRepository.setCustomValues({ entityType }, transaction);
       const fields = new Map(definitions.map((field) => [field.field_key, field]));
       for (const field of definitions) {
         if (field.required && !Object.hasOwn(values, field.field_key)) {
@@ -100,11 +65,7 @@ export function createPlatformGovernanceService({ db = sequelize, readFiles = re
         if (value !== null && field.field_type === 'boolean' && typeof value !== 'boolean') throw new AppError(400, 'INVALID_CUSTOM_FIELD_VALUE', `Field ${fieldKey} harus berupa boolean`);
         if (value !== null && field.field_type === 'date' && (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value) || Number.isNaN(Date.parse(`${value}T00:00:00.000Z`)) || new Date(`${value}T00:00:00.000Z`).toISOString().slice(0, 10) !== value)) throw new AppError(400, 'INVALID_CUSTOM_FIELD_VALUE', `Field ${fieldKey} harus berupa tanggal ISO`);
         if (value !== null && field.field_type === 'select' && !field.options.includes(value)) throw new AppError(400, 'INVALID_CUSTOM_FIELD_VALUE', `Pilihan field ${fieldKey} tidak valid`);
-        await db.query(`INSERT INTO custom_field_values (field_id, record_id, value, updated_by)
-          VALUES (:fieldId, :recordId, CAST(:value AS jsonb), :userId)
-          ON CONFLICT (field_id, record_id) DO UPDATE SET value = EXCLUDED.value, updated_by = EXCLUDED.updated_by, updated_at = now()`, {
-          replacements: { fieldId: field.id, recordId, value: JSON.stringify(value), userId }, transaction
-        });
+        await sqlRepository.statement({ fieldId: field.id, recordId, value: JSON.stringify(value), userId }, transaction);
       }
       return getCustomValues(entityType, recordId, transaction);
     });
@@ -112,7 +73,7 @@ export function createPlatformGovernanceService({ db = sequelize, readFiles = re
 
   async function schemaDrift() {
     const files = (await readFiles(migrationDirectory)).filter((name) => /^\d{3}-.*\.sql$/.test(name)).map((name) => name.replace(/\.sql$/, '')).sort();
-    const appliedRows = await db.query('SELECT id FROM schema_migrations ORDER BY id', { type: QueryTypes.SELECT });
+    const appliedRows = await sqlRepository.files();
     const applied = appliedRows.map((row) => row.id);
     const fileSet = new Set(files);
     const appliedSet = new Set(applied);

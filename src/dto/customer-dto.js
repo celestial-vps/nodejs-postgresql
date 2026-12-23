@@ -2,9 +2,21 @@ function plainCustomer(customer) {
   return typeof customer.get === 'function' ? customer.get({ plain: true }) : customer;
 }
 
-export function customerDto(customer) {
+/** Tax numbers include personal data (NIK, individual NPWP), so they are only sent to administrators. */
+export function customerTaxIdentityDto(row) {
+  return {
+    npwp: row.npwp ?? null,
+    nik: row.nik ?? null,
+    nitku: row.nitku ?? null,
+    taxName: row.taxName ?? null,
+    taxAddress: row.taxAddress ?? null,
+    isPkp: Boolean(row.isPkp)
+  };
+}
+export function customerDto(customer, { includeTaxIdentity = false } = {}) {
   const row = plainCustomer(customer);
   return {
+    ...(includeTaxIdentity ? { taxIdentity: customerTaxIdentityDto(row) } : {}),
     id: row.id,
     name: row.name,
     phone: row.phone ?? null,

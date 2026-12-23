@@ -1,0 +1,23 @@
+import { governanceService as service } from '../services/governance-service.js';
+import { asyncHandler } from '../utils/async-handler.js';
+import { successResponse } from '../utils/api-response.js';
+const send = (handler, status = 200) => asyncHandler(async (request, response) => {
+  response.status(status).json(successResponse(await handler(request)));
+});
+export const listAccessReviews = send(() => service.listAccessReviews());
+export const createAccessReview = send((request) => service.createAccessReview(request.body, request.user.id), 201);
+export const listAccessReviewItems = send((request) => service.listAccessReviewItems(request.params.id));
+export const decideAccessReviewItem = send((request) => service.decideAccessReviewItem(request.params.itemId, request.body, request.user.id));
+export const completeAccessReview = send((request) => service.completeAccessReview(request.params.id));
+export const listSensitiveExports = send(() => service.listSensitiveExports());
+export const requestSensitiveExport = send((request) => service.requestSensitiveExport(request.body, request.user.id), 201);
+export const decideSensitiveExport = send((request) => service.decideSensitiveExport(request.params.id, request.body, request.user.id));
+export const consumeSensitiveExport = send((request) => service.consumeSensitiveExport(request.params.id, request.user.id));
+export const listKpis = send(() => service.listKpis());
+export const createKpi = send((request) => service.createKpi(request.body, request.user.id), 201);
+export const summarizeKpis = send((request) => service.summarizeKpis(request.validatedQuery));
+export const listSalesAnomalies = send(() => service.listSalesAnomalies());
+export const recordStorefrontEvent = send((request) => service.recordStorefrontEvent(request.body));
+export const storefrontFunnel = send((request) => service.storefrontFunnel(request.validatedQuery));
+export const storefrontAffinity = send(() => service.storefrontAffinity());
+export const vendorPriceComparison = send((request) => service.vendorPriceComparison(request.validatedQuery.itemType));

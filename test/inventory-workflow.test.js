@@ -3,7 +3,9 @@ import test from 'node:test';
 import { createInventoryWorkflowService } from '../src/services/inventory-workflow-service.js';
 import { createInventoryService } from '../src/services/inventory-service.js';
 import { requestSchemas } from '../src/dto/request-schemas.js';
+import { stubInventoryOperationRequests } from './support/model-stubs.js';
 import {
+  Sale as SaleModel,
   InventoryBalance,
   InventoryEvent,
   InventoryLocation,
@@ -11,7 +13,7 @@ import {
   Product
 } from '../src/config/models.js';
 
-test('purchase order receipt preserves partial status when line quantities are updated', async () => {
+test('purchase order receipt preserves partial status when line quantities are updated', async (t) => {
   const transaction = { LOCK: { UPDATE: 'UPDATE' } };
   const line = {
     id: 'line-1',
@@ -38,26 +40,15 @@ test('purchase order receipt preserves partial status when line quantities are u
     }
   };
   const inventoryReceipts = [];
-  const operationRequests = new Map();
+  await stubInventoryOperationRequests(t);
   let receiptRecord;
   let persistedReceiptLines = [];
   let accountingReceipt;
   const service = createInventoryWorkflowService({
     db: {
       transaction: (callback) => callback(transaction),
-      async query(sql, { replacements }) {
-        const key = `${replacements.operation}:${replacements.idempotencyKey}`;
-        if (sql.includes('INSERT INTO inventory_operation_requests')) {
-          if (operationRequests.has(key)) return [];
-          operationRequests.set(key, { requestHash: replacements.requestHash, entityId: null });
-          return [{ idempotencyKey: replacements.idempotencyKey }];
-        }
-        if (sql.includes('SELECT request_hash')) return [operationRequests.get(key)].filter(Boolean);
-        if (sql.includes('UPDATE inventory_operation_requests')) {
-          operationRequests.get(key).entityId = replacements.entityId;
-          return [];
-        }
-        throw new Error('Unexpected inventory idempotency query');
+      async query(sql) {
+        throw new Error(`Unexpected query: ${sql}`);
       }
     },
     idGenerator: (() => {
@@ -162,17 +153,11 @@ test('cycle count stocktake link must be a UUID when supplied', () => {
   assert.ok(schema.validate({ ...base, cycleCountTaskId: 'not-a-uuid' }).error);
 });
 
-test('eligible fulfillment sales exclude transactions that already have an order', async () => {
-  const statements = [];
+test('eligible fulfillment sales exclude transactions that already have an order', async (t) => {
+  const ids = t.mock.method(SaleModel, 'findAll', async () => [{ id: 'sale-1' }]);
+  const count = t.mock.method(SaleModel, 'count', async () => 1);
   const service = createInventoryWorkflowService({
-    db: {
-      query: async (sql) => {
-        statements.push(sql);
-        return sql.includes('SELECT s.id')
-          ? [{ id: 'sale-1' }]
-          : [{ total: 1 }];
-      }
-    },
+    db: { query: async (sql) => { throw new Error(`Unexpected query: ${sql}`); } },
     models: {
       Sale: { findAll: async () => [{ id: 'sale-1', status: 'done' }] },
       SaleItem: {}
@@ -183,7 +168,11 @@ test('eligible fulfillment sales exclude transactions that already have an order
 
   assert.equal(result.pagination.total, 1);
   assert.deepEqual(result.data, [{ id: 'sale-1', status: 'done' }]);
-  assert.ok(statements.every((sql) => sql.includes('NOT EXISTS')));
+  for (const call of [ids.mock.calls[0], count.mock.calls[0]]) {
+    const query = call.arguments[0];
+    assert.equal(query.where['$fulfillment.id$'], null, 'only sales without a fulfillment order');
+    assert.equal(query.where.status, 'done');
+  }
 });
 
 test('inventory transfer blocks stock from a recalled lot', async (t) => {

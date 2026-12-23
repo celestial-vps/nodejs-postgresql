@@ -1,25 +1,18 @@
-import { Op } from 'sequelize';
-import {
-  InventoryBalance,
-  InventoryReorderSetting,
-  InventoryWarehouse,
-  User,
-  UserBranchAccess,
-  UserNotification
-} from '../config/models.js';
+import { InventoryAlertDataRepository } from '../repositories/inventory-alert-data-repository.js';
+const dataRepository = new InventoryAlertDataRepository();
 
 export function createInventoryAlertService({
-  balanceModel = InventoryBalance,
-  reorderSettingModel = InventoryReorderSetting,
-  warehouseModel = InventoryWarehouse,
-  userModel = User,
-  branchAccessModel = UserBranchAccess,
-  notificationModel = UserNotification
+  balanceModel = InventoryAlertDataRepository.models.InventoryBalance,
+  reorderSettingModel = InventoryAlertDataRepository.models.InventoryReorderSetting,
+  warehouseModel = InventoryAlertDataRepository.models.InventoryWarehouse,
+  userModel = InventoryAlertDataRepository.models.User,
+  branchAccessModel = InventoryAlertDataRepository.models.UserBranchAccess,
+  notificationModel = InventoryAlertDataRepository.models.UserNotification
 } = {}) {
   return {
     async notifyPosSaleLowStock({ saleId, items, productsById, warehouseId, locationId, transaction }) {
       if (!warehouseId || !locationId || !items.length) return [];
-      const warehouse = await warehouseModel.findByPk(warehouseId, { attributes: ['id', 'branchId'], transaction });
+      const warehouse = await dataRepository.notifyPosSaleLowStockInventoryWarehouseFindByPk(warehouseModel, warehouseId, transaction);
       if (!warehouse?.branchId) return [];
 
       const quantityByProduct = new Map();
@@ -29,16 +22,8 @@ export function createInventoryAlertService({
       const lowStockItems = [];
       for (const [productId, soldQuantity] of quantityByProduct) {
         const [balance, setting] = await Promise.all([
-          balanceModel.findOne({
-            where: { itemType: 'product', productId, locationId },
-            attributes: ['onHand'],
-            transaction
-          }),
-          reorderSettingModel.findOne({
-            where: { warehouseId, itemType: 'product', productId, rawMaterialId: null },
-            attributes: ['reorderPoint'],
-            transaction
-          })
+          dataRepository.notifyPosSaleLowStockInventoryBalanceFindOne(balanceModel, productId, locationId, transaction),
+          dataRepository.notifyPosSaleLowStockInventoryReorderSettingFindOne(reorderSettingModel, warehouseId, productId, transaction)
         ]);
         const product = productsById.get(productId);
         const onHand = Number(balance?.onHand ?? 0);
@@ -56,37 +41,19 @@ export function createInventoryAlertService({
       if (!lowStockItems.length) return [];
 
       const [assignments, admins] = await Promise.all([
-        branchAccessModel.findAll({
-          where: { branchId: warehouse.branchId },
-          attributes: ['userId'],
-          transaction
-        }),
-        userModel.findAll({
-          where: { active: true, role: 'admin' },
-          attributes: ['id'],
-          transaction
-        })
+        dataRepository.notifyPosSaleLowStockUserBranchAccessFindAll(branchAccessModel, warehouse, transaction),
+        dataRepository.notifyPosSaleLowStockUserFindAll(userModel, transaction)
       ]);
       const candidateIds = [...new Set([
         ...assignments.map((assignment) => assignment.userId),
         ...admins.map((admin) => admin.id)
       ])];
       if (!candidateIds.length) return lowStockItems;
-      const recipients = await userModel.findAll({
-        where: { id: { [Op.in]: candidateIds }, active: true },
-        attributes: ['id'],
-        transaction
-      });
+      const recipients = await dataRepository.notifyPosSaleLowStockUserFindAll2(userModel, candidateIds, transaction);
       const names = lowStockItems.map((item) => item.name).slice(0, 3).join(', ');
       const suffix = lowStockItems.length > 3 ? ` dan ${lowStockItems.length - 3} produk lainnya` : '';
       for (const recipient of recipients) {
-        await notificationModel.create({
-          userId: recipient.id,
-          category: 'stock',
-          title: 'Stok mencapai batas minimum',
-          body: `Stok ${names}${suffix} mencapai batas minimum setelah transaksi ${saleId}.`,
-          data: { saleId, warehouseId, items: lowStockItems }
-        }, { transaction });
+        await dataRepository.notifyPosSaleLowStockUserNotificationCreate(notificationModel, recipient, names, suffix, saleId, warehouseId, lowStockItems, transaction);
       }
       return lowStockItems;
     }

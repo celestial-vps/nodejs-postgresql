@@ -24,7 +24,7 @@ export const validateHeader = (schema, headerName, requestProperty = headerName)
 };
 
 export const validateUuidParam = (request, response, next) => {
-  const result = requestSchemas.uuidParam.validate(request.params.id);
+  const result = requestSchemas.uuidParam.validate(request.params.id ?? request.params.roleId);
   if (result.error) {
     return next(new AppError(400, 'INVALID_ID', 'id must be a UUID'));
   }

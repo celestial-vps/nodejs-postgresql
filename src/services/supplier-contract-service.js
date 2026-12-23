@@ -1,40 +1,22 @@
 import { randomUUID } from 'node:crypto';
-import { Op } from 'sequelize';
-import { sequelize } from '../config/database.js';
-import {
-  Product,
-  RawMaterial,
-  SupplierContract,
-  SupplierContractLine,
-  Vendor
-} from '../config/models.js';
 import { AppError } from '../utils/errors.js';
+import { TransactionManager } from '../repositories/transaction-manager.js';
+import { SupplierContractDataRepository } from '../repositories/supplier-contract-data-repository.js';
+import { records } from '../repositories/record-repository.js';
+const dataRepository = new SupplierContractDataRepository();
 
-const contractIncludes = (models) => [
-  { model: models.Vendor, as: 'vendor', attributes: ['id', 'name'] },
-  {
-    model: models.SupplierContractLine,
-    as: 'items',
-    include: [
-      { model: models.Product, as: 'product', attributes: ['id', 'sku', 'name', 'unit'], required: false },
-      { model: models.RawMaterial, as: 'rawMaterial', attributes: ['id', 'sku', 'name', 'unit'], required: false }
-    ]
-  }
-];
+const contractIncludes = (models) => dataRepository.contractIncludesCondition(models);
 
 const plain = (value) => value?.get ? value.get({ plain: true }) : value;
 
 export function createSupplierContractService({
-  db = sequelize,
-  models = { Product, RawMaterial, SupplierContract, SupplierContractLine, Vendor },
+  db,
+  models = SupplierContractDataRepository.modelsDefaults,
   idGenerator = randomUUID,
   today = () => new Date().toISOString().slice(0, 10)
 } = {}) {
   async function loadContract(id, transaction) {
-    return models.SupplierContract.findByPk(id, {
-      include: contractIncludes(models),
-      transaction
-    });
+    return dataRepository.loadContractSupplierContractFindByPk(models, id, contractIncludes, transaction);
   }
 
   return {
@@ -43,14 +25,7 @@ export function createSupplierContractService({
         ...(status === 'all' ? {} : { status }),
         ...(vendorId ? { vendorId } : {})
       };
-      const result = await models.SupplierContract.findAndCountAll({
-        where,
-        include: contractIncludes(models),
-        order: [['endDate', 'ASC'], ['createdAt', 'DESC']],
-        limit,
-        offset: (page - 1) * limit,
-        distinct: true
-      });
+      const result = await dataRepository.listSupplierContractFindAndCountAll(models, where, contractIncludes, limit, page);
       const todayDate = today();
       const reminderDate = new Date(`${todayDate}T00:00:00.000Z`);
       reminderDate.setUTCDate(reminderDate.getUTCDate() + 30);
@@ -69,11 +44,8 @@ export function createSupplierContractService({
     },
 
     async create(input, actorId) {
-      return db.transaction(async (transaction) => {
-        const vendor = await models.Vendor.findByPk(input.vendorId, {
-          transaction,
-          lock: transaction.LOCK.UPDATE
-        });
+      return new TransactionManager(db).run(async (transaction) => {
+        const vendor = await dataRepository.createVendorFindByPk(models, input, transaction);
         if (!vendor?.active) throw new AppError(400, 'INVALID_VENDOR', 'Supplier tidak ditemukan atau nonaktif');
 
         const itemKeys = input.items.map((item) => `${item.itemType}:${item.itemId}`);
@@ -84,46 +56,21 @@ export function createSupplierContractService({
           const itemIds = input.items.filter((item) => item.itemType === itemType).map((item) => item.itemId);
           if (!itemIds.length) continue;
           const Model = itemType === 'product' ? models.Product : models.RawMaterial;
-          const items = await Model.findAll({
-            where: { id: { [Op.in]: itemIds }, active: true },
-            transaction,
-            lock: transaction.LOCK.UPDATE
-          });
+          const items = await dataRepository.createModelFindAll(Model, itemIds, transaction);
           if (items.length !== itemIds.length) {
             throw new AppError(400, 'INVALID_CONTRACT_ITEM', 'Satu atau lebih barang kontrak tidak ditemukan atau nonaktif');
           }
         }
 
-        const contract = await models.SupplierContract.create({
-          id: idGenerator(),
-          vendorId: vendor.id,
-          contractNumber: input.contractNumber.trim(),
-          title: input.title.trim(),
-          startDate: input.startDate,
-          endDate: input.endDate,
-          paymentTermDays: input.paymentTermDays ?? 0,
-          notes: input.notes?.trim() || null,
-          status: 'draft',
-          createdBy: actorId
-        }, { transaction });
-        await models.SupplierContractLine.bulkCreate(input.items.map((item) => ({
-          id: idGenerator(),
-          contractId: contract.id,
-          itemType: item.itemType,
-          productId: item.itemType === 'product' ? item.itemId : null,
-          rawMaterialId: item.itemType === 'raw-material' ? item.itemId : null,
-          unitCost: Number(item.unitCost).toFixed(2)
-        })), { transaction });
+        const contract = await dataRepository.createSupplierContractCreate(models, idGenerator, vendor, input, actorId, transaction);
+        await dataRepository.createSupplierContractLineBulkCreate(models, input, idGenerator, contract, transaction);
         return plain(await loadContract(contract.id, transaction));
       });
     },
 
     async setStatus(id, status) {
-      return db.transaction(async (transaction) => {
-        const contract = await models.SupplierContract.findByPk(id, {
-          transaction,
-          lock: transaction.LOCK.UPDATE
-        });
+      return new TransactionManager(db).run(async (transaction) => {
+        const contract = await dataRepository.setStatusSupplierContractFindByPk(models, id, transaction);
         if (!contract) throw new AppError(404, 'SUPPLIER_CONTRACT_NOT_FOUND', 'Kontrak supplier tidak ditemukan');
 
         if (status === 'active') {
@@ -133,27 +80,11 @@ export function createSupplierContractService({
           if (contract.endDate < today()) {
             throw new AppError(409, 'SUPPLIER_CONTRACT_EXPIRED', 'Kontrak yang sudah berakhir tidak dapat diaktifkan');
           }
-          const hasItems = await models.SupplierContractLine.count({
-            where: { contractId: id },
-            transaction
-          });
+          const hasItems = await dataRepository.setStatusSupplierContractLineCount(models, id, transaction);
           if (!hasItems) throw new AppError(409, 'SUPPLIER_CONTRACT_EMPTY', 'Kontrak harus memiliki minimal satu harga barang');
-          const vendor = await models.Vendor.findByPk(contract.vendorId, {
-            transaction,
-            lock: transaction.LOCK.UPDATE
-          });
+          const vendor = await dataRepository.setStatusVendorFindByPk2(models, contract, transaction);
           if (!vendor?.active) throw new AppError(409, 'INVALID_VENDOR', 'Supplier tidak aktif; kontrak tidak dapat diaktifkan');
-          const overlapping = await models.SupplierContract.findOne({
-            where: {
-              vendorId: contract.vendorId,
-              status: 'active',
-              startDate: { [Op.lte]: contract.endDate },
-              endDate: { [Op.gte]: contract.startDate },
-              id: { [Op.ne]: id }
-            },
-            transaction,
-            lock: transaction.LOCK.UPDATE
-          });
+          const overlapping = await dataRepository.setStatusSupplierContractFindOne(models, contract, id, transaction);
           if (overlapping) {
             throw new AppError(409, 'SUPPLIER_CONTRACT_PERIOD_OVERLAP', 'Supplier sudah memiliki kontrak aktif pada periode yang beririsan');
           }
@@ -165,7 +96,7 @@ export function createSupplierContractService({
           throw new AppError(400, 'INVALID_SUPPLIER_CONTRACT_STATUS', 'Status kontrak tidak valid');
         }
 
-        await contract.update({ status }, { transaction });
+        await records.update(contract, { status }, { transaction });
         return plain(await loadContract(id, transaction));
       });
     }

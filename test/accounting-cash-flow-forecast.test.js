@@ -1,19 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { AccountingJournalLine } from '../src/config/models.js';
 import { createAccountingService } from '../src/services/accounting-service.js';
 
 function createService() {
   return createAccountingService({
-    db: {
-      async query(sql) {
-        return sql.includes('SUM(l.debit - l.credit)')
-          ? [{ balance: '1000.00' }]
-          : [
-              { sourceType: 'pos_sale', inflow: '9000.00', outflow: '0.00' },
-              { sourceType: 'operating_expense', inflow: '0.00', outflow: '4500.00' }
-            ];
-      }
-    },
+    db: { async query(sql) { throw new Error(`Unexpected query: ${sql}`); } },
     cashFlowModels: {
       AccountingSetting: { async findByPk() { return { mappings: {} }; } },
       AccountingAccount: { async findAll() { return [{ id: '00000000-0000-4000-8000-000000000001' }]; } },
@@ -29,7 +21,14 @@ function createService() {
   });
 }
 
-test('cash flow forecast combines cash balance, due items, and historical daily baselines', async () => {
+test('cash flow forecast combines cash balance, due items, and historical daily baselines', async (t) => {
+  // The cash balance is one aggregate row; the history is grouped per source type.
+  t.mock.method(AccountingJournalLine, 'findAll', async ({ group }) => (group
+    ? [
+        { sourceType: 'pos_sale', inflow: '9000.00', outflow: '0.00' },
+        { sourceType: 'operating_expense', inflow: '0.00', outflow: '4500.00' }
+      ]
+    : [{ balance: '1000.00' }]));
   const forecast = await createService().forecastCashFlow({
     asOf: '2026-12-01',
     horizonDays: 14

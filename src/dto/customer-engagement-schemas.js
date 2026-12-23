@@ -7,6 +7,8 @@ export const customerEngagementSchemas = {
   shareId: Joi.object({ id: uuid.required() }),
   shareToken: Joi.object({ token: Joi.string().length(43).pattern(/^[A-Za-z0-9_-]+$/).required() }),
   wishlistCreate: Joi.object({ productId: uuid.required() }),
+  compatibilityList: Joi.object({ productId: uuid.required() }),
+  compatibilityId: Joi.object({ id: uuid.required() }),
   compatibilityCreate: Joi.object({
     productId: uuid.required(),
     compatibleProductId: uuid.required().invalid(Joi.ref('productId')),

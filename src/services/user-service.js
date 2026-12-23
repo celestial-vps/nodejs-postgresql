@@ -1,12 +1,14 @@
 import bcrypt from 'bcryptjs';
-import { sequelize } from '../config/database.js';
 import { UserRepository } from '../repositories/user-repository.js';
 import { UserRoleRepository } from '../repositories/user-role-repository.js';
-import { Customer, UserBranchAccessHistory } from '../config/models.js';
 import { config } from '../config/env.js';
 import { userCreateMapper, userDto } from '../mappers/user-mapper.js';
 import { AppError } from '../utils/errors.js';
 import { defaultBranchAssignment, validateBranchAssignments } from './branch-service.js';
+import { transactions } from '../repositories/transaction-manager.js';
+import { UserDataRepository } from '../repositories/user-data-repository.js';
+import { records } from '../repositories/record-repository.js';
+const dataRepository = new UserDataRepository();
 
 const users = new UserRepository();
 const roles = new UserRoleRepository();
@@ -20,19 +22,12 @@ export async function createUser(input, actor = null) {
     : await roles.findById(config.DEFAULT_ROLE_ID);
   if (!role || !role.active) throw new AppError(400, 'INVALID_ROLE', 'Role is not active');
   const passwordHash = await bcrypt.hash(input.password, 12);
-  return sequelize.transaction(async (transaction) => {
+  return transactions.run(async (transaction) => {
     const branchIds = input.branchIds ?? await defaultBranchAssignment(transaction);
     const branches = await validateBranchAssignments(branchIds, transaction);
     const user = await users.create(userCreateMapper(input, passwordHash, role), { transaction });
     await user.setBranches(branches, { transaction });
-    await UserBranchAccessHistory.create({
-      targetUserId: user.id,
-      actorUserId: actor?.id ?? null,
-      action: 'assigned',
-      previousBranchIds: [],
-      newBranchIds: branches.map((branch) => branch.id).sort(),
-      changeReason: input.changeReason?.trim() || 'Penugasan cabang awal saat pembuatan akun'
-    }, { transaction });
+    await dataRepository.createUserUserBranchAccessHistoryCreate(user, actor, branches, input, transaction);
     return users.findById(user.id, { transaction });
   });
 }
@@ -46,7 +41,7 @@ export async function registerCustomer(input) {
     throw new AppError(503, 'CUSTOMER_ROLE_UNAVAILABLE', 'Customer account registration is unavailable');
   }
   const passwordHash = await bcrypt.hash(input.password, 12);
-  return sequelize.transaction(async (transaction) => {
+  return transactions.run(async (transaction) => {
     const branchIds = await defaultBranchAssignment(transaction);
     const branches = await validateBranchAssignments(branchIds, transaction);
     const user = await users.create(userCreateMapper({
@@ -55,15 +50,7 @@ export async function registerCustomer(input) {
       active: true
     }, passwordHash, role), { transaction });
     await user.setBranches(branches, { transaction });
-    await Customer.create({
-      userId: user.id,
-      name: input.name,
-      email: input.email,
-      phone: input.phone ?? null,
-      address: input.address ?? null,
-      salesmanId: null,
-      active: true
-    }, { transaction });
+    await dataRepository.registerCustomerCustomerCreate(user, input, transaction);
     return users.findById(user.id, { transaction });
   });
 }
@@ -94,10 +81,10 @@ export async function updateUser(id, input, actor = null) {
     values.role = role.code;
     values.roleId = role.id;
   }
-  return sequelize.transaction(async (transaction) => {
+  return transactions.run(async (transaction) => {
     const current = await users.findById(id, { transaction });
     if (!current) throw new AppError(404, 'USER_NOT_FOUND', 'User not found');
-    await current.update(values, { transaction });
+    await records.update(current, values, { transaction });
     if (branchIds !== undefined) {
       const branches = await validateBranchAssignments(branchIds, transaction);
       const previousIds = (current.branches ?? []).map((branch) => branch.id).sort();
@@ -106,14 +93,7 @@ export async function updateUser(id, input, actor = null) {
         if ((changeReason?.trim().length ?? 0) < 5) {
           throw new AppError(400, 'BRANCH_ACCESS_REASON_REQUIRED', 'Alasan perubahan penugasan cabang wajib diisi minimal 5 karakter');
         }
-        await UserBranchAccessHistory.create({
-          targetUserId: current.id,
-          actorUserId: actor?.id ?? null,
-          action: 'updated',
-          previousBranchIds: previousIds,
-          newBranchIds: nextIds,
-          changeReason: changeReason.trim()
-        }, { transaction });
+        await dataRepository.updateUserUserBranchAccessHistoryCreate2(current, actor, previousIds, nextIds, changeReason, transaction);
       }
       await current.setBranches(branches, { transaction });
     }
@@ -124,11 +104,7 @@ export async function updateUser(id, input, actor = null) {
 export async function listBranchAccessHistory(userId) {
   const user = await users.findById(userId);
   if (!user) throw new AppError(404, 'USER_NOT_FOUND', 'User not found');
-  return UserBranchAccessHistory.findAll({
-    where: { targetUserId: userId },
-    order: [['createdAt', 'DESC']],
-    limit: 200
-  });
+  return dataRepository.listBranchAccessHistoryUserBranchAccessHistoryFindAll(userId);
 }
 
 export async function deactivateUser(id, actor = null) {

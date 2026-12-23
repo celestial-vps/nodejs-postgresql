@@ -1,11 +1,11 @@
-import { createHash, randomUUID } from 'node:crypto';
-import { UniqueConstraintError } from 'sequelize';
-import { sequelize } from '../config/database.js';
-import { Sale, SaleExchange } from '../config/models.js';
+import { createHash } from 'node:crypto';
 import { AppError } from '../utils/errors.js';
 import { fromCents, toCents } from '../utils/money.js';
 import { createSale } from './sale-service.js';
 import { createSalesReturnService } from './sales-return-service.js';
+import { TransactionManager } from '../repositories/transaction-manager.js';
+import { SalesExchangeDataRepository } from '../repositories/sales-exchange-data-repository.js';
+const dataRepository = new SalesExchangeDataRepository();
 
 const returns = createSalesReturnService();
 const canonicalize = (value) => Array.isArray(value)
@@ -18,18 +18,16 @@ const fingerprint = (sourceSaleId, input) => createHash('sha256')
   .digest('hex');
 
 export function createSalesExchangeService({
-  db = sequelize,
-  saleModel = Sale,
-  exchangeModel = SaleExchange,
+  db,
+  saleModel = SalesExchangeDataRepository.models.Sale,
+  exchangeModel = SalesExchangeDataRepository.models.SaleExchange,
   returnService = returns,
   saleCreator = createSale
 } = {}) {
+  const transactionManager = new TransactionManager(db);
   async function mapExchange(exchange, transaction) {
     const row = exchange.get ? exchange.get({ plain: true }) : exchange;
-    const replacement = await saleModel.findByPk(row.replacementSaleId, {
-      attributes: ['id', 'status', 'total'],
-      transaction
-    });
+    const replacement = await dataRepository.mapExchangeSaleFindByPk(saleModel, row, transaction);
     return {
       id: row.id,
       sourceSaleId: row.sourceSaleId,
@@ -46,7 +44,7 @@ export function createSalesExchangeService({
   return {
     async create({ sourceSaleId, input, actorId, idempotencyKey }) {
       const requestHash = fingerprint(sourceSaleId, input);
-      const existing = await exchangeModel.findOne({ where: { idempotencyKey } });
+      const existing = await dataRepository.createSaleExchangeFindOne(exchangeModel, idempotencyKey);
       if (existing) {
         if (existing.requestHash !== requestHash) {
           throw new AppError(409, 'IDEMPOTENCY_CONFLICT', 'Kunci idempotensi sudah digunakan untuk pertukaran lain');
@@ -55,12 +53,8 @@ export function createSalesExchangeService({
       }
 
       try {
-        return await db.transaction(async (transaction) => {
-          const retry = await exchangeModel.findOne({
-            where: { idempotencyKey },
-            transaction,
-            lock: transaction.LOCK.UPDATE
-          });
+        return await transactionManager.run(async (transaction) => {
+          const retry = await dataRepository.createSaleExchangeFindOne3(exchangeModel, idempotencyKey, transaction);
           if (retry) {
             if (retry.requestHash !== requestHash) {
               throw new AppError(409, 'IDEMPOTENCY_CONFLICT', 'Kunci idempotensi sudah digunakan untuk pertukaran lain');
@@ -68,10 +62,7 @@ export function createSalesExchangeService({
             return mapExchange(retry, transaction);
           }
 
-          const sourceSale = await saleModel.findByPk(sourceSaleId, {
-            transaction,
-            lock: { level: transaction.LOCK.UPDATE, of: saleModel }
-          });
+          const sourceSale = await dataRepository.createSaleFindByPk(saleModel, sourceSaleId, transaction);
           if (!sourceSale || sourceSale.status !== 'done') {
             throw new AppError(404, 'SALE_NOT_EXCHANGEABLE', 'Transaksi selesai tidak ditemukan');
           }
@@ -105,22 +96,12 @@ export function createSalesExchangeService({
             transaction
           });
 
-          const exchange = await exchangeModel.create({
-            id: randomUUID(),
-            sourceSaleId,
-            saleReturnId: saleReturn.id,
-            replacementSaleId: replacementSale.id,
-            idempotencyKey,
-            requestHash,
-            refundAmount: fromCents(refundCents),
-            storeCreditUsed: replacementSale.storeCreditAmount ?? '0.00',
-            createdBy: actorId
-          }, { transaction });
+          const exchange = await dataRepository.createSaleExchangeCreate(exchangeModel, sourceSaleId, saleReturn, replacementSale, idempotencyKey, requestHash, refundCents, actorId, transaction);
           return mapExchange(exchange, transaction);
         });
       } catch (error) {
-        if (error instanceof UniqueConstraintError) {
-          const duplicate = await exchangeModel.findOne({ where: { idempotencyKey } });
+        if (dataRepository.createCondition(error)) {
+          const duplicate = await dataRepository.createSaleExchangeFindOne2(exchangeModel, idempotencyKey);
           if (duplicate) {
             if (duplicate.requestHash !== requestHash) {
               throw new AppError(409, 'IDEMPOTENCY_CONFLICT', 'Kunci idempotensi sudah digunakan untuk pertukaran lain');

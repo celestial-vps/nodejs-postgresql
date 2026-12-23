@@ -2,8 +2,9 @@ import { randomUUID } from 'node:crypto';
 import { SupportTicketRepository } from '../repositories/support-ticket-repository.js';
 import { getLinkableSupportArticle } from './support-knowledge-service.js';
 import { AppError } from '../utils/errors.js';
-import { User, UserNotification } from '../config/models.js';
 import { logger } from '../config/logger.js';
+import { SupportTicketDataRepository } from '../repositories/support-ticket-data-repository.js';
+const dataRepository = new SupportTicketDataRepository();
 
 const repository = new SupportTicketRepository();
 let publishTicketMessage = () => {};
@@ -22,7 +23,7 @@ async function notifyUsers(userIds, { ticketId, title, body }) {
   if (!recipients.length) return;
   try {
     const notifications = await Promise.all(recipients.map(async (userId) => {
-      const notification = await UserNotification.create({ userId, category: 'support', title, body, data: { ticketId } });
+      const notification = await dataRepository.notifyUsersUserNotificationCreate(userId, title, body, ticketId);
       publishTicketEvent({ userId, event: 'notification:created', data: notification.toJSON() });
       return notification;
     }));
@@ -51,7 +52,7 @@ export function createSupportTicketService(ticketRepository = repository, knowle
         messageId: randomUUID(),
         articleId: articleId || null
       });
-      const admins = ticketRepository === repository ? await User.findAll({ where: { role: 'admin', active: true }, attributes: ['id'] }) : [];
+      const admins = ticketRepository === repository ? await dataRepository.createSupportTicketUserFindAll() : [];
       await notify(admins.map(({ id }) => id), { ticketId: ticket.id, title: 'Tiket dukungan baru', body: `${user.name} membuat tiket: ${subject.trim()}` });
       return ticket;
     },
@@ -94,7 +95,7 @@ export function createSupportTicketService(ticketRepository = repository, knowle
         ? [result.ticket.requesterId]
         : result.ticket.assignedTo
           ? [result.ticket.assignedTo]
-          : (await User.findAll({ where: { role: 'admin', active: true }, attributes: ['id'] })).map(({ id }) => id);
+          : (await dataRepository.addSupportTicketMessageUserFindAll()).map(({ id }) => id);
       const messagePreview = message.trim() || `Mengirim lampiran: ${attachment?.name ?? 'file'}`;
       await notify(recipients, { ticketId, title: 'Pesan tiket dukungan', body: `${user.name}: ${messagePreview.slice(0, 400)}` });
       return result.message;
@@ -111,7 +112,7 @@ export function createSupportTicketService(ticketRepository = repository, knowle
 
     async assignSupportTicket(ticketId, assignedTo, actorId) {
       if (assignedTo) {
-        const agent = await User.findOne({ where: { id: assignedTo, active: true, role: ['admin', 'support'] } });
+        const agent = await dataRepository.assignSupportTicketUserFindOne(assignedTo);
         if (!agent) throw new AppError(404, 'SUPPORT_AGENT_NOT_FOUND', 'Admin atau petugas dukungan tidak ditemukan');
       }
       const ticket = await ticketRepository.assign(ticketId, assignedTo, actorId);
@@ -143,7 +144,7 @@ export function createSupportTicketService(ticketRepository = repository, knowle
 
     async startContactConversation(user, contactId) {
       if (user.role !== 'admin') throw new AppError(403, 'FORBIDDEN', 'Hanya admin yang dapat memulai percakapan');
-      const contact = await User.findOne({ where: { id: contactId, active: true, role: ['customer', 'salesman'] }, attributes: ['id', 'name', 'phone', 'role'] });
+      const contact = await dataRepository.startContactConversationUserFindOne(contactId);
       if (!contact) throw new AppError(404, 'CHAT_CONTACT_NOT_FOUND', 'Kontak tidak ditemukan');
       const ticket = await ticketRepository.createContactConversation({
         id: randomUUID(), requesterId: contact.id, authorId: user.id,
@@ -181,7 +182,7 @@ export function createSupportTicketService(ticketRepository = repository, knowle
         await ticketRepository.recordSlaEvent(ticket.id);
         const recipients = ticket.assignedTo
           ? [ticket.assignedTo]
-          : (await User.findAll({ where: { role: 'admin', active: true }, attributes: ['id'] })).map(({ id }) => id);
+          : (await dataRepository.processOverdueSupportTicketsUserFindAll()).map(({ id }) => id);
         await notify(recipients, { ticketId: ticket.id, title: 'Tiket melewati target respons', body: ticket.subject });
         publishTicketEvent({ ticketId: ticket.id, event: 'support-ticket:sla-overdue', data: { ticketId: ticket.id } });
       }

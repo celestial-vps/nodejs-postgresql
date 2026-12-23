@@ -1,11 +1,12 @@
 import { Router } from 'express';
 import { authenticate, authorize } from '../middleware/auth.js';
-import { validate } from '../middleware/validate.js';
+import { validate, validateQuery } from '../middleware/validate.js';
 import { customerEngagementSchemas as schemas } from '../dto/customer-engagement-schemas.js';
 import {
   addCompatibility, addWishlist, cancelStockSubscription, listMySurveys,
   listStockSubscriptions, listWishlist, recommendations, removeWishlist,
-  subscribeToStock, submitSurvey, createWishlistShare, getSharedWishlist, revokeWishlistShare
+  subscribeToStock, submitSurvey, createWishlistShare, getSharedWishlist, revokeWishlistShare,
+  listCompatibilities, removeCompatibility
 } from '../controllers/customer-engagement-controller.js';
 
 const router = Router();
@@ -22,6 +23,8 @@ router.delete('/stock-subscriptions/:productId', authorize('customer'), validate
 router.get('/products/:productId/recommendations', authorize('customer'), validate(schemas.productParams, 'params'), recommendations);
 router.post('/surveys', authorize('customer'), validate(schemas.surveyCreate), submitSurvey);
 router.get('/surveys', authorize('customer'), listMySurveys);
+router.get('/compatibilities', authorize('admin'), validateQuery(schemas.compatibilityList), listCompatibilities);
 router.post('/compatibilities', authorize('admin'), validate(schemas.compatibilityCreate), addCompatibility);
+router.delete('/compatibilities/:id', authorize('admin'), validate(schemas.compatibilityId, 'params'), removeCompatibility);
 
 export default router;

@@ -15,3 +15,5 @@ export const recommendations = asyncHandler(async (req, res) => res.json(success
 export const addCompatibility = asyncHandler(async (req, res) => res.status(201).json(successResponse(await customerEngagementService.addCompatibility(req.user.id, req.body))));
 export const listMySurveys = asyncHandler(async (req, res) => res.json(successResponse(await customerEngagementService.listMySurveys(req.user.id))));
 export const submitSurvey = asyncHandler(async (req, res) => res.status(201).json(successResponse(await customerEngagementService.submitSurvey(req.user.id, req.body))));
+export const listCompatibilities = asyncHandler(async (req, res) => res.json(successResponse(await customerEngagementService.listCompatibilities(req.validatedQuery.productId))));
+export const removeCompatibility = asyncHandler(async (req, res) => res.json(successResponse(await customerEngagementService.removeCompatibility(req.params.id))));

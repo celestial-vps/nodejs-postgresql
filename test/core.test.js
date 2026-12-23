@@ -30,7 +30,7 @@ const { redis } = await import('../src/config/redis.js');
 const { UserRepository } = await import('../src/repositories/user-repository.js');
 const { MfaRecoveryCodeRepository } = await import('../src/repositories/mfa-recovery-code-repository.js');
 const { UserRoleRepository } = await import('../src/repositories/user-role-repository.js');
-const { StoreBranch, User } = await import('../src/config/models.js');
+const { StoreBranch, User, InventoryApproval, InventoryLot, InventoryStocktake } = await import('../src/config/models.js');
 const { sequelize } = await import('../src/config/database.js');
 const { BranchRepository } = await import('../src/repositories/branch-repository.js');
 const { config } = await import('../src/config/env.js');
@@ -667,22 +667,14 @@ test('historical inventory report is paginated, warehouse-scoped, and includes t
   assert.match(queryText, /isDeadStock/);
 });
 
-test('inventory operations metrics return bounded monitoring counters', async () => {
-  let queryText;
+test('inventory operations metrics return bounded monitoring counters', async (t) => {
+  const approvals = t.mock.method(InventoryApproval, 'count', async () => 2);
+  t.mock.method(InventoryStocktake, 'count', async () => 1);
+  let lotCounts = 0;
+  t.mock.method(InventoryLot, 'count', async () => (lotCounts++ === 0 ? 3 : 4));
+  t.mock.method(InventoryBalance, 'findOne', async () => ({ inventoryValue: '1250.50' }));
   const service = createInventoryService({
-    db: {
-      async query(sql) {
-        queryText = sql;
-        return [{
-          pendingApprovals: 2,
-          draftStocktakes: 1,
-          expiredLots: 3,
-          expiringLots: 4,
-          inventoryValue: '1250.50',
-          measuredAt: '2026-02-28T00:00:00.000Z'
-        }];
-      }
-    }
+    db: { async query(sql) { throw new Error(`Unexpected query: ${sql}`); } }
   });
 
   const metrics = await service.getOperationsMetrics();
@@ -690,9 +682,9 @@ test('inventory operations metrics return bounded monitoring counters', async ()
   assert.equal(metrics.pendingApprovals, 2);
   assert.equal(metrics.draftStocktakes, 1);
   assert.equal(metrics.expiredLots, 3);
+  assert.equal(metrics.expiringLots, 4);
   assert.equal(metrics.inventoryValue, '1250.50');
-  assert.match(queryText, /inventory_approvals/);
-  assert.match(queryText, /inventory_lots/);
+  assert.deepEqual(approvals.mock.calls[0].arguments[0].where, { status: 'pending' });
 });
 
 test('warehouse reorder settings require target quantity at or above the reorder point', () => {

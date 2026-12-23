@@ -1,5 +1,7 @@
 import { randomUUID } from 'node:crypto';
-import { sequelize } from '../config/database.js';
+import { PosProductivityRepository } from '../repositories/pos-productivity-repository.js';
+
+const repository = new PosProductivityRepository();
 
 export const posProductivityAudit = (request, response, next) => {
   response.on('finish', () => {
@@ -8,14 +10,9 @@ export const posProductivityAudit = (request, response, next) => {
     const action = request.method === 'GET'
       ? (endpoint.endsWith('.csv') || endpoint.includes('/export') ? 'export' : 'read')
       : 'write';
-    sequelize.query(`
-      INSERT INTO pos_productivity_audit_events(id, actor_id, action, endpoint, status_code, ip_address)
-      VALUES(:id, :actorId, :action, :endpoint, :statusCode, :ipAddress::inet)`,
-    {
-      replacements: {
-        id: randomUUID(), actorId: request.user.id, action, endpoint,
-        statusCode: response.statusCode, ipAddress: request.ip || null
-      }
+    repository.recordAuditEvent({
+      id: randomUUID(), actorId: request.user.id, action, endpoint,
+      statusCode: response.statusCode, ipAddress: request.ip || null
     }).catch(() => {});
   });
   next();

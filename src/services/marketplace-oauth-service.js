@@ -1,9 +1,8 @@
 import { createHash, createHmac, randomBytes, randomUUID } from 'node:crypto';
-import { QueryTypes } from 'sequelize';
-import { sequelize } from '../config/database.js';
 import { config } from '../config/env.js';
 import { AppError } from '../utils/errors.js';
 import { decryptMarketplaceToken, encryptMarketplaceToken } from './marketplace-oauth-crypto.js';
+import { MarketplaceOauthRepository } from '../repositories/marketplace-oauth-repository.js';
 
 const supported = new Set(['tokopedia', 'shopee', 'tiktok_shop', 'lazada']);
 const hash = (value) => createHash('sha256').update(value).digest('hex');
@@ -140,7 +139,8 @@ async function refreshTokens(channel, app, credentials) {
   return { accessToken: response.data.access_token, refreshToken: response.data.refresh_token, expiresIn: Number(response.data.access_token_expire_in), refreshExpiresIn: Number(response.data.refresh_token_expire_in), storeId: credentials.storeId ?? '', scopes: response.data.granted_scopes ?? [] };
 }
 
-export function createMarketplaceOAuthService({ db = sequelize } = {}) {
+export function createMarketplaceOAuthService({ db } = {}) {
+  const sqlRepository = new MarketplaceOauthRepository(db);
   return {
     async begin({ channel, storeKey = 'default', userId }) {
       if (!supported.has(channel)) throw new AppError(400, 'MARKETPLACE_CHANNEL_UNSUPPORTED', 'OAuth tersedia untuk Tokopedia/TikTok Shop, Shopee, dan Lazada');
@@ -151,58 +151,36 @@ export function createMarketplaceOAuthService({ db = sequelize } = {}) {
       const app = appFor(channel);
       const state = randomBytes(32).toString('base64url');
       const url = authorizationUrl(channel, app, state);
-      await db.query('DELETE FROM marketplace_oauth_states WHERE expires_at < now()', { type: QueryTypes.DELETE });
-      await db.query(`INSERT INTO marketplace_oauth_states(state_hash,channel,store_key,created_by,expires_at)
-        VALUES(:stateHash,:channel,:storeKey,:userId,now()+interval '10 minutes')`, {
-        replacements: { stateHash: hash(state), channel, storeKey, userId }
-      });
+      await sqlRepository.beginDeleteMarketplaceOauthStates();
+      await sqlRepository.beginInsertMarketplaceOauthStates({ stateHash: hash(state), channel, storeKey, userId });
       return { authorizationUrl: url, expiresInSeconds: 600 };
     },
     async complete({ channel, state, query }) {
       if (!supported.has(channel) || !state || state.length > 200) throw new AppError(400, 'MARKETPLACE_OAUTH_STATE_INVALID', 'State OAuth tidak valid');
-      const [pending] = await db.query(`DELETE FROM marketplace_oauth_states WHERE state_hash=:stateHash AND channel=:channel AND expires_at>now()
-        RETURNING store_key AS "storeKey",created_by AS "createdBy"`, {
-        replacements: { stateHash: hash(state), channel }, type: QueryTypes.SELECT
-      });
+      const [pending] = await sqlRepository.completeDeleteMarketplaceOauthStates({ stateHash: hash(state), channel });
       if (!pending) throw new AppError(400, 'MARKETPLACE_OAUTH_STATE_EXPIRED', 'State OAuth tidak ditemukan atau sudah kedaluwarsa');
       if (query.error || query.error_description) throw new AppError(400, 'MARKETPLACE_AUTH_DENIED', String(query.error_description ?? query.error).slice(0, 300));
       const tokens = await exchangeToken(channel, appFor(channel), query);
       const now = Date.now();
       const expiresAt = tokens.expiresIn > 0 ? new Date(now + tokens.expiresIn * 1000) : null;
       const refreshExpiresAt = tokens.refreshExpiresIn > 0 ? new Date(now + tokens.refreshExpiresIn * 1000) : null;
-      await db.query(`INSERT INTO marketplace_provider_connections(id,channel,store_key,provider,external_store_id,access_token_ciphertext,
-        refresh_token_ciphertext,access_token_expires_at,refresh_token_expires_at,granted_scopes,status,connected_by)
-        VALUES(:id,:channel,:storeKey,:provider,:storeId,:accessToken,:refreshToken,:expiresAt,:refreshExpiresAt,:scopes,'active',:connectedBy)
-        ON CONFLICT(channel,store_key) DO UPDATE SET provider=EXCLUDED.provider,external_store_id=EXCLUDED.external_store_id,
-          access_token_ciphertext=EXCLUDED.access_token_ciphertext,refresh_token_ciphertext=EXCLUDED.refresh_token_ciphertext,
-          access_token_expires_at=EXCLUDED.access_token_expires_at,refresh_token_expires_at=EXCLUDED.refresh_token_expires_at,
-          granted_scopes=EXCLUDED.granted_scopes,status='active',last_error=NULL,connected_by=EXCLUDED.connected_by,connected_at=now(),updated_at=now()`, {
-        replacements: { id: randomUUID(), channel, storeKey: pending.storeKey, provider: channel, storeId: tokens.storeId || query.shop_id || null,
+      await sqlRepository.completeInsertMarketplaceProviderConnections({ id: randomUUID(), channel, storeKey: pending.storeKey, provider: channel, storeId: tokens.storeId || query.shop_id || null,
           accessToken: encryptMarketplaceToken(tokens.accessToken), refreshToken: encryptMarketplaceToken(tokens.refreshToken),
-          expiresAt, refreshExpiresAt, scopes: tokens.scopes, connectedBy: pending.createdBy }
-      });
+          expiresAt, refreshExpiresAt, scopes: tokens.scopes, connectedBy: pending.createdBy });
       return { channel, storeKey: pending.storeKey, storeId: tokens.storeId || query.shop_id || null, status: 'active', expiresAt };
     },
     async list() {
-      return db.query(`SELECT channel,store_key AS "storeKey",provider,external_store_id AS "storeId",granted_scopes AS scopes,
-        status,access_token_expires_at AS "accessTokenExpiresAt",refresh_token_expires_at AS "refreshTokenExpiresAt",
-        last_error AS "lastError",connected_at AS "connectedAt",updated_at AS "updatedAt"
-        FROM marketplace_provider_connections ORDER BY channel,store_key`, { type: QueryTypes.SELECT });
+      return sqlRepository.list();
     },
     async disconnect({ channel, storeKey = 'default' }) {
       if (!supported.has(channel)) throw new AppError(400, 'MARKETPLACE_CHANNEL_UNSUPPORTED', 'Kanal marketplace tidak didukung');
       if (!storeKey || storeKey.length > 120) throw new AppError(400, 'MARKETPLACE_STORE_KEY_INVALID', 'Identitas toko tidak valid');
-      const [, meta] = await db.query(`UPDATE marketplace_provider_connections SET status='revoked',access_token_ciphertext='',refresh_token_ciphertext=NULL,updated_at=now()
-        WHERE channel=:channel AND store_key=:storeKey`, { replacements: { channel, storeKey } });
-      if (!meta?.rowCount) throw new AppError(404, 'MARKETPLACE_CONNECTION_NOT_FOUND', 'Koneksi toko tidak ditemukan');
+      const [revoked] = await sqlRepository.disconnect({ channel, storeKey });
+      if (!revoked) throw new AppError(404, 'MARKETPLACE_CONNECTION_NOT_FOUND', 'Koneksi toko tidak ditemukan');
       return { channel, storeKey, status: 'revoked' };
     },
     async getCredentials({ channel, storeKey = 'default' }) {
-      const [row] = await db.query(`SELECT external_store_id AS "storeId",access_token_ciphertext AS "accessTokenCiphertext",
-        refresh_token_ciphertext AS "refreshTokenCiphertext",access_token_expires_at AS "accessTokenExpiresAt",status
-        FROM marketplace_provider_connections WHERE channel=:channel AND store_key=:storeKey`, {
-        replacements: { channel, storeKey }, type: QueryTypes.SELECT
-      });
+      const [row] = await sqlRepository.getCredentialsMarketplaceProviderConnections({ channel, storeKey });
       if (!row || row.status !== 'active') throw new AppError(409, 'MARKETPLACE_NOT_CONNECTED', `Toko ${channel}/${storeKey} belum terhubung`);
       if (row.accessTokenExpiresAt && new Date(row.accessTokenExpiresAt).getTime() <= Date.now()) {
         const app = appFor(channel);
@@ -212,12 +190,8 @@ export function createMarketplaceOAuthService({ db = sequelize } = {}) {
         });
         const expiresAt = tokens.expiresIn > 0 ? new Date(Date.now() + tokens.expiresIn * 1000) : null;
         const refreshExpiresAt = tokens.refreshExpiresIn > 0 ? new Date(Date.now() + tokens.refreshExpiresIn * 1000) : null;
-        await db.query(`UPDATE marketplace_provider_connections SET external_store_id=:storeId,access_token_ciphertext=:accessToken,
-          refresh_token_ciphertext=:refreshToken,access_token_expires_at=:expiresAt,refresh_token_expires_at=:refreshExpiresAt,
-          granted_scopes=:scopes,status='active',last_error=NULL,updated_at=now() WHERE channel=:channel AND store_key=:storeKey`, {
-          replacements: { channel, storeKey, storeId: tokens.storeId || row.storeId,
-            accessToken: encryptMarketplaceToken(tokens.accessToken), refreshToken: encryptMarketplaceToken(tokens.refreshToken), expiresAt, refreshExpiresAt, scopes: tokens.scopes }
-        });
+        await sqlRepository.getCredentialsUpdateMarketplaceProviderConnections({ channel, storeKey, storeId: tokens.storeId || row.storeId,
+            accessToken: encryptMarketplaceToken(tokens.accessToken), refreshToken: encryptMarketplaceToken(tokens.refreshToken), expiresAt, refreshExpiresAt, scopes: tokens.scopes });
         return { storeId: tokens.storeId || row.storeId, accessToken: tokens.accessToken, refreshToken: tokens.refreshToken };
       }
       return { storeId: row.storeId, accessToken: decryptMarketplaceToken(row.accessTokenCiphertext), refreshToken: row.refreshTokenCiphertext ? decryptMarketplaceToken(row.refreshTokenCiphertext) : null };

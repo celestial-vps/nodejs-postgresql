@@ -4,6 +4,7 @@ import { accountingCloseChecklistService } from '../services/accounting-close-ch
 import { bankReconciliationService } from '../services/bank-reconciliation-service.js';
 import { asyncHandler } from '../utils/async-handler.js';
 import { successResponse } from '../utils/api-response.js';
+import { payablesAgingService } from '../services/payables-aging-service.js';
 
 export const dashboard = asyncHandler(async (request, response) => {
   response.json(successResponse(await accountingService.dashboard(request.validatedQuery)));
@@ -90,6 +91,11 @@ export const createJournalDraft = asyncHandler(async (request, response) => {
   ));
 });
 
+export const reverseJournal = asyncHandler(async (request, response) => {
+  response.status(201).json(successResponse(
+    await accountingService.reverseJournal(request.params.id, request.body, request.user.id, request.branchIds)
+  ));
+});
 export const postJournalDraft = asyncHandler(async (request, response) => {
   response.json(successResponse(
     await accountingService.postJournalDraft(request.params.id, request.user.id, request.branchIds)
@@ -141,6 +147,9 @@ export const listOpenItems = asyncHandler(async (request, response) => {
   response.json(successResponse(await accountingService.listOpenItems(request.params.kind)));
 });
 
+export const getPayablesAging = asyncHandler(async (request, response) => {
+  response.json(successResponse(await payablesAgingService.report(request.validatedQuery)));
+});
 export const getReceivablesAging = asyncHandler(async (request, response) => {
   response.json(successResponse(await accountingService.receivablesAging(request.validatedQuery.asOf)));
 });
@@ -157,6 +166,14 @@ export const createReceivable = asyncHandler(async (request, response) => {
   ));
 });
 
+export const listTaxWithholdings = asyncHandler(async (request, response) => {
+  response.json(successResponse(await accountingService.listTaxWithholdings(request.validatedQuery)));
+});
+export const setWithholdingCertificate = asyncHandler(async (request, response) => {
+  response.json(successResponse(
+    await accountingService.setWithholdingCertificate(request.params.id, request.body.certificateNumber)
+  ));
+});
 export const settleOpenItem = asyncHandler(async (request, response) => {
   response.status(201).json(successResponse(
     await accountingService.settleOpenItem(request.params.id, request.body, request.user.id)

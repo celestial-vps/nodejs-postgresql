@@ -1,12 +1,9 @@
-import { Op } from 'sequelize';
-import {
-  Customer,
-  LoyaltyPointLot,
-  LoyaltyPointRedemptionAllocation,
-  LoyaltyTransaction
-} from '../config/models.js';
 import { AppError } from '../utils/errors.js';
 import { getPosBusinessPolicy } from './pos-business-policy.js';
+import { TransactionManager } from '../repositories/transaction-manager.js';
+import { LoyaltyPointsDataRepository } from '../repositories/loyalty-points-data-repository.js';
+import { records } from '../repositories/record-repository.js';
+const dataRepository = new LoyaltyPointsDataRepository();
 
 function addMonths(date, months) {
   const result = new Date(date);
@@ -19,11 +16,11 @@ function addMonths(date, months) {
 }
 
 export function createLoyaltyPointsService({
-  customerModel = Customer,
-  loyaltyTransactionModel = LoyaltyTransaction,
-  lotModel = LoyaltyPointLot,
-  allocationModel = LoyaltyPointRedemptionAllocation,
-  database = Customer.sequelize,
+  customerModel = LoyaltyPointsDataRepository.models.Customer,
+  loyaltyTransactionModel = LoyaltyPointsDataRepository.models.LoyaltyTransaction,
+  lotModel = LoyaltyPointsDataRepository.models.LoyaltyPointLot,
+  allocationModel = LoyaltyPointsDataRepository.models.LoyaltyPointRedemptionAllocation,
+  database,
   policyProvider = getPosBusinessPolicy,
   clock = () => new Date()
 } = {}) {
@@ -35,49 +32,26 @@ export function createLoyaltyPointsService({
   }
 
   async function ensureLegacyLot(customer, transaction) {
-    const existing = await lotModel.findOne({
-      where: { customerId: customer.id },
-      transaction,
-      lock: transaction.LOCK.UPDATE
-    });
+    const existing = await dataRepository.ensureLegacyLotLoyaltyPointLotFindOne(lotModel, customer, transaction);
     if (!existing && Number(customer.loyaltyPoints) > 0) {
-      await lotModel.create({
-        customerId: customer.id,
-        earnedPoints: Number(customer.loyaltyPoints),
-        remainingPoints: Number(customer.loyaltyPoints),
-        expiresAt: null
-      }, { transaction });
+      await dataRepository.ensureLegacyLotLoyaltyPointLotCreate(lotModel, customer, transaction);
     }
   }
 
   async function expireCustomer(customer, transaction, now = clock()) {
     await ensureLegacyLot(customer, transaction);
-    const expiredLots = await lotModel.findAll({
-      where: {
-        customerId: customer.id,
-        remainingPoints: { [Op.gt]: 0 },
-        expiresAt: { [Op.lte]: now }
-      },
-      order: [['expiresAt', 'ASC'], ['createdAt', 'ASC']],
-      transaction,
-      lock: transaction.LOCK.UPDATE
-    });
+    const expiredLots = await dataRepository.expireCustomerLoyaltyPointLotFindAll(lotModel, customer, now, transaction);
     const expiredPoints = expiredLots.reduce((total, lot) => total + Number(lot.remainingPoints), 0);
     if (!expiredPoints) return 0;
 
     for (const lot of expiredLots) {
       const points = Number(lot.remainingPoints);
-      await lot.update({ remainingPoints: 0 }, { transaction });
-      await loyaltyTransactionModel.create({
-        customerId: customer.id,
-        points: -points,
-        transactionType: 'expire',
-        description: `Expired ${points} loyalty points from lot ${lot.id}`
-      }, { transaction });
+      await records.update(lot, { remainingPoints: 0 }, { transaction });
+      await dataRepository.expireCustomerLoyaltyTransactionCreate(loyaltyTransactionModel, customer, points, lot, transaction);
     }
     const updatedBalance = Math.max(0, Number(customer.loyaltyPoints) - expiredPoints);
     const policy = await policyProvider(transaction);
-    await customer.update({
+    await records.update(customer, {
       loyaltyPoints: updatedBalance,
       membershipTier: tierFor(updatedBalance, policy)
     }, { transaction });
@@ -88,22 +62,11 @@ export function createLoyaltyPointsService({
     expireCustomer,
 
     async expirePoints() {
-      const dueLots = await lotModel.findAll({
-        attributes: ['customerId'],
-        where: {
-          remainingPoints: { [Op.gt]: 0 },
-          expiresAt: { [Op.lte]: clock() }
-        },
-        group: ['customerId'],
-        raw: true
-      });
+      const dueLots = await dataRepository.expirePointsLoyaltyPointLotFindAll(lotModel, clock);
       let expiredPoints = 0;
       for (const row of dueLots) {
-        const expired = await database.transaction(async (transaction) => {
-          const customer = await customerModel.findByPk(row.customerId, {
-            transaction,
-            lock: transaction.LOCK.UPDATE
-          });
+        const expired = await new TransactionManager(database).run(async (transaction) => {
+          const customer = await dataRepository.expirePointsCustomerFindByPk(customerModel, row, transaction);
           if (!customer) return 0;
           return expireCustomer(customer, transaction);
         });
@@ -114,37 +77,22 @@ export function createLoyaltyPointsService({
 
     async redeem({ customer, saleId = null, points, transaction, description }) {
       await expireCustomer(customer, transaction);
-      const lots = await lotModel.findAll({
-        where: { customerId: customer.id, remainingPoints: { [Op.gt]: 0 } },
-        order: [['expiresAt', 'ASC'], ['createdAt', 'ASC']],
-        transaction,
-        lock: transaction.LOCK.UPDATE
-      });
+      const lots = await dataRepository.redeemLoyaltyPointLotFindAll(lotModel, customer, transaction);
       const available = lots.reduce((total, lot) => total + Number(lot.remainingPoints), 0);
       if (available < points) {
         throw new AppError(409, 'INSUFFICIENT_LOYALTY_POINTS', 'Customer does not have enough unexpired loyalty points');
       }
 
-      const ledgerEntry = await loyaltyTransactionModel.create({
-        customerId: customer.id,
-        saleId,
-        points: -points,
-        transactionType: 'redeem',
-        description: description ?? `Redeemed at POS sale ${saleId}`
-      }, { transaction });
+      const ledgerEntry = await dataRepository.redeemLoyaltyTransactionCreate(loyaltyTransactionModel, customer, saleId, points, description, transaction);
       let remaining = points;
       for (const lot of lots) {
         if (!remaining) break;
         const amount = Math.min(remaining, Number(lot.remainingPoints));
-        await lot.update({ remainingPoints: Number(lot.remainingPoints) - amount }, { transaction });
-        await allocationModel.create({
-          loyaltyTransactionId: ledgerEntry.id,
-          lotId: lot.id,
-          points: amount
-        }, { transaction });
+        await records.update(lot, { remainingPoints: Number(lot.remainingPoints) - amount }, { transaction });
+        await dataRepository.redeemLoyaltyPointRedemptionAllocationCreate(allocationModel, ledgerEntry, lot, amount, transaction);
         remaining -= amount;
       }
-      await customer.update({
+      await records.update(customer, {
         loyaltyPoints: Number(customer.loyaltyPoints) - points
       }, { transaction });
       return ledgerEntry;
@@ -153,86 +101,47 @@ export function createLoyaltyPointsService({
     async earn({ customer, saleId, points, transaction }) {
       await expireCustomer(customer, transaction);
       await ensureLegacyLot(customer, transaction);
-      const ledgerEntry = await loyaltyTransactionModel.create({
-        customerId: customer.id,
-        saleId,
-        points,
-        transactionType: 'earn',
-        description: `Earned from POS sale ${saleId}`
-      }, { transaction });
-      await lotModel.create({
-        customerId: customer.id,
-        sourceTransactionId: ledgerEntry.id,
-        earnedPoints: points,
-        remainingPoints: points,
-        expiresAt: addMonths(clock(), 12)
-      }, { transaction });
+      const ledgerEntry = await dataRepository.earnLoyaltyTransactionCreate(loyaltyTransactionModel, customer, saleId, points, transaction);
+      await dataRepository.earnLoyaltyPointLotCreate(lotModel, customer, ledgerEntry, points, addMonths, clock, transaction);
       const updatedPoints = Number(customer.loyaltyPoints) + points;
-      await customer.update({ loyaltyPoints: updatedPoints }, { transaction });
+      await records.update(customer, { loyaltyPoints: updatedPoints }, { transaction });
       return updatedPoints;
     },
 
     async restoreFailedRedemption({ customer, saleId, points, transaction }) {
       if (!points) return 0;
-      const redemption = await loyaltyTransactionModel.findOne({
-        where: { customerId: customer.id, saleId, transactionType: 'redeem' },
-        transaction,
-        lock: transaction.LOCK.UPDATE
-      });
+      const redemption = await dataRepository.restoreFailedRedemptionLoyaltyTransactionFindOne(loyaltyTransactionModel, customer, saleId, transaction);
       const allocations = redemption
-        ? await allocationModel.findAll({
-            where: { loyaltyTransactionId: redemption.id },
-            transaction
-          })
+        ? await dataRepository.restoreFailedRedemptionLoyaltyPointRedemptionAllocationFindAll(allocationModel, redemption, transaction)
         : [];
       let restored = 0;
       let expired = 0;
       const now = clock();
       for (const allocation of allocations) {
-        const lot = await lotModel.findByPk(allocation.lotId, {
-          transaction,
-          lock: transaction.LOCK.UPDATE
-        });
+        const lot = await dataRepository.restoreFailedRedemptionLoyaltyPointLotFindByPk(lotModel, allocation, transaction);
         const amount = Number(allocation.points);
         if (!lot) continue;
         if (lot.expiresAt && new Date(lot.expiresAt) <= now) {
           expired += amount;
           continue;
         }
-        await lot.update({
+        await records.update(lot, {
           remainingPoints: Number(lot.remainingPoints) + amount
         }, { transaction });
         restored += amount;
       }
       if (!allocations.length) {
         restored = points;
-        await lotModel.create({
-          customerId: customer.id,
-          earnedPoints: restored,
-          remainingPoints: restored,
-          expiresAt: null
-        }, { transaction });
+        await dataRepository.restoreFailedRedemptionLoyaltyPointLotCreate(lotModel, customer, restored, transaction);
       }
       if (restored || expired) {
-        await loyaltyTransactionModel.create({
-          customerId: customer.id,
-          saleId,
-          points,
-          transactionType: 'reverse',
-          description: `Reversed redemption after failed POS sale ${saleId}; ${restored} points restored`
-        }, { transaction });
+        await dataRepository.restoreFailedRedemptionLoyaltyTransactionCreate(loyaltyTransactionModel, customer, saleId, points, restored, transaction);
         if (expired) {
-          await loyaltyTransactionModel.create({
-            customerId: customer.id,
-            saleId,
-            points: -expired,
-            transactionType: 'expire',
-            description: `Expired ${expired} loyalty points after failed POS sale ${saleId}`
-          }, { transaction });
+          await dataRepository.restoreFailedRedemptionLoyaltyTransactionCreate2(loyaltyTransactionModel, customer, saleId, expired, transaction);
         }
         const updatedBalance = Number(customer.loyaltyPoints) + restored;
         const policy = await policyProvider(transaction);
-        await customer.update({
+        await records.update(customer, {
           loyaltyPoints: updatedBalance,
           membershipTier: tierFor(updatedBalance, policy)
         }, { transaction });

@@ -1,26 +1,14 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { Op, QueryTypes, UniqueConstraintError } from 'sequelize';
-import { sequelize } from '../config/database.js';
-import {
-  CashierShift,
-  PosShiftNote,
-  Customer,
-  PaymentSettlementImport,
-  PaymentSettlementRow,
-  PosOfflineSubmission,
-  PosBusinessPolicy,
-  PosPriceRule,
-  PosPromotion,
-  Product,
-  Sale,
-  SaleItem,
-  InventoryWarehouse
-} from '../config/models.js';
 import { requestSchemas } from '../dto/request-schemas.js';
 import { AppError } from '../utils/errors.js';
 import { fromCents, toCents } from '../utils/money.js';
 import { resolveCurrentPriceRules } from './pos-price-rules.js';
 import { createXenditTransactionClient } from './xendit-transaction-client.js';
+import { PosExtendedRepository } from '../repositories/pos-extended-repository.js';
+import { TransactionManager } from '../repositories/transaction-manager.js';
+import { PosExtendedDataRepository } from '../repositories/pos-extended-data-repository.js';
+import { records } from '../repositories/record-repository.js';
+const dataRepository = new PosExtendedDataRepository();
 
 const plain = (value) => value?.get ? value.get({ plain: true }) : value;
 const canonicalize = (value) => {
@@ -90,87 +78,65 @@ function parseSettlementCsv(csv) {
 }
 
 export function createPosExtendedService({
-  db = sequelize,
-  models = {
-    CashierShift, PosShiftNote, Customer, PaymentSettlementImport, PaymentSettlementRow,
-    PosOfflineSubmission, PosBusinessPolicy, PosPriceRule, PosPromotion,
-    Product, Sale, SaleItem, InventoryWarehouse
-  },
+  db,
+  models = PosExtendedDataRepository.modelsDefaults,
   saleCreator,
   xenditTransactionProvider = createXenditTransactionClient()
 } = {}) {
+  const sqlRepository = new PosExtendedRepository(db);
   async function assertWarehouseBranchAccess(warehouseId, branchIds, transaction) {
     if (!Array.isArray(branchIds)) return;
-    const warehouse = await models.InventoryWarehouse.findByPk(warehouseId, { attributes: ['id', 'branchId'], transaction });
+    const warehouse = await dataRepository.assertWarehouseBranchAccessInventoryWarehouseFindByPk(models, warehouseId, transaction);
     if (!warehouse || !branchIds.some((id) => String(id).toLowerCase() === String(warehouse.branchId).toLowerCase())) {
       throw new AppError(404, 'POS_WAREHOUSE_NOT_FOUND', 'Gudang tidak ditemukan');
     }
   }
 
   async function requireOpenShift(shiftId, userId, transaction) {
-    const shift = await models.CashierShift.findOne({
-      where: { id: shiftId, userId, status: 'open' },
-      transaction,
-      lock: transaction.LOCK.UPDATE
-    });
+    const shift = await dataRepository.requireOpenShiftCashierShiftFindOne(models, shiftId, userId, transaction);
     if (!shift) throw new AppError(409, 'CASHIER_SHIFT_CLOSED', 'Cashier shift is closed or belongs to another user');
     return shift;
   }
 
   return {
     async getCurrentShift(userId) {
-      const shift = await models.CashierShift.findOne({
-        where: { userId, status: 'open' },
-        order: [['openedAt', 'DESC']]
-      });
+      const shift = await dataRepository.getCurrentShiftCashierShiftFindOne(models, userId);
       return plain(shift);
     },
 
     async listShiftNotes({ shiftId, userId, requester, branchIds = null }) {
-      const shift = await models.CashierShift.findByPk(shiftId);
+      const shift = await dataRepository.listShiftNotesCashierShiftFindByPk(models, shiftId);
       if (!shift || (requester.role !== 'admin' && shift.userId !== userId)) {
         throw new AppError(404, 'CASHIER_SHIFT_NOT_FOUND', 'Shift kasir tidak ditemukan');
       }
       await assertWarehouseBranchAccess(shift.warehouseId, requester.role === 'admin' ? branchIds : null);
-      return (await models.PosShiftNote.findAll({
-        where: { cashierShiftId: shiftId }, order: [['createdAt', 'ASC']]
-      })).map(plain);
+      return (await dataRepository.listShiftNotesPosShiftNoteFindAll(models, shiftId)).map(plain);
     },
 
     async createShiftNote({ shiftId, userId, requester, note, branchIds = null }) {
-      return db.transaction(async (transaction) => {
-        const shift = await models.CashierShift.findByPk(shiftId, { transaction, lock: transaction.LOCK.UPDATE });
+      return new TransactionManager(db).run(async (transaction) => {
+        const shift = await dataRepository.createShiftNoteCashierShiftFindByPk(models, shiftId, transaction);
         if (!shift || (requester.role !== 'admin' && shift.userId !== userId)) {
           throw new AppError(404, 'CASHIER_SHIFT_NOT_FOUND', 'Shift kasir tidak ditemukan');
         }
         await assertWarehouseBranchAccess(shift.warehouseId, requester.role === 'admin' ? branchIds : null, transaction);
         if (shift.status !== 'open') throw new AppError(409, 'CASHIER_SHIFT_CLOSED', 'Catatan hanya dapat ditambahkan pada shift terbuka');
-        return plain(await models.PosShiftNote.create({
-          id: randomUUID(), cashierShiftId: shiftId, userId, note: note.trim(), createdAt: new Date()
-        }, { transaction }));
+        return plain(await dataRepository.createShiftNotePosShiftNoteCreate(models, shiftId, userId, note, transaction));
       });
     },
 
     async openShift({ userId, warehouseId, openingFloat, openingNote }) {
       try {
-        return await db.transaction(async (transaction) => {
+        return await new TransactionManager(db).run(async (transaction) => {
           if (warehouseId) {
-            const warehouse = await models.InventoryWarehouse.findByPk(warehouseId, { transaction, lock: transaction.LOCK.UPDATE });
+            const warehouse = await dataRepository.openShiftInventoryWarehouseFindByPk(models, warehouseId, transaction);
             if (!warehouse?.active) throw new AppError(400, 'INVALID_WAREHOUSE', 'Warehouse does not exist or is inactive');
           }
-          const shift = await models.CashierShift.create({
-            id: randomUUID(),
-            userId,
-            warehouseId: warehouseId ?? null,
-            openingFloat,
-            openingNote: openingNote || null,
-            openedAt: new Date(),
-            status: 'open'
-          }, { transaction });
+          const shift = await dataRepository.openShiftCashierShiftCreate(models, userId, warehouseId, openingFloat, openingNote, transaction);
           return plain(shift);
         });
       } catch (error) {
-        if (error instanceof UniqueConstraintError) {
+        if (dataRepository.openShiftCondition(error)) {
           throw new AppError(409, 'CASHIER_SHIFT_ALREADY_OPEN', 'This cashier already has an open shift');
         }
         throw error;
@@ -187,41 +153,19 @@ export function createPosExtendedService({
           throw new AppError(400, 'CASH_COUNT_MISMATCH', 'Jumlah pecahan tidak sama dengan total kas yang dihitung');
         }
       }
-      return db.transaction(async (transaction) => {
-        const shift = await models.CashierShift.findByPk(id, { transaction, lock: transaction.LOCK.UPDATE });
+      return new TransactionManager(db).run(async (transaction) => {
+        const shift = await dataRepository.closeShiftCashierShiftFindByPk2(models, id, transaction);
         if (!shift || (requester.role !== 'admin' && shift.userId !== userId)) {
           throw new AppError(404, 'CASHIER_SHIFT_NOT_FOUND', 'Cashier shift not found');
         }
         await assertWarehouseBranchAccess(shift.warehouseId, requester.role === 'admin' ? requester.branchIds : null, transaction);
         if (shift.status !== 'open') throw new AppError(409, 'CASHIER_SHIFT_ALREADY_CLOSED', 'Cashier shift is already closed');
         const [salesTotal, giftCardTotal, storeCreditTotal] = await Promise.all([
-          db.query(`SELECT COALESCE(SUM(CASE
-              WHEN payment_method = 'cash' THEN total
-              WHEN payment_method = 'mixed' THEN (
-                SELECT COALESCE(SUM((tender->>'amount')::numeric), 0)
-                FROM jsonb_array_elements(payment_breakdown) tender
-                WHERE tender->>'method' = 'cash'
-              )
-              ELSE 0 END), 0)::numeric(14,2)::text AS total
-            FROM sales WHERE cashier_shift_id = :shiftId AND status = 'done'`, {
-            replacements: { shiftId: id }, type: QueryTypes.SELECT, transaction
-          }).then((rows) => rows[0]?.total),
-          models.Sale.sum('giftCardAmount', {
-            where: { cashierShiftId: id, status: 'done', paymentMethod: 'cash' },
-            transaction
-          }),
-          models.Sale.sum('storeCreditAmount', {
-            where: { cashierShiftId: id, status: 'done', paymentMethod: 'cash' },
-            transaction
-          })
+          sqlRepository.statementJsonbArrayElements({ shiftId: id }, transaction).then((rows) => rows[0]?.total),
+          dataRepository.closeShiftSaleSum(models, id, transaction),
+          dataRepository.closeShiftSaleSum2(models, id, transaction)
         ]);
-        const returnsTotal = await db.query(
-          `SELECT COALESCE(SUM(sr.refund_amount), 0)::numeric(12,2) AS total
-           FROM sale_returns sr
-           INNER JOIN sales s ON s.id = sr.sale_id
-           WHERE s.cashier_shift_id = :shiftId AND sr.refund_payment_method = 'cash'`,
-          { replacements: { shiftId: id }, type: QueryTypes.SELECT, transaction }
-        );
+        const returnsTotal = await sqlRepository.statementSaleReturns({ shiftId: id }, transaction);
         const expectedCents =
           toCents(String(shift.openingFloat)) +
           toCents(String(salesTotal ?? '0.00')) -
@@ -230,7 +174,7 @@ export function createPosExtendedService({
           toCents(String(returnsTotal[0]?.total ?? '0.00'));
         const expected = fromSignedCents(expectedCents);
         const difference = fromSignedCents(toCents(String(countedCash)) - expectedCents);
-        await shift.update({
+        await records.update(shift, {
           status: 'closed',
           expectedCash: expected,
           countedCash,
@@ -245,52 +189,40 @@ export function createPosExtendedService({
 
     async listShifts({ page = 1, limit = 20 } = {}, branchIds = null) {
       const warehouseIds = Array.isArray(branchIds)
-        ? (await models.InventoryWarehouse.findAll({ where: { branchId: { [Op.in]: branchIds } }, attributes: ['id'] })).map((warehouse) => warehouse.id)
+        ? (await dataRepository.listShiftsInventoryWarehouseFindAll(models, branchIds)).map((warehouse) => warehouse.id)
         : null;
-      const result = await models.CashierShift.findAndCountAll({
-        include: [{ model: models.InventoryWarehouse, as: 'warehouse', required: Array.isArray(branchIds), ...(Array.isArray(branchIds) ? { where: { id: { [Op.in]: warehouseIds } } } : {}) }],
-        order: [['openedAt', 'DESC']],
-        limit,
-        offset: (page - 1) * limit,
-        distinct: true
-      });
+      const result = await dataRepository.listShiftsCashierShiftFindAndCountAll(models, branchIds, warehouseIds, limit, page);
       return { data: result.rows.map(plain), pagination: { page, limit, total: result.count } };
     },
 
     async listPromotions({ activeOnly = false } = {}) {
       const now = new Date();
-      const where = activeOnly
-        ? { active: true, startsAt: { [Op.lte]: now }, endsAt: { [Op.gt]: now } }
-        : {};
-      return (await models.PosPromotion.findAll({ where, order: [['startsAt', 'DESC']], limit: 200 })).map(plain);
+      const where = dataRepository.listPromotionsCondition(activeOnly, now);
+      return (await dataRepository.listPromotionsPosPromotionFindAll(models, where)).map(plain);
     },
 
     async createPromotion(input, actorId) {
-      const promotion = await models.PosPromotion.create({
-        ...input,
-        code: input.code || null,
-        createdBy: actorId
-      });
+      const promotion = await dataRepository.createPromotionPosPromotionCreate(models, input, actorId);
       return plain(promotion);
     },
 
     async getBusinessPolicy() {
-      const policy = await models.PosBusinessPolicy.findByPk(1);
+      const policy = await dataRepository.getBusinessPolicyPosBusinessPolicyFindByPk(models);
       if (!policy) throw new Error('POS business policy is missing; apply database migration 028-pos-business-policies');
       return plain(policy);
     },
 
     async updateBusinessPolicy(input, actorId) {
-      const policy = await models.PosBusinessPolicy.findByPk(1);
+      const policy = await dataRepository.updateBusinessPolicyPosBusinessPolicyFindByPk(models);
       if (!policy) throw new Error('POS business policy is missing; apply database migration 028-pos-business-policies');
-      await policy.update({ ...input, updatedBy: actorId, updatedAt: new Date() });
+      await records.update(policy, { ...input, updatedBy: actorId, updatedAt: new Date() });
       return plain(policy);
     },
 
     async simulatePriceChange({ productId, unitPrice, expectedMonthlyUnits, priceElasticity }) {
-      const product = await models.Product.findByPk(productId);
+      const product = await dataRepository.simulatePriceChangeProductFindByPk(models, productId);
       if (!product?.active) throw new AppError(404, 'PRODUCT_NOT_FOUND', 'Produk tidak ditemukan atau nonaktif');
-      const policy = await models.PosBusinessPolicy.findByPk(1);
+      const policy = await dataRepository.simulatePriceChangePosBusinessPolicyFindByPk(models);
       if (!policy) throw new Error('POS business policy is missing; apply database migration 028-pos-business-policies');
 
       const costCents = toCents(product.costPrice);
@@ -340,35 +272,16 @@ export function createPosExtendedService({
     },
 
     async listPriceRules({ page = 1, limit = 100, productId, customerId, channel, warehouseId, active } = {}) {
-      const result = await models.PosPriceRule.findAndCountAll({
-        where: {
-          ...(productId ? { productId } : {}),
-          ...(customerId ? { customerId } : {}),
-          ...(channel ? { channel } : {}),
-          ...(warehouseId ? { warehouseId } : {}),
-          ...(active === undefined ? {} : { active })
-        },
-        order: [['effectiveFrom', 'DESC'], ['createdAt', 'DESC']],
-        limit,
-        offset: (page - 1) * limit
-      });
+      const result = await dataRepository.listPriceRulesPosPriceRuleFindAndCountAll(models, productId, customerId, channel, warehouseId, active, limit, page);
       return { data: result.rows.map(plain), pagination: { page, limit, total: result.count } };
     },
 
     async quoteCurrentPrices({ productIds, customerId, channel, warehouseId, requester }) {
       if (requester?.role === 'salesman' && customerId) {
-        const customer = await models.Customer.findOne({
-          where: { id: customerId, salesmanId: requester.id, active: true }
-        });
+        const customer = await dataRepository.quoteCurrentPricesCustomerFindOne(models, customerId, requester);
         if (!customer) throw new AppError(403, 'CUSTOMER_NOT_ASSIGNED', 'Customer is not assigned to this salesman');
       }
-      const rules = await resolveCurrentPriceRules({
-        productIds,
-        channel,
-        customerId,
-        warehouseId,
-        model: models.PosPriceRule
-      });
+      const rules = await resolveCurrentPriceRules(dataRepository.quoteCurrentPricesCondition(productIds, channel, customerId, warehouseId, models));
       return [...rules.values()].map((rule) => ({
         productId: rule.productId,
         priceRuleId: rule.id,
@@ -378,31 +291,18 @@ export function createPosExtendedService({
     },
 
     async createPriceRule(input, actorId) {
-      return db.transaction(async (transaction) => {
-        const product = await models.Product.findByPk(input.productId, {
-          transaction,
-          lock: transaction.LOCK.UPDATE
-        });
+      return new TransactionManager(db).run(async (transaction) => {
+        const product = await dataRepository.createPriceRuleProductFindByPk(models, input, transaction);
         if (!product?.active) throw new AppError(400, 'INVALID_PRODUCT', 'Produk tidak ditemukan atau nonaktif');
         if (input.customerId) {
-          const customer = await models.Customer.findByPk(input.customerId, { transaction });
+          const customer = await dataRepository.createPriceRuleCustomerFindByPk(models, input, transaction);
           if (!customer?.active) throw new AppError(400, 'INVALID_CUSTOMER', 'Customer tidak ditemukan atau nonaktif');
         }
         if (input.warehouseId) {
-          const warehouse = await models.InventoryWarehouse.findByPk(input.warehouseId, { transaction });
+          const warehouse = await dataRepository.createPriceRuleInventoryWarehouseFindByPk2(models, input, transaction);
           if (!warehouse?.active) throw new AppError(400, 'INVALID_WAREHOUSE', 'Gudang tidak ditemukan atau nonaktif');
         }
-        const existing = await models.PosPriceRule.findAll({
-          where: {
-            productId: input.productId,
-            customerId: input.customerId ?? null,
-            channel: input.channel,
-            warehouseId: input.warehouseId ?? null,
-            active: true
-          },
-          transaction,
-          lock: transaction.LOCK.UPDATE
-        });
+        const existing = await dataRepository.createPriceRulePosPriceRuleFindAll(models, input, transaction);
         const newFrom = input.effectiveFrom;
         const newTo = input.effectiveTo ?? '9999-12-31';
         const overlaps = existing.some((rule) =>
@@ -411,22 +311,15 @@ export function createPosExtendedService({
         if (overlaps) {
           throw new AppError(409, 'POS_PRICE_RULE_OVERLAP', 'Rentang harga aktif untuk produk, kanal, dan gudang ini bertumpang tindih');
         }
-        return plain(await models.PosPriceRule.create({
-          id: randomUUID(),
-          ...input,
-          customerId: input.customerId ?? null,
-          warehouseId: input.warehouseId ?? null,
-          active: true,
-          createdBy: actorId
-        }, { transaction }));
+        return plain(await dataRepository.createPriceRulePosPriceRuleCreate(models, input, actorId, transaction));
       });
     },
 
     async archivePriceRule(id) {
-      const rule = await models.PosPriceRule.findByPk(id);
+      const rule = await dataRepository.archivePriceRulePosPriceRuleFindByPk(models, id);
       if (!rule) throw new AppError(404, 'POS_PRICE_RULE_NOT_FOUND', 'Aturan harga tidak ditemukan');
       if (!rule.active) return plain(rule);
-      await rule.update({ active: false });
+      await records.update(rule, { active: false });
       return plain(rule);
     },
 
@@ -437,24 +330,17 @@ export function createPosExtendedService({
         throw new AppError(409, 'OFFLINE_CASH_ONLY', 'Mode offline hanya mendukung pembayaran tunai');
       }
       const requestHash = fingerprint(value);
-      const existing = await models.PosOfflineSubmission.findOne({ where: { userId, idempotencyKey } });
+      const existing = await dataRepository.enqueueOfflineSalePosOfflineSubmissionFindOne(models, userId, idempotencyKey);
       if (existing) {
         if (existing.requestHash !== requestHash) throw idempotencyConflict();
         return plain(existing);
       }
       try {
-        const queued = await models.PosOfflineSubmission.create({
-          id: randomUUID(),
-          userId,
-          idempotencyKey,
-          requestHash,
-          payload: value,
-          status: 'queued'
-        });
+        const queued = await dataRepository.enqueueOfflineSalePosOfflineSubmissionCreate(models, userId, idempotencyKey, requestHash, value);
         return plain(queued);
       } catch (error) {
-        if (!(error instanceof UniqueConstraintError)) throw error;
-        const raced = await models.PosOfflineSubmission.findOne({ where: { userId, idempotencyKey } });
+        if (dataRepository.enqueueOfflineSaleCondition(error)) throw error;
+        const raced = await dataRepository.enqueueOfflineSalePosOfflineSubmissionFindOne2(models, userId, idempotencyKey);
         if (!raced || raced.requestHash !== requestHash) throw idempotencyConflict();
         return plain(raced);
       }
@@ -462,14 +348,7 @@ export function createPosExtendedService({
 
     async listOfflineSubmissions({ userId, requester, page = 1, limit = 20 } = {}) {
       const where = requester.role === 'admin' ? {} : { userId };
-      const result = await models.PosOfflineSubmission.findAndCountAll({
-        where,
-        include: [{ model: models.Sale, as: 'sale', required: false, attributes: ['id', 'status', 'paymentReference'] }],
-        order: [['createdAt', 'DESC']],
-        limit,
-        offset: (page - 1) * limit,
-        distinct: true
-      });
+      const result = await dataRepository.listOfflineSubmissionsPosOfflineSubmissionFindAndCountAll(models, where, limit, page);
       return {
         data: result.rows.map((row) => {
           const entry = plain(row);
@@ -484,8 +363,8 @@ export function createPosExtendedService({
 
     async syncOfflineSubmission({ id, userId, requester }) {
       if (typeof saleCreator !== 'function') throw new Error('Offline sync requires a sale creator');
-      const row = await db.transaction(async (transaction) => {
-        const submission = await models.PosOfflineSubmission.findByPk(id, { transaction, lock: transaction.LOCK.UPDATE });
+      const row = await new TransactionManager(db).run(async (transaction) => {
+        const submission = await dataRepository.syncOfflineSubmissionPosOfflineSubmissionFindByPk3(models, id, transaction);
         if (!submission || (requester.role !== 'admin' && submission.userId !== userId)) {
           throw new AppError(404, 'OFFLINE_SUBMISSION_NOT_FOUND', 'Offline transaction not found');
         }
@@ -500,7 +379,7 @@ export function createPosExtendedService({
             Date.now() - new Date(submission.lastAttemptAt).getTime() < 5 * 60 * 1000) {
           throw new AppError(409, 'OFFLINE_SYNC_IN_PROGRESS', 'Offline transaction synchronization is already in progress');
         }
-        await submission.update({
+        await records.update(submission, {
           status: 'syncing',
           attempts: submission.attempts + 1,
           lastAttemptAt: new Date(),
@@ -524,36 +403,21 @@ export function createPosExtendedService({
         const status = sale.status === 'done' ? 'completed'
           : sale.status === 'failed' ? 'failed'
             : 'payment_pending';
-        await models.PosOfflineSubmission.update({
-          saleId: sale.id,
-          status,
-          errorCode: sale.status === 'failed' ? 'PAYMENT_FAILED' : null,
-          errorMessage: sale.failureReason ?? null
-        }, { where: { id } });
-        return plain(await models.PosOfflineSubmission.findByPk(id));
+        await dataRepository.syncOfflineSubmissionPosOfflineSubmissionUpdate(models, sale, status, id);
+        return plain(await dataRepository.syncOfflineSubmissionPosOfflineSubmissionFindByPk(models, id));
       } catch (error) {
         const code = error.code ?? error.name ?? 'OFFLINE_SYNC_FAILED';
         const message = String(error.message ?? 'Offline transaction could not be synchronized').slice(0, 500);
         const requiresReview = Number.isInteger(error.status) && error.status >= 400 && error.status < 500;
-        await models.PosOfflineSubmission.update({
-          status: requiresReview ? 'needs_review' : 'queued',
-          errorCode: String(code).slice(0, 80),
-          errorMessage: message
-        }, { where: { id } });
-        return plain(await models.PosOfflineSubmission.findByPk(id));
+        await dataRepository.syncOfflineSubmissionPosOfflineSubmissionUpdate2(models, requiresReview, code, message, id);
+        return plain(await dataRepository.syncOfflineSubmissionPosOfflineSubmissionFindByPk2(models, id));
       }
     },
 
     async importSettlementCsv({ sourceName, csv, actorId }) {
       const rows = parseSettlementCsv(csv);
-      return db.transaction(async (transaction) => {
-        const imported = await models.PaymentSettlementImport.create({
-          id: randomUUID(),
-          sourceName,
-          importedBy: actorId,
-          importedAt: new Date(),
-          rowCount: rows.length
-        }, { transaction });
+      return new TransactionManager(db).run(async (transaction) => {
+        const imported = await dataRepository.importSettlementCsvPaymentSettlementImportCreate(models, sourceName, actorId, rows, transaction);
         let matchedCount = 0;
         const settlementRows = [];
         const seenReferences = new Set();
@@ -575,10 +439,7 @@ export function createPosExtendedService({
           }
           seenReferences.add(row.reference);
           const previouslyMatched = typeof models.PaymentSettlementRow.findOne === 'function'
-            ? await models.PaymentSettlementRow.findOne({
-                where: { externalReference: row.reference, status: 'matched' },
-                transaction
-              })
+            ? await dataRepository.importSettlementCsvPaymentSettlementRowFindOne(models, row, transaction)
             : null;
           if (previouslyMatched) {
             settlementRows.push({
@@ -595,11 +456,7 @@ export function createPosExtendedService({
             });
             continue;
           }
-          const sale = await models.Sale.findOne({
-            where: { [Op.or]: [{ paymentReference: row.reference }, { id: row.reference }] },
-            transaction,
-            lock: transaction.LOCK.SHARE
-          });
+          const sale = await dataRepository.importSettlementCsvSaleFindOne(models, row, transaction);
           let status = 'unmatched';
           let note = null;
           const matchedTender = sale?.paymentMethod === 'mixed'
@@ -628,24 +485,18 @@ export function createPosExtendedService({
             note
           });
         }
-        await models.PaymentSettlementRow.bulkCreate(settlementRows, { transaction });
-        await imported.update({
+        await dataRepository.importSettlementCsvPaymentSettlementRowBulkCreate(models, settlementRows, transaction);
+        await records.update(imported, {
           matchedCount,
           unmatchedCount: rows.length - matchedCount
         }, { transaction });
-        return plain(await models.PaymentSettlementImport.findByPk(imported.id, {
-          include: [{ model: models.PaymentSettlementRow, as: 'rows' }],
-          transaction
-        }));
+        return plain(await dataRepository.importSettlementCsvPaymentSettlementImportFindByPk(models, imported, transaction));
       });
     },
 
     async syncXenditSettlements({ from, to, idempotencyKey, actorId }) {
       const requestHash = fingerprint({ from, to });
-      const findExistingImport = () => models.PaymentSettlementImport.findOne({
-        where: { providerSyncKey: idempotencyKey },
-        include: [{ model: models.PaymentSettlementRow, as: 'rows' }]
-      });
+      const findExistingImport = () => dataRepository.findExistingImportPaymentSettlementImportFindOne(models, idempotencyKey);
       const checkExistingHash = (existing) => {
         if (existing.providerSyncHash !== requestHash) {
           throw new AppError(409, 'IDEMPOTENCY_CONFLICT', 'Idempotency key sudah digunakan untuk rentang tanggal lain');
@@ -664,10 +515,7 @@ export function createPosExtendedService({
         .filter((id) => typeof id === 'string' && id);
       const previouslyImportedTransactions = providerTransactionIds.length &&
           typeof models.PaymentSettlementRow.findAll === 'function'
-        ? await models.PaymentSettlementRow.findAll({
-            where: { providerTransactionId: { [Op.in]: providerTransactionIds } },
-            attributes: ['providerTransactionId']
-          })
+        ? await dataRepository.syncXenditSettlementsPaymentSettlementRowFindAll(models, providerTransactionIds)
         : [];
       const previouslyImportedIds = new Set(previouslyImportedTransactions.map((row) => row.providerTransactionId));
       const referenceValues = [...new Set(payments.flatMap((item) =>
@@ -676,15 +524,9 @@ export function createPosExtendedService({
       const saleIds = referenceValues.filter((value) =>
         /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value)
       );
-      const lookupConditions = [
-        ...(saleIds.length ? [{ id: { [Op.in]: saleIds } }] : []),
-        ...(referenceValues.length ? [{ paymentReference: { [Op.in]: referenceValues } }] : [])
-      ];
+      const lookupConditions = dataRepository.syncXenditSettlementsCondition(saleIds, referenceValues);
       const sales = lookupConditions.length
-        ? await models.Sale.findAll({
-            where: { [Op.or]: lookupConditions },
-            attributes: ['id', 'status', 'paymentReference', 'total']
-          })
+        ? await dataRepository.syncXenditSettlementsSaleFindAll(models, lookupConditions)
         : [];
       const saleById = new Map(sales.map((sale) => [sale.id, sale]));
       const saleByPaymentReference = new Map(sales.filter((sale) => sale.paymentReference)
@@ -766,38 +608,17 @@ export function createPosExtendedService({
       }
 
       const sourceName = `Xendit API ${from} - ${to}`;
-      const persist = () => db.transaction(async (transaction) => {
-        const concurrent = await models.PaymentSettlementImport.findOne({
-          where: { providerSyncKey: idempotencyKey },
-          include: [{ model: models.PaymentSettlementRow, as: 'rows' }],
-          transaction,
-          lock: transaction.LOCK.UPDATE
-        });
+      const persist = () => new TransactionManager(db).run(async (transaction) => {
+        const concurrent = await dataRepository.persistPaymentSettlementImportFindOne(models, idempotencyKey, transaction);
         if (concurrent) return checkExistingHash(concurrent);
-        const imported = await models.PaymentSettlementImport.create({
-          id: randomUUID(),
-          sourceName,
-          providerSyncKey: idempotencyKey,
-          providerSyncHash: requestHash,
-          importedBy: actorId,
-          importedAt: new Date(),
-          rowCount: rows.length,
-          matchedCount,
-          unmatchedCount: rows.length - matchedCount
-        }, { transaction });
-        await models.PaymentSettlementRow.bulkCreate(rows.map((row) => ({
-          ...row,
-          importId: imported.id
-        })), { transaction });
-        return plain(await models.PaymentSettlementImport.findByPk(imported.id, {
-          include: [{ model: models.PaymentSettlementRow, as: 'rows' }],
-          transaction
-        }));
+        const imported = await dataRepository.persistPaymentSettlementImportCreate2(models, sourceName, idempotencyKey, requestHash, actorId, rows, matchedCount, transaction);
+        await dataRepository.persistPaymentSettlementRowBulkCreate2(models, rows, imported, transaction);
+        return plain(await dataRepository.persistPaymentSettlementImportFindByPk2(models, imported, transaction));
       });
       try {
         return await persist();
       } catch (error) {
-        if (!(error instanceof UniqueConstraintError)) throw error;
+        if (dataRepository.syncXenditSettlementsCondition2(error)) throw error;
         const concurrent = await findExistingImport();
         if (!concurrent) throw error;
         return checkExistingHash(concurrent);
@@ -805,11 +626,7 @@ export function createPosExtendedService({
     },
 
     async listSettlementImports() {
-      const imports = await models.PaymentSettlementImport.findAll({
-        include: [{ model: models.PaymentSettlementRow, as: 'rows' }],
-        order: [['importedAt', 'DESC']],
-        limit: 100
-      });
+      const imports = await dataRepository.listSettlementImportsPaymentSettlementImportFindAll(models);
       return imports.map(plain);
     },
 
@@ -824,65 +641,11 @@ export function createPosExtendedService({
         warehouseId: warehouseId ?? null,
         cashierId: cashierId ?? null
       };
-      const rows = await db.query(
-        `SELECT status, payment_method AS "paymentMethod", channel,
-                COUNT(*)::integer AS transactions,
-                COALESCE(SUM(total), 0)::numeric(14,2) AS total,
-                COALESCE(SUM(total - gift_card_amount - store_credit_amount), 0)::numeric(14,2) AS "externalTender",
-                COALESCE(SUM(gift_card_amount), 0)::numeric(14,2) AS "giftCardTender",
-                COALESCE(SUM(store_credit_amount), 0)::numeric(14,2) AS "storeCreditTender"
-         FROM sales
-         WHERE created_at >= :start AND created_at < :end
-           AND (:warehouseId::uuid IS NULL OR warehouse_id = :warehouseId)
-           AND (:cashierId::uuid IS NULL OR user_id = :cashierId)
-         GROUP BY status, payment_method, channel`,
-        { replacements, type: QueryTypes.SELECT }
-      );
-      const itemRows = await db.query(
-        `SELECT si.product_name AS "productName", si.sku,
-                SUM(si.quantity)::integer AS quantity,
-                SUM(si.line_total)::numeric(14,2) AS revenue
-         FROM sale_items si
-         INNER JOIN sales s ON s.id = si.sale_id
-         WHERE s.status = 'done' AND s.created_at >= :start AND s.created_at < :end
-           AND (:warehouseId::uuid IS NULL OR s.warehouse_id = :warehouseId)
-           AND (:cashierId::uuid IS NULL OR s.user_id = :cashierId)
-         GROUP BY si.product_name, si.sku
-         ORDER BY SUM(si.quantity) DESC, SUM(si.line_total) DESC LIMIT 10`,
-        { replacements, type: QueryTypes.SELECT }
-      );
+      const rows = await sqlRepository.getAnalyticsSales(replacements);
+      const itemRows = await sqlRepository.getAnalyticsSaleItems(replacements);
       const [bundleRows, cancellationRows] = await Promise.all([
-        db.query(
-          `SELECT left_item.product_name AS "firstProductName", left_item.sku AS "firstSku",
-                  right_item.product_name AS "secondProductName", right_item.sku AS "secondSku",
-                  COUNT(DISTINCT s.id)::integer AS "basketCount",
-                  SUM(LEAST(left_item.quantity, right_item.quantity))::integer AS "pairedUnits"
-           FROM sales s
-           JOIN sale_items left_item ON left_item.sale_id = s.id AND left_item.product_id IS NOT NULL
-           JOIN sale_items right_item ON right_item.sale_id = s.id
-             AND right_item.product_id IS NOT NULL AND left_item.product_id < right_item.product_id
-           WHERE s.status = 'done' AND s.created_at >= :start AND s.created_at < :end
-             AND (:warehouseId::uuid IS NULL OR s.warehouse_id = :warehouseId)
-             AND (:cashierId::uuid IS NULL OR s.user_id = :cashierId)
-           GROUP BY left_item.product_id, left_item.product_name, left_item.sku,
-                    right_item.product_id, right_item.product_name, right_item.sku
-           ORDER BY COUNT(DISTINCT s.id) DESC, "pairedUnits" DESC LIMIT 20`,
-          { replacements, type: QueryTypes.SELECT }
-        ),
-        db.query(
-          `SELECT EXTRACT(ISODOW FROM request.decision_at)::integer AS "dayOfWeek",
-                  EXTRACT(HOUR FROM request.decision_at)::integer AS hour,
-                  COUNT(*)::integer AS transactions,
-                  COALESCE(SUM(s.total), 0)::numeric(14,2) AS "voidedValue"
-           FROM sale_void_requests request
-           JOIN sales s ON s.id = request.sale_id
-           WHERE request.status = 'approved' AND request.decision_at >= :start AND request.decision_at < :end
-             AND (:warehouseId::uuid IS NULL OR s.warehouse_id = :warehouseId)
-             AND (:cashierId::uuid IS NULL OR request.requested_by = :cashierId)
-           GROUP BY EXTRACT(ISODOW FROM request.decision_at), EXTRACT(HOUR FROM request.decision_at)
-           ORDER BY transactions DESC, "voidedValue" DESC LIMIT 20`,
-          { replacements, type: QueryTypes.SELECT }
-        )
+        sqlRepository.getAnalyticsSales2(replacements),
+        sqlRepository.getAnalyticsRequest(replacements)
       ]);
       const result = {
         transactions: 0,
@@ -939,147 +702,12 @@ export function createPosExtendedService({
         warehouseId: warehouseId ?? null
       };
       const [categoryRows, productRows, promotionRows, returnRows, exchangeRows, reconciliationRows] = await Promise.all([
-        db.query(
-          `SELECT COALESCE(b.name, 'Unassigned') AS branch_name,
-                  COALESCE(p.category, 'Uncategorized') AS category,
-                  SUM(si.line_total - CASE WHEN s.subtotal > 0
-                    THEN s.discount_amount * si.line_total / s.subtotal ELSE 0 END)::numeric(14,2) AS net_revenue,
-                  SUM(si.cost_price * si.quantity)::numeric(14,2) AS cost_of_goods,
-                  SUM(si.line_total - CASE WHEN s.subtotal > 0
-                    THEN s.discount_amount * si.line_total / s.subtotal ELSE 0 END
-                    - si.cost_price * si.quantity)::numeric(14,2) AS gross_profit,
-                  SUM(si.quantity)::integer AS units_sold
-           FROM sale_items si
-           INNER JOIN sales s ON s.id = si.sale_id
-           LEFT JOIN products p ON p.id = si.product_id
-           LEFT JOIN inventory_warehouses iw ON iw.id = s.warehouse_id
-           LEFT JOIN store_branches b ON b.id = iw.branch_id
-           WHERE s.status = 'done' AND s.created_at >= :start AND s.created_at < :end
-             AND (:warehouseId::uuid IS NULL OR s.warehouse_id = :warehouseId)
-           GROUP BY COALESCE(b.name, 'Unassigned'), COALESCE(p.category, 'Uncategorized')
-           ORDER BY SUM(si.line_total - si.cost_price * si.quantity) DESC`,
-          { replacements, type: QueryTypes.SELECT }
-        ),
-        db.query(
-          `SELECT COALESCE(b.name, 'Unassigned') AS branch_name,
-                  si.product_name, si.sku,
-                  SUM(si.quantity)::integer AS units_sold,
-                  SUM(si.line_total - CASE WHEN s.subtotal > 0
-                    THEN s.discount_amount * si.line_total / s.subtotal ELSE 0 END)::numeric(14,2) AS net_revenue,
-                  SUM(si.cost_price * si.quantity)::numeric(14,2) AS cost_of_goods,
-                  SUM(si.line_total - CASE WHEN s.subtotal > 0
-                    THEN s.discount_amount * si.line_total / s.subtotal ELSE 0 END
-                    - si.cost_price * si.quantity)::numeric(14,2) AS gross_profit
-           FROM sale_items si
-           INNER JOIN sales s ON s.id = si.sale_id
-           LEFT JOIN inventory_warehouses iw ON iw.id = s.warehouse_id
-           LEFT JOIN store_branches b ON b.id = iw.branch_id
-           WHERE s.status = 'done' AND s.created_at >= :start AND s.created_at < :end
-             AND (:warehouseId::uuid IS NULL OR s.warehouse_id = :warehouseId)
-           GROUP BY COALESCE(b.name, 'Unassigned'), si.product_name, si.sku
-           ORDER BY SUM(si.line_total - si.cost_price * si.quantity) DESC
-           LIMIT 100`,
-          { replacements, type: QueryTypes.SELECT }
-        ),
-        db.query(
-          `SELECT COALESCE(b.name, 'Unassigned') AS branch_name,
-                  COALESCE(pr.name, 'No promotion') AS promotion_name,
-                  COUNT(DISTINCT s.id)::integer AS transactions,
-                  SUM(si.line_total - CASE WHEN s.subtotal > 0
-                    THEN s.discount_amount * si.line_total / s.subtotal ELSE 0 END)::numeric(14,2) AS gross_revenue,
-                  SUM(si.cost_price * si.quantity)::numeric(14,2) AS cost_of_goods,
-                  SUM(si.line_total - CASE WHEN s.subtotal > 0
-                    THEN s.discount_amount * si.line_total / s.subtotal ELSE 0 END
-                    - si.cost_price * si.quantity)::numeric(14,2) AS gross_profit
-           FROM sales s
-           INNER JOIN sale_items si ON si.sale_id = s.id
-           LEFT JOIN pos_promotions pr ON pr.id = COALESCE(si.promotion_id, s.promotion_id)
-           LEFT JOIN inventory_warehouses iw ON iw.id = s.warehouse_id
-           LEFT JOIN store_branches b ON b.id = iw.branch_id
-           WHERE s.status = 'done' AND s.created_at >= :start AND s.created_at < :end
-             AND (:warehouseId::uuid IS NULL OR s.warehouse_id = :warehouseId)
-           GROUP BY COALESCE(b.name, 'Unassigned'), COALESCE(pr.name, 'No promotion')
-           ORDER BY SUM(si.line_total - si.cost_price * si.quantity) DESC`,
-          { replacements, type: QueryTypes.SELECT }
-        ),
-        db.query(
-          `SELECT COALESCE(b.name, 'Unassigned') AS branch_name,
-                  sr.reason, COALESCE(p.category, 'Uncategorized') AS category,
-                  COUNT(DISTINCT sr.id)::integer AS returns,
-                  SUM(srl.revenue_amount)::numeric(14,2) AS revenue_reversed,
-                  SUM(srl.cost_amount)::numeric(14,2) AS cost_returned,
-                  SUM(CASE WHEN srl.restocked THEN srl.cost_amount ELSE 0 END)::numeric(14,2) AS restocked_cost
-           FROM sale_returns sr
-           INNER JOIN sales s ON s.id = sr.sale_id
-           INNER JOIN sale_return_lines srl ON srl.return_id = sr.id
-           INNER JOIN sale_items si ON si.id = srl.sale_item_id
-           LEFT JOIN products p ON p.id = si.product_id
-           LEFT JOIN inventory_warehouses iw ON iw.id = s.warehouse_id
-           LEFT JOIN store_branches b ON b.id = iw.branch_id
-           WHERE sr.created_at >= :start AND sr.created_at < :end
-             AND (:warehouseId::uuid IS NULL OR s.warehouse_id = :warehouseId)
-           GROUP BY COALESCE(b.name, 'Unassigned'), sr.reason, COALESCE(p.category, 'Uncategorized')
-           ORDER BY SUM(srl.revenue_amount) DESC`,
-          { replacements, type: QueryTypes.SELECT }
-        ),
-        db.query(
-          `WITH exchange_legs AS (
-             SELECT se.id AS exchange_id, COALESCE(p.category, 'Uncategorized') AS category,
-                    SUM(srl.revenue_amount) AS returned_revenue,
-                    SUM(srl.cost_amount) AS returned_cost,
-                    0::numeric AS replacement_revenue,
-                    0::numeric AS replacement_cost
-             FROM sale_exchanges se
-             INNER JOIN sales source_sale ON source_sale.id = se.source_sale_id
-             INNER JOIN sale_returns sr ON sr.id = se.sale_return_id
-             INNER JOIN sale_return_lines srl ON srl.return_id = sr.id
-             INNER JOIN sale_items source_item ON source_item.id = srl.sale_item_id
-             LEFT JOIN products p ON p.id = source_item.product_id
-             WHERE se.created_at >= :start AND se.created_at < :end
-               AND (:warehouseId::uuid IS NULL OR source_sale.warehouse_id = :warehouseId)
-             GROUP BY se.id, COALESCE(p.category, 'Uncategorized')
-             UNION ALL
-             SELECT se.id, COALESCE(p.category, 'Uncategorized'),
-                    0::numeric, 0::numeric,
-                    SUM(replacement_item.line_total),
-                    SUM(replacement_item.cost_price * replacement_item.quantity)
-             FROM sale_exchanges se
-             INNER JOIN sales source_sale ON source_sale.id = se.source_sale_id
-             INNER JOIN sale_items replacement_item ON replacement_item.sale_id = se.replacement_sale_id
-             LEFT JOIN products p ON p.id = replacement_item.product_id
-             WHERE se.created_at >= :start AND se.created_at < :end
-               AND (:warehouseId::uuid IS NULL OR source_sale.warehouse_id = :warehouseId)
-             GROUP BY se.id, COALESCE(p.category, 'Uncategorized')
-           )
-           SELECT category, COUNT(DISTINCT exchange_id)::integer AS exchanges,
-                  SUM(returned_revenue)::numeric(14,2) AS returned_revenue,
-                  SUM(returned_cost)::numeric(14,2) AS returned_cost,
-                  SUM(replacement_revenue)::numeric(14,2) AS replacement_revenue,
-                  SUM(replacement_cost)::numeric(14,2) AS replacement_cost
-           FROM exchange_legs
-           GROUP BY category
-           ORDER BY SUM(returned_revenue + replacement_revenue) DESC`,
-          { replacements, type: QueryTypes.SELECT }
-        ),
-        db.query(
-          `SELECT cs.id AS shift_id, cs.user_id, cs.warehouse_id, cs.opened_at, cs.closed_at,
-                  COUNT(s.id)::integer AS completed_sales,
-                  COALESCE(SUM(s.total), 0)::numeric(14,2) AS sales_total,
-                  COUNT(s.id) FILTER (WHERE j.id IS NULL)::integer AS missing_journals,
-                  COUNT(s.id) FILTER (WHERE j.id IS NOT NULL AND COALESCE(jt.debits, 0) <> COALESCE(jt.credits, 0))::integer AS unbalanced_journals
-           FROM cashier_shifts cs
-           LEFT JOIN sales s ON s.cashier_shift_id = cs.id AND s.status = 'done'
-           LEFT JOIN accounting_journals j ON j.source_type = 'pos_sale' AND j.source_id = s.id
-           LEFT JOIN LATERAL (
-             SELECT SUM(jl.debit) AS debits, SUM(jl.credit) AS credits
-             FROM accounting_journal_lines jl WHERE jl.journal_id = j.id
-           ) jt ON true
-           WHERE cs.closed_at >= :start AND cs.closed_at < :end
-             AND (:warehouseId::uuid IS NULL OR cs.warehouse_id = :warehouseId)
-           GROUP BY cs.id
-           ORDER BY cs.closed_at DESC`,
-          { replacements, type: QueryTypes.SELECT }
-        )
+        sqlRepository.getProfitabilityAnalyticsSaleItems(replacements),
+        sqlRepository.getProfitabilityAnalyticsSaleItems2(replacements),
+        sqlRepository.getProfitabilityAnalyticsSales(replacements),
+        sqlRepository.getProfitabilityAnalyticsSaleReturns(replacements),
+        sqlRepository.getProfitabilityAnalyticsSaleExchanges(replacements),
+        sqlRepository.getProfitabilityAnalyticsCashierShifts(replacements)
       ]);
       return {
         grossMarginByCategory: categoryRows.map((row) => ({

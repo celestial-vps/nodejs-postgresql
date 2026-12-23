@@ -1,9 +1,8 @@
-import { createCipheriv, createDecipheriv, createHash, createPublicKey, randomBytes, randomUUID, verify } from 'node:crypto';
-import { QueryTypes } from 'sequelize';
-import { sequelize } from '../config/database.js';
+import { createCipheriv, createDecipheriv, createHash, createPublicKey, randomBytes, verify } from 'node:crypto';
 import { config } from '../config/env.js';
 import { AppError } from '../utils/errors.js';
 import { loginSso } from './auth-service.js';
+import { SsoRepository } from '../repositories/sso-repository.js';
 
 const sha = (value) => createHash('sha256').update(value).digest('hex');
 const encryptionKey = () => createHash('sha256').update(config.JWT_ACCESS_SECRET).digest();
@@ -52,7 +51,8 @@ async function verifyIdToken(idToken, provider, nonce) {
   return { email: claims.email.trim().toLowerCase(), subject: String(claims.sub).slice(0, 240) };
 }
 
-export function createSsoService({ db = sequelize } = {}) {
+export function createSsoService({ db } = {}) {
+  const sqlRepository = new SsoRepository(db);
   const providerFor = (id) => {
     const provider = config.sso.providers?.[id];
     if (!provider) throw new AppError(404, 'SSO_PROVIDER_NOT_CONFIGURED', 'Provider SSO tidak dikonfigurasi');
@@ -67,10 +67,8 @@ export function createSsoService({ db = sequelize } = {}) {
     async begin(providerId) {
       const provider = providerFor(providerId);
       const state = randomBytes(32).toString('base64url'); const nonce = randomBytes(32).toString('base64url');
-      await db.query('DELETE FROM sso_login_states WHERE expires_at<now()');
-      await db.query(`INSERT INTO sso_login_states(state_hash,provider,nonce,expires_at) VALUES(:stateHash,:provider,:nonce,now()+interval '10 minutes')`, {
-        replacements: { stateHash: sha(state), provider: providerId, nonce }
-      });
+      await sqlRepository.beginDeleteSsoLoginStates();
+      await sqlRepository.beginInsertSsoLoginStates({ stateHash: sha(state), provider: providerId, nonce });
       const url = new URL(provider.authorizationUrl);
       url.searchParams.set('response_type','code'); url.searchParams.set('client_id',provider.clientId);
       url.searchParams.set('redirect_uri',provider.redirectUri); url.searchParams.set('scope',provider.scopes || 'openid email profile');
@@ -80,8 +78,7 @@ export function createSsoService({ db = sequelize } = {}) {
     async complete(providerId, query, details = {}) {
       const state = String(query.state ?? '');
       if (!state || state.length > 200) throw new AppError(400, 'SSO_STATE_INVALID', 'State SSO tidak valid');
-      const [states] = await db.query(`DELETE FROM sso_login_states WHERE state_hash=:stateHash AND provider=:provider AND expires_at>now()
-        RETURNING nonce`, { replacements: { stateHash: sha(state), provider: providerId }, type: QueryTypes.SELECT });
+      const states = await sqlRepository.completeDeleteSsoLoginStates({ stateHash: sha(state), provider: providerId });
       if (!states.length) throw new AppError(400, 'SSO_STATE_EXPIRED', 'State SSO tidak ditemukan atau sudah kedaluwarsa');
       if (query.error || !query.code) throw new AppError(401, 'SSO_AUTHORIZATION_FAILED', 'Login SSO dibatalkan atau authorization code tidak ada');
       const provider = providerFor(providerId);
@@ -93,17 +90,13 @@ export function createSsoService({ db = sequelize } = {}) {
       const identity = await verifyIdToken(token.id_token, provider, states[0].nonce);
       const result = await loginSso({ email: identity.email }, details);
       const exchangeCode = randomBytes(32).toString('base64url');
-      await db.query(`DELETE FROM sso_login_results WHERE expires_at<now()`);
-      await db.query(`INSERT INTO sso_login_results(code_hash,encrypted_result,expires_at) VALUES(:hash,:result,now()+interval '60 seconds')`, {
-        replacements: { hash: sha(exchangeCode), result: encrypt(result) }
-      });
+      await sqlRepository.completeDeleteSsoLoginResults();
+      await sqlRepository.completeInsertSsoLoginResults({ hash: sha(exchangeCode), result: encrypt(result) });
       return { redirectUrl: callbackFor(exchangeCode) };
     },
     async exchange(code) {
       if (typeof code !== 'string' || code.length < 32 || code.length > 200) throw new AppError(400, 'SSO_EXCHANGE_CODE_INVALID', 'Kode pertukaran SSO tidak valid');
-      const [rows] = await db.query(`DELETE FROM sso_login_results WHERE code_hash=:hash AND expires_at>now() RETURNING encrypted_result`, {
-        replacements: { hash: sha(code) }, type: QueryTypes.SELECT
-      });
+      const rows = await sqlRepository.exchange({ hash: sha(code) });
       if (!rows.length) throw new AppError(401, 'SSO_EXCHANGE_CODE_EXPIRED', 'Kode login SSO sudah digunakan atau kedaluwarsa');
       try { return decrypt(rows[0].encrypted_result); } catch { throw new AppError(500, 'SSO_RESULT_DECRYPTION_FAILED', 'Hasil login SSO tidak dapat dibaca'); }
     }

@@ -1,17 +1,129 @@
-import { sequelize } from '../config/database.js';
+import { NavigationMenuRepository } from '../repositories/navigation-menu-repository.js';
+import { AppError } from '../utils/errors.js';
+import { NavigationMenuDataRepository } from '../repositories/navigation-menu-data-repository.js';
+const dataRepository = new NavigationMenuDataRepository();
+
+const menus = new NavigationMenuRepository();
+const ACTION_FLAGS = { allow_read: 'allowRead', allow_create: 'allowCreate', allow_update: 'allowUpdate', allow_delete: 'allowDelete' };
+
+const crudMenuRoutes = [
+  { prefix: '/api/v1/sales', menuPaths: ['/'] },
+  { prefix: '/api/v1/pos/registers', menuPaths: ['/admin/pos/registers'] },
+  { prefix: '/api/v1/pos/cashier-drafts', menuPaths: ['/'] },
+  { prefix: '/api/v1/pos', menuPaths: ['/'] },
+  { prefix: '/api/v1/products', menuPaths: (method) => method === 'GET' ? ['/'] : ['/admin/products'] },
+  { prefix: '/api/v1/customers', menuPaths: (method, path) => {
+    if (/\/customers\/q$/.test(path)) return ['/'];
+    if (/\/customers\/me(?:\/|$)/.test(path)) return ['/account/security'];
+    return method === 'GET' ? ['/'] : ['/admin/customers'];
+  } },
+  { prefix: '/api/v1/users', menuPaths: ['/admin/users'] },
+  { prefix: '/api/v1/salesmen', menuPaths: ['/admin/salesmen'] },
+  { prefix: '/api/v1/chat', menuPaths: ['/chat'] },
+  { prefix: '/api/v1/support', menuPaths: ['/support'] },
+  { prefix: '/api/v1/notification-center', menuPaths: ['/notifications'] },
+  { prefix: '/api/v1/notifications', menuPaths: ['/notifications'] },
+  { prefix: '/api/v1/customer-engagement', menuPaths: ['/admin/customer-analytics'] },
+  { prefix: '/api/v1/crm/campaigns', menuPaths: ['/admin/crm-campaigns'] },
+  { prefix: '/api/v1/privacy', menuPaths: ['/admin/customer-privacy'] },
+  { prefix: '/api/v1/hris-governance', menuPaths: ['/admin/hris/governance'] },
+  { prefix: '/api/v1/hris-workforce', menuPaths: ['/admin/hris/workforce'] },
+  { prefix: '/api/v1/hris/me', menuPaths: ['/my-hr/attendance'] },
+  { prefix: '/api/v1/hris', menuPaths: ['/admin/hris/employees'] },
+  { prefix: '/api/v1/accounting', menuPaths: ['/admin/accounting/journals'] },
+  { prefix: '/api/v1/inventory', menuPaths: ['/admin/inventory'] },
+  { prefix: '/api/v1/raw-materials', menuPaths: ['/admin/raw-materials'] },
+  { prefix: '/api/v1/vendors', menuPaths: ['/admin/vendors'] },
+  { prefix: '/api/v1/equipment', menuPaths: ['/admin/equipment'] },
+  { prefix: '/api/v1/branches', menuPaths: ['/admin/branches'] },
+  { prefix: '/api/v1/production', menuPaths: ['/admin/production'] },
+  { prefix: '/api/v1/pos-merchandising', menuPaths: ['/admin/pos-merchandising'] },
+  { prefix: '/api/v1/pos/service-orders', menuPaths: ['/admin/pos-service-orders'] },
+  { prefix: '/api/v1/pos-productivity', menuPaths: ['/admin/pos-productivity'] },
+  { prefix: '/api/v1/loyalty', menuPaths: ['/admin/pos/loyalty-rewards'] },
+  { prefix: '/api/v1/sales-returns', menuPaths: ['/admin/sales-returns'] },
+  { prefix: '/api/v1/warranty-claims', menuPaths: ['/admin/warranty-claims'] },
+  { prefix: '/api/v1/store-operations', menuPaths: ['/admin/store-operations'] },
+  { prefix: '/api/v1/internal', menuPaths: ['/admin/internal-workflows'] },
+  { prefix: '/api/v1/branch-operating-costs', menuPaths: ['/admin/branch-operating-costs'] },
+  { prefix: '/api/v1/reports', menuPaths: ['/admin/reports/sales'] },
+  { prefix: '/api/v1/business-planning', menuPaths: ['/admin/business-planning'] },
+  { prefix: '/api/v1/business-risk', menuPaths: ['/admin/business-risk'] },
+  { prefix: '/api/v1/marketplace', menuPaths: ['/admin/marketplace'] },
+  { prefix: '/api/v1/integrations', menuPaths: ['/admin/integrations'] },
+  { prefix: '/api/v1/user-roles', menuPaths: ['/admin/roles'] },
+];
+
+function navigationAction(request, path) {
+  const method = request.method.toUpperCase();
+  if (method === 'GET' || method === 'HEAD' || method === 'OPTIONS') return 'allow_read';
+  if (method === 'DELETE') return 'allow_delete';
+  if (method === 'PUT' || method === 'PATCH') return 'allow_update';
+  if (method !== 'POST') return null;
+  if (/\/(?:read|read-all|sync|close|open|cancel|complete|handoff|decision|approval|review|status|assignment|deactivate)(?:\/|$)/i.test(path)) return 'allow_update';
+  if (/\/(?:lookup|quote|preview|estimate|search|validate)(?:\/|$)/i.test(path)) return 'allow_read';
+  return 'allow_create';
+}
+
+export async function assertNavigationCrudAccess(user, request) {
+  if (!user || user.role === 'admin') return;
+  const fullPath = (request.originalUrl ?? request.url ?? '').split('?')[0];
+  const method = request.method.toUpperCase();
+  const route = crudMenuRoutes.find(({ prefix }) => fullPath === prefix || fullPath.startsWith(`${prefix}/`));
+  if (!route) return;
+  const action = navigationAction(request, fullPath);
+  if (!action) return;
+  const menuPaths = typeof route.menuPaths === 'function' ? route.menuPaths(method, fullPath) : route.menuPaths;
+  const roleCode = user.role === 'cashier' ? 'kasir' : user.role;
+  if (!await menus.roleHasFlag(roleCode, menuPaths, ACTION_FLAGS[action])) {
+    throw new AppError(403, 'MENU_ACTION_FORBIDDEN', `Izin ${action.replace('allow_', '')} tidak tersedia untuk modul ini`);
+  }
+}
+
+export async function listNavigationCatalog() {
+  const [rows, grants] = await Promise.all([menus.listMenus(), menus.listActiveRoleGrants()]);
+  const roleCodesByMenu = new Map();
+  for (const grant of grants) {
+    const codes = roleCodesByMenu.get(grant.menuKey) ?? [];
+    codes.push({ roleCode: grant.role.code, allowRead: grant.allowRead,
+      allowCreate: grant.allowCreate, allowUpdate: grant.allowUpdate, allowDelete: grant.allowDelete });
+    roleCodesByMenu.set(grant.menuKey, codes);
+  }
+  return rows.map((row) => ({ ...row, roleAccess: roleCodesByMenu.get(row.menuKey) ?? [] }));
+}
+
+export async function replaceRoleMenus(roleId, menuAssignments, actor) {
+  if (!Array.isArray(menuAssignments)) {
+    throw new AppError(400, 'INVALID_MENU_ASSIGNMENTS', 'menuAssignments harus berupa daftar assignment menu');
+  }
+  const role = await dataRepository.replaceRoleMenusUserRoleFindByPk(roleId);
+  if (!role) throw new AppError(404, 'ROLE_NOT_FOUND', 'Role tidak ditemukan');
+  if (role.code === 'admin') throw new AppError(400, 'ADMIN_MENU_ASSIGNMENT_IMPLICIT', 'Menu administrator selalu memiliki akses penuh');
+  const assignments = menuAssignments.map((entry) => typeof entry === 'string'
+    ? { menuKey: entry, allowRead: true, allowCreate: false, allowUpdate: false, allowDelete: false }
+    : entry);
+  const permissionFields = ['allowRead', 'allowCreate', 'allowUpdate', 'allowDelete'];
+  if (assignments.some((entry) => !entry || typeof entry.menuKey !== 'string'
+    || permissionFields.some((field) => typeof entry[field] !== 'boolean'))) {
+    throw new AppError(400, 'INVALID_MENU_ASSIGNMENTS', 'Setiap menu harus memiliki key dan flag akses boolean');
+  }
+  const assignmentByKey = new Map(assignments.map((entry) => [entry.menuKey, entry]));
+  if (assignmentByKey.size !== assignments.length) throw new AppError(400, 'DUPLICATE_MENU_ASSIGNMENT', 'Menu tidak boleh didaftarkan lebih dari sekali');
+  const uniqueKeys = [...assignmentByKey.keys()];
+  return menus.transaction(async (transaction) => {
+    if (uniqueKeys.length && await menus.countActiveMenus(uniqueKeys, transaction) !== uniqueKeys.length) {
+      throw new AppError(400, 'UNKNOWN_MENU_KEY', 'Daftar memuat menu yang tidak aktif atau tidak dikenal');
+    }
+    await menus.replaceRoleGrants(roleId, [...assignmentByKey].map(([menuKey, access]) => ({
+      menuKey, allowRead: access.allowRead, allowCreate: access.allowCreate, allowUpdate: access.allowUpdate, allowDelete: access.allowDelete
+    })), transaction);
+    await dataRepository.replaceRoleMenusAuditLogCreate(actor, roleId, transaction);
+    return { roleId, roleCode: role.code, menuAssignments: assignments };
+  });
+}
 
 export async function listMenusForRole(roleCode) {
-  const [rows] = await sequelize.query(`
-    SELECT menu.menu_key AS "menuKey", menu.label, menu.path, menu.icon,
-      menu.group_key AS "groupKey", menu.group_label AS "groupLabel",
-      menu.group_order AS "groupOrder", menu.sort_order AS "sortOrder",
-      menu.collapsible
-    FROM navigation_menus menu
-    JOIN role_navigation_menus role_menu ON role_menu.menu_key = menu.menu_key
-    JOIN user_roles role ON role.id = role_menu.role_id
-    WHERE role.code = :roleCode AND role.active = true AND menu.active = true
-    ORDER BY menu.group_order, menu.sort_order, menu.label
-  `, { replacements: { roleCode } });
+  const rows = (await menus.listReadableMenus(roleCode)).map(({ menu, ...grant }) => ({ ...menu, ...grant }));
 
   const groups = new Map();
   for (const row of rows) {
@@ -26,7 +138,9 @@ export async function listMenusForRole(roleCode) {
       };
       groups.set(row.groupKey, group);
     }
-    group.items.push({ menuKey: row.menuKey, label: row.label, path: row.path, icon: row.icon });
+    group.items.push({ menuKey: row.menuKey, label: row.label, path: row.path, icon: row.icon,
+      allowRead: row.allowRead, allowCreate: row.allowCreate,
+      allowUpdate: row.allowUpdate, allowDelete: row.allowDelete });
   }
   return [...groups.values()];
 }

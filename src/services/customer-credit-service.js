@@ -1,7 +1,7 @@
-import { Op } from 'sequelize';
-import { AccountingOpenItem } from '../config/models.js';
 import { AppError } from '../utils/errors.js';
 import { toCents } from '../utils/money.js';
+import { CustomerCreditDataRepository } from '../repositories/customer-credit-data-repository.js';
+const dataRepository = new CustomerCreditDataRepository();
 
 export async function assertCustomerCreditAvailable(
   customer,
@@ -20,15 +20,7 @@ export async function assertCustomerCreditAvailable(
     throw new AppError(409, 'CUSTOMER_CREDIT_DISABLED', 'Pelanggan tidak memiliki plafon kredit aktif');
   }
 
-  const openItems = await AccountingOpenItem.findAll({
-    where: {
-      customerId: customer.id,
-      kind: 'receivable',
-      status: { [Op.in]: ['open', 'partial'] }
-    },
-    attributes: ['total', 'settledAmount'],
-    transaction
-  });
+  const openItems = await dataRepository.assertCustomerCreditAvailableAccountingOpenItemFindAll(customer, transaction);
   const outstanding = openItems.reduce(
     (sum, item) => sum + toCents(String(item.total)) - toCents(String(item.settledAmount)),
     0

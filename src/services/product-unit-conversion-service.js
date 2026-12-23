@@ -1,14 +1,14 @@
-import { randomUUID } from 'node:crypto';
-import { Op, UniqueConstraintError } from 'sequelize';
-import { Product, ProductUnitConversion, UnitConversion, UnitOfMeasure } from '../config/models.js';
 import { AppError } from '../utils/errors.js';
+import { ProductUnitConversionDataRepository } from '../repositories/product-unit-conversion-data-repository.js';
+import { records } from '../repositories/record-repository.js';
+const dataRepository = new ProductUnitConversionDataRepository();
 
 export function createProductUnitConversionService({
-  productModel = Product,
-  conversionModel = ProductUnitConversion
+  productModel = ProductUnitConversionDataRepository.models.Product,
+  conversionModel = ProductUnitConversionDataRepository.models.ProductUnitConversion
 } = {}) {
   async function requireProduct(productId) {
-    const product = await productModel.findByPk(productId);
+    const product = await dataRepository.requireProductProductFindByPk(productModel, productId);
     if (!product) throw new AppError(404, 'PRODUCT_NOT_FOUND', 'Produk tidak ditemukan');
     return product;
   }
@@ -16,10 +16,7 @@ export function createProductUnitConversionService({
   return {
     async list(productId) {
       await requireProduct(productId);
-      return conversionModel.findAll({
-        where: { productId, active: true },
-        order: [['unitName', 'ASC'], ['id', 'ASC']]
-      });
+      return dataRepository.listProductUnitConversionFindAll(conversionModel, productId);
     },
 
     async create(productId, input) {
@@ -29,9 +26,9 @@ export function createProductUnitConversionService({
         throw new AppError(400, 'BASE_UNIT_CONVERSION_DUPLICATE', 'Nama unit konversi harus berbeda dari unit dasar produk');
       }
       try {
-        return await conversionModel.create({ id: randomUUID(), productId, unitName, baseQuantity: input.baseQuantity });
+        return await dataRepository.createProductUnitConversionCreate(conversionModel, productId, unitName, input);
       } catch (error) {
-        if (error instanceof UniqueConstraintError) {
+        if (dataRepository.createCondition(error)) {
           throw new AppError(409, 'UNIT_CONVERSION_EXISTS', 'Unit konversi tersebut sudah terdaftar untuk produk ini');
         }
         throw error;
@@ -39,45 +36,27 @@ export function createProductUnitConversionService({
     },
 
     async deactivate(productId, conversionId) {
-      const conversion = await conversionModel.findOne({ where: { id: conversionId, productId, active: true } });
+      const conversion = await dataRepository.deactivateProductUnitConversionFindOne(conversionModel, conversionId, productId);
       if (!conversion) throw new AppError(404, 'UNIT_CONVERSION_NOT_FOUND', 'Konversi unit tidak ditemukan');
-      await conversion.destroy();
+      await records.destroy(conversion);
     },
 
     async listForProductIds(productIds) {
       if (!productIds.length) return new Map();
-      const productRows = await productModel.findAll({
-        where: { id: { [Op.in]: productIds } },
-        attributes: ['id', 'unit'],
-        raw: true
-      });
-      const rows = await conversionModel.findAll({
-        where: { productId: { [Op.in]: productIds }, active: true },
-        order: [['unitName', 'ASC'], ['id', 'ASC']]
-      });
+      const productRows = await dataRepository.listForProductIdsProductFindAll(productModel, productIds);
+      const rows = await dataRepository.listForProductIdsProductUnitConversionFindAll(conversionModel, productIds);
       const result = new Map(productIds.map((id) => [String(id), []]));
       for (const row of rows) result.get(String(row.productId))?.push(row.get({ plain: true }));
 
       const baseCodes = [...new Set(productRows.map((product) => String(product.unit).trim().toLowerCase()))];
       if (!baseCodes.length) return result;
-      const baseUnits = await UnitOfMeasure.findAll({
-        where: { code: { [Op.in]: baseCodes }, active: true },
-        attributes: ['id', 'code'],
-        raw: true
-      });
+      const baseUnits = await dataRepository.listForProductIdsUnitOfMeasureFindAll(baseCodes);
       if (!baseUnits.length) return result;
       const baseUnitIds = baseUnits.map((unit) => unit.id);
-      const masterRows = await UnitConversion.findAll({
-        where: { toUnitId: { [Op.in]: baseUnitIds } },
-        raw: true
-      });
+      const masterRows = await dataRepository.listForProductIdsUnitConversionFindAll(baseUnitIds);
       if (!masterRows.length) return result;
       const relatedUnitIds = [...new Set(masterRows.flatMap((row) => [row.fromUnitId, row.toUnitId]))];
-      const relatedUnits = await UnitOfMeasure.findAll({
-        where: { id: { [Op.in]: relatedUnitIds }, active: true },
-        attributes: ['id', 'code', 'name'],
-        raw: true
-      });
+      const relatedUnits = await dataRepository.listForProductIdsUnitOfMeasureFindAll2(relatedUnitIds);
       const unitsById = new Map(relatedUnits.map((unit) => [String(unit.id), unit]));
       const baseUnitByCode = new Map(baseUnits.map((unit) => [String(unit.code).toLowerCase(), unit]));
       const productsById = new Map(productRows.map((product) => [String(product.id), product]));

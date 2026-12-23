@@ -6,8 +6,8 @@ import { DailyReportRunRepository } from '../repositories/daily-report-run-repos
 import { getReport } from './report-service.js';
 import { getDateInTimeZone } from '../utils/time-zone.js';
 import { operationsMonitoringService } from './operations-monitoring-service.js';
-import { sequelize } from '../config/database.js';
-import { QueryTypes } from 'sequelize';
+import { DailyReportRepository } from '../repositories/daily-report-repository.js';
+const sqlRepository = new DailyReportRepository();
 
 const runs = new DailyReportRunRepository();
 
@@ -77,14 +77,7 @@ export function branchDailyCloseEmailSection(closures = []) {
 }
 
 async function listBranchClosures(reportDate) {
-  return sequelize.query(
-    `SELECT b.code AS "branchCode", b.name AS "branchName", c.summary,
-            c.closing_note AS "closingNote"
-     FROM branch_daily_closures c JOIN store_branches b ON b.id = c.branch_id
-     WHERE c.business_date = CAST(:reportDate AS date)
-     ORDER BY b.name`,
-    { replacements: { reportDate }, type: QueryTypes.SELECT }
-  );
+  return sqlRepository.listBranchClosures({ reportDate });
 }
 
 export function createDailyReportJob({

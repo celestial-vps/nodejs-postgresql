@@ -10,8 +10,10 @@ import { logger } from '../config/logger.js';
 import { writeErrorLog } from '../utils/error-logger.js';
 import { operationsMonitoringService } from './operations-monitoring-service.js';
 import { fileURLToPath } from 'node:url';
+import { RestoreTestDatabaseRepository } from '../repositories/restore-test-database-repository.js';
 
 const executeFile = promisify(execFile);
+const restoreTestDatabases = new RestoreTestDatabaseRepository();
 const repositoryRoot = resolve(fileURLToPath(new URL('../..', import.meta.url)));
 const backupFilenamePattern = /^retail-pos-backup-(\d+)-([0-9a-f-]{36})\.dump$/;
 const dayInMilliseconds = 24 * 60 * 60 * 1000;
@@ -236,17 +238,14 @@ export function createDatabaseBackupService({
     try {
       await adminClient.connect();
       connected = true;
-      await adminClient.query(`CREATE DATABASE "${testDatabase}"`);
+      await restoreTestDatabases.createDatabase(adminClient, testDatabase);
       created = true;
       await restore(databaseConfig, testDatabase, backupPath, restoreBinary);
 
       const restoredClient = clientFactory(pgClientOptions(databaseConfig, testDatabase));
       try {
         await restoredClient.connect();
-        const verification = await restoredClient.query(
-          "SELECT COUNT(*)::int AS table_count FROM pg_catalog.pg_tables WHERE schemaname NOT IN ('pg_catalog', 'information_schema')"
-        );
-        const tableCount = Number(verification.rows[0]?.table_count ?? 0);
+        const tableCount = await restoreTestDatabases.countApplicationTables(restoredClient);
         if (tableCount === 0) throw new Error('Restore test completed but found no application tables.');
         result = {
           backupFileName: backup.fileName,
@@ -262,7 +261,7 @@ export function createDatabaseBackupService({
 
     if (created) {
       try {
-        await adminClient.query(`DROP DATABASE "${testDatabase}" WITH (FORCE)`);
+        await restoreTestDatabases.dropDatabase(adminClient, testDatabase);
       } catch (error) {
         cleanupError = error;
       }

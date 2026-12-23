@@ -1,24 +1,16 @@
-import { randomUUID } from 'node:crypto';
-import { Op } from 'sequelize';
 import { config } from '../config/env.js';
-import { ScheduledCustomReport } from '../config/models.js';
 import { AppError } from '../utils/errors.js';
+import { ScheduledCustomReportDataRepository } from '../repositories/scheduled-custom-report-data-repository.js';
+import { records } from '../repositories/record-repository.js';
+const dataRepository = new ScheduledCustomReportDataRepository();
 
 export function createScheduledCustomReportService({
-  reportModel = ScheduledCustomReport,
+  reportModel = ScheduledCustomReportDataRepository.models.ScheduledCustomReport,
   smtpConfigured = Boolean(config.smtp)
 } = {}) {
   return {
     async list({ page = 1, limit = 20, branchIds = null, userId } = {}) {
-      const result = await reportModel.findAndCountAll({
-        ...(Array.isArray(branchIds) ? { where: {
-          createdBy: userId,
-          branchId: { [Op.in]: branchIds }
-        } } : {}),
-        order: [['createdAt', 'DESC'], ['id', 'DESC']],
-        limit,
-        offset: (page - 1) * limit
-      });
+      const result = await dataRepository.listScheduledCustomReportFindAndCountAll(reportModel, branchIds, userId, limit, page);
       return {
         data: result.rows,
         pagination: { page, limit, total: result.count }
@@ -29,21 +21,13 @@ export function createScheduledCustomReportService({
       if (!smtpConfigured) {
         throw new AppError(503, 'REPORT_EMAIL_NOT_CONFIGURED', 'Konfigurasi email SMTP diperlukan untuk menjadwalkan laporan');
       }
-      return reportModel.create({
-        id: randomUUID(),
-        ...input,
-        active: true,
-        createdBy
-      });
+      return dataRepository.createScheduledCustomReportCreate(reportModel, input, createdBy);
     },
 
     async deactivate(id, userId, branchIds = null) {
-      const report = await reportModel.findOne({ where: {
-        id,
-        ...(Array.isArray(branchIds) ? { createdBy: userId, branchId: { [Op.in]: branchIds } } : {})
-      } });
+      const report = await dataRepository.deactivateScheduledCustomReportFindOne(reportModel, id, branchIds, userId);
       if (!report) throw new AppError(404, 'SCHEDULED_REPORT_NOT_FOUND', 'Jadwal laporan tidak ditemukan');
-      if (report.active) await report.update({ active: false });
+      if (report.active) await records.update(report, { active: false });
       return report;
     }
   };
