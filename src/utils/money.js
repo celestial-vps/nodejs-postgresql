@@ -24,7 +24,9 @@ export function percentageBasisPoints(value) {
 
 export function calculateSale({ items, discount, taxRate, tipAmount = '0', shippingAmount = '0', amountPaid, allowUnpaid = false }) {
   if (!Array.isArray(items) || items.length === 0) throw new TypeError('At least one item is required');
-  const maximumCents = 9_999_999_999;
+  // 999,999,999,999.99: matches the request schema limit; sale columns are numeric(19,2) and
+  // the cents value stays well inside Number.MAX_SAFE_INTEGER.
+  const maximumCents = 99_999_999_999_999;
   const subtotalCents = items.reduce((sum, item) => {
     if (!Number.isInteger(item.quantity) || item.quantity < 1) throw new TypeError('Invalid item quantity');
     const total = sum + toCents(item.salePrice) * item.quantity;

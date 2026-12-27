@@ -1,6 +1,13 @@
 import { Op, QueryTypes } from 'sequelize';
 import { sequelize } from '../config/database.js';
 import { Customer, EmailOutbox, OutboxEvent, Sale, SaleItem } from '../config/models.js';
+import { getCorrelationId } from '../utils/request-context.js';
+
+/** Records the current request's correlation id; the outbox publisher moves it to a Kafka header. */
+const withCorrelation = (payload) => {
+  const correlationId = getCorrelationId();
+  return correlationId ? { ...payload, correlationId } : payload;
+};
 
 export class SaleRepository {
   findById(id, transaction, lock = false) {
@@ -86,9 +93,14 @@ export class SaleRepository {
     await OutboxEvent.create({
       aggregateId: created.id,
       eventType: 'payment.requested',
-      payload: { ...event, saleId: created.id }
+      payload: withCorrelation({ ...event, saleId: created.id })
     }, { transaction });
     return this.findById(created.id, transaction);
+  }
+
+  /** Queues an integration event in the caller's transaction (transactional outbox). */
+  createOutboxEvent({ aggregateId, eventType, payload }, transaction) {
+    return OutboxEvent.create({ aggregateId, eventType, payload: withCorrelation(payload) }, { transaction });
   }
 
   createReceiptOutbox({ saleId, recipient, payload }, transaction) {
@@ -102,7 +114,7 @@ export class SaleRepository {
   async claimOutboxEvents(limit = 10, leaseSeconds = 30) {
     return sequelize.transaction(async (transaction) => {
       const events = await OutboxEvent.findAll({
-        where: { publishedAt: null, nextAttemptAt: { [Op.lte]: new Date() } },
+        where: { publishedAt: null, deadAt: null, nextAttemptAt: { [Op.lte]: new Date() } },
         order: [['createdAt', 'ASC']],
         limit,
         transaction,
@@ -124,11 +136,20 @@ export class SaleRepository {
     return OutboxEvent.update({ publishedAt: new Date() }, { where: { id, publishedAt: null } });
   }
 
-  rescheduleOutbox(id, attempts) {
+  rescheduleOutbox(id, attempts, error = null) {
     const delay = Math.min(60 * 60, 2 ** Math.min(attempts, 12));
     return OutboxEvent.update({
-      nextAttemptAt: new Date(Date.now() + delay * 1000)
+      nextAttemptAt: new Date(Date.now() + delay * 1000),
+      lastError: error ? String(error.message ?? error).slice(0, 1000) : null
     }, { where: { id, publishedAt: null } });
+  }
+
+  /** Stops retrying an event; it stays in the table (dead_at set) for inspection and manual replay. */
+  markOutboxDead(id, error) {
+    return OutboxEvent.update({
+      deadAt: new Date(),
+      lastError: String(error?.message ?? error).slice(0, 1000)
+    }, { where: { id, publishedAt: null, deadAt: null } });
   }
 
   getReport({ start, end, topLimit, branchIds = null }) {

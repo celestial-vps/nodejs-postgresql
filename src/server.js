@@ -1,7 +1,11 @@
 import { createServer } from 'node:http';
 import { Server as SocketServer } from 'socket.io';
 import { config } from './config/env.js';
-import { kafka, PAYMENT_TOPIC } from './config/kafka.js';
+import {
+  kafka, PAYMENT_DEAD_LETTER_TOPIC, PAYMENT_TOPIC, SALE_COMPLETED_DEAD_LETTER_TOPIC, SALE_COMPLETED_TOPIC
+} from './config/kafka.js';
+import { createDeadLetterHandler, NonRetryableMessageError } from './services/kafka-dead-letter.js';
+import { createSaleJournalHandler } from './services/sale-journal-consumer.js';
 import { logger } from './config/logger.js';
 import { redis } from './config/redis.js';
 import { sequelize } from './config/database.js';
@@ -11,21 +15,7 @@ import { createPaymentGateway } from './services/payment-gateway.js';
 import { createPaymentService } from './services/payment-service.js';
 import { setPaymentStatusPublisher } from './services/payment-status-publisher.js';
 import { startOutboxPublisher } from './services/outbox-service.js';
-import { createConfiguredEmailWorker } from './services/email-service.js';
-import { createConfiguredNotificationWorker } from './services/notification-service.js';
-import { createConfiguredDailyReportCron } from './services/daily-report-cron.js';
-import { createConfiguredScheduledCustomReportCron } from './services/scheduled-custom-report-cron.js';
-import { createConfiguredAssetDepreciationCron } from './services/asset-depreciation-cron.js';
-import { createConfiguredAccountingRecurringJournalCron } from './services/accounting-recurring-journal-cron.js';
-import { createConfiguredInventoryReservationMaintenanceCron } from './services/inventory-reservation-cron.js';
-import { createConfiguredReceivableReminderCron } from './services/receivable-reminder-cron.js';
-import { createLoyaltyPointsExpirationJob } from './services/loyalty-points-expiration-cron.js';
-import { createCustomerOrderScheduleJob } from './services/customer-order-schedule-cron.js';
-import { createConfiguredStoreTaskReminderCron } from './services/store-task-reminder-cron.js';
-import { createMarketplaceSyncCron } from './services/marketplace-sync-cron.js';
-import { createWebhookDeliveryCron } from './services/webhook-delivery-cron.js';
-import { createLayawayReminderCron } from './services/layaway-reminder-cron.js';
-import { databaseBackupService } from './services/database-backup-service.js';
+import { startBackgroundJobs } from './background-jobs.js';
 import { operationsMonitoringService } from './services/operations-monitoring-service.js';
 import { createMessage } from './services/chat-service.js';
 import { addSupportTicketMessage, getSupportTicketReadState, listSupportTicketMessages, markSupportTicketRead, processOverdueSupportTickets, setSupportTicketEventPublisher, setSupportTicketMessagePublisher } from './services/support-ticket-service.js';
@@ -35,23 +25,10 @@ import { requestSchemas } from './dto/request-schemas.js';
 const server = createServer(createApp());
 let producer;
 let consumer;
+let accountingConsumer;
 let admin;
 let stopOutboxPublisher = () => {};
-let stopEmailWorker = async () => {};
-let stopNotificationWorker = async () => {};
-let stopDailyReportCron = () => {};
-let stopScheduledCustomReportCron = () => {};
-let stopAssetDepreciationCron = () => {};
-let stopAccountingRecurringJournalCron = () => {};
-let stopInventoryReservationMaintenanceCron = () => {};
-let stopReceivableReminderCron = () => {};
-let stopLoyaltyPointsExpirationCron = () => {};
-let stopCustomerOrderScheduleCron = () => {};
-let stopStoreTaskReminderCron = () => {};
-let stopMarketplaceSyncCron = () => {};
-let stopWebhookDeliveryCron = () => {};
-let stopLayawayReminderCron = () => {};
-let stopDatabaseBackup = () => {};
+let stopBackgroundJobs = async () => {};
 let stopOperationsMonitoring = () => {};
 const io = new SocketServer(server, {
   cors: {
@@ -229,28 +206,75 @@ async function start() {
         'Kafka payment consumer crashed'
       );
     });
+    // Separate group: accounting reads the sale events at its own pace, so a slow or failing journal post never
+    // delays payment settlement (and the two can later move to separate services).
+    accountingConsumer = kafka.consumer({ groupId: config.KAFKA_ACCOUNTING_GROUP_ID });
+    accountingConsumer.on(accountingConsumer.events.CRASH, ({ payload }) => {
+      logger.error({ err: payload.error, restart: payload.restart }, 'Kafka accounting consumer crashed');
+      void operationsMonitoringService.reportJobFailure(payload.error, 'accounting-sale-journal-consumer');
+    });
     await producer.connect();
     await consumer.connect();
+    await accountingConsumer.connect();
     await admin.connect();
     await admin.createTopics({
       waitForLeaders: true,
-      topics: [{ topic: PAYMENT_TOPIC, numPartitions: 3, replicationFactor: 1 }]
+      topics: [
+        { topic: PAYMENT_TOPIC, numPartitions: 3, replicationFactor: 1 },
+        { topic: SALE_COMPLETED_TOPIC, numPartitions: 3, replicationFactor: 1 },
+        // One partition is enough: DLTs are low volume and read only for inspection or replay.
+        { topic: PAYMENT_DEAD_LETTER_TOPIC, numPartitions: 1, replicationFactor: 1 },
+        { topic: SALE_COMPLETED_DEAD_LETTER_TOPIC, numPartitions: 1, replicationFactor: 1 }
+      ]
     });
     await consumer.subscribe({ topic: PAYMENT_TOPIC, fromBeginning: true });
 
     const paymentService = createPaymentService(await createPaymentGateway());
+    const handleWithDeadLetter = createDeadLetterHandler({
+      producer,
+      deadLetterTopic: PAYMENT_DEAD_LETTER_TOPIC,
+      maxAttempts: config.KAFKA_CONSUMER_MAX_ATTEMPTS,
+      baseDelayMs: config.KAFKA_CONSUMER_RETRY_BASE_MS,
+      logger,
+      reportFailure: (error, job) => operationsMonitoringService.reportJobFailure(error, job)
+    });
     await consumer.run({
       autoCommit: false,
       eachMessage: async ({ topic, partition, message }) => {
-        const event = JSON.parse(message.value.toString());
-        const parsed = requestSchemas.paymentEvent.validate(event, { abortEarly: false });
-        if (parsed.error) throw new Error('Invalid payment event received from Kafka');
-        await paymentService.process({ saleId: parsed.value.saleId });
+        // Settling a payment is idempotent (it only acts on sales still `waiting`), so retries and DLT replays are safe.
+        await handleWithDeadLetter({ topic, partition, message }, async () => {
+          let event;
+          try {
+            event = JSON.parse(message.value.toString());
+          } catch (error) {
+            throw new NonRetryableMessageError('Payment event is not valid JSON', { cause: error });
+          }
+          const parsed = requestSchemas.paymentEvent.validate(event, { abortEarly: false });
+          if (parsed.error) throw new NonRetryableMessageError(`Invalid payment event: ${parsed.error.message}`);
+          await paymentService.process({ saleId: parsed.value.saleId });
+        });
         await consumer.commitOffsets([{
           topic,
           partition,
           offset: (BigInt(message.offset) + 1n).toString()
         }]);
+      }
+    });
+    await accountingConsumer.subscribe({ topic: SALE_COMPLETED_TOPIC, fromBeginning: true });
+    const handleSaleCompleted = createSaleJournalHandler();
+    const handleSaleWithDeadLetter = createDeadLetterHandler({
+      producer,
+      deadLetterTopic: SALE_COMPLETED_DEAD_LETTER_TOPIC,
+      maxAttempts: config.KAFKA_CONSUMER_MAX_ATTEMPTS,
+      baseDelayMs: config.KAFKA_CONSUMER_RETRY_BASE_MS,
+      logger,
+      reportFailure: (error, job) => operationsMonitoringService.reportJobFailure(error, job)
+    });
+    await accountingConsumer.run({
+      autoCommit: false,
+      eachMessage: async ({ topic, partition, message }) => {
+        await handleSaleWithDeadLetter({ topic, partition, message }, () => handleSaleCompleted(message.value));
+        await accountingConsumer.commitOffsets([{ topic, partition, offset: (BigInt(message.offset) + 1n).toString() }]);
       }
     });
     stopOutboxPublisher = startOutboxPublisher(producer);
@@ -259,47 +283,15 @@ async function start() {
     healthState.kafkaProducer = false;
     healthState.kafkaConsumer = false;
     logger.warn({ err: error }, 'Kafka unavailable; starting local API without payment processing');
-    await Promise.allSettled([consumer?.disconnect(), producer?.disconnect(), admin?.disconnect()]);
+    await Promise.allSettled([consumer?.disconnect(), accountingConsumer?.disconnect(), producer?.disconnect(), admin?.disconnect()]);
     producer = undefined;
     consumer = undefined;
+    accountingConsumer = undefined;
     admin = undefined;
   }
-  const emailWorker = createConfiguredEmailWorker();
-  if (emailWorker) {
-    emailWorker.start();
-    stopEmailWorker = () => emailWorker.stop();
-  }
-  const notificationWorker = createConfiguredNotificationWorker();
-  if (notificationWorker) {
-    notificationWorker.start();
-    stopNotificationWorker = () => notificationWorker.stop();
-  }
-  const dailyReportTask = createConfiguredDailyReportCron();
-  if (dailyReportTask) stopDailyReportCron = () => dailyReportTask.stop();
-  const scheduledCustomReportTask = createConfiguredScheduledCustomReportCron();
-  if (scheduledCustomReportTask) stopScheduledCustomReportCron = () => scheduledCustomReportTask.stop();
-  const assetDepreciationTask = createConfiguredAssetDepreciationCron();
-  if (assetDepreciationTask) stopAssetDepreciationCron = () => assetDepreciationTask.stop();
-  const recurringJournalTask = createConfiguredAccountingRecurringJournalCron();
-  if (recurringJournalTask) stopAccountingRecurringJournalCron = () => recurringJournalTask.stop();
-  const reservationMaintenanceTask = createConfiguredInventoryReservationMaintenanceCron();
-  if (reservationMaintenanceTask) stopInventoryReservationMaintenanceCron = () => reservationMaintenanceTask.stop();
-  const receivableReminderTask = createConfiguredReceivableReminderCron();
-  if (receivableReminderTask) stopReceivableReminderCron = () => receivableReminderTask.stop();
-  const loyaltyPointsExpirationTask = createLoyaltyPointsExpirationJob().start();
-  stopLoyaltyPointsExpirationCron = () => loyaltyPointsExpirationTask.stop();
-  const customerOrderScheduleTask = createCustomerOrderScheduleJob().start();
-  stopCustomerOrderScheduleCron = () => customerOrderScheduleTask.stop();
-  const storeTaskReminderTask = createConfiguredStoreTaskReminderCron();
-  stopStoreTaskReminderCron = () => storeTaskReminderTask.stop();
-  const marketplaceSyncTask = createMarketplaceSyncCron().start();
-  stopMarketplaceSyncCron = () => marketplaceSyncTask.stop();
-  const webhookDeliveryTask = createWebhookDeliveryCron().start();
-  stopWebhookDeliveryCron = () => webhookDeliveryTask.stop();
-  const layawayReminderTask = createLayawayReminderCron().start();
-  stopLayawayReminderCron = () => layawayReminderTask.stop();
-  const databaseBackupTask = databaseBackupService.start();
-  stopDatabaseBackup = () => databaseBackupTask.stop();
+  // Set RUN_BACKGROUND_JOBS=false when `npm run worker` runs them in a separate process.
+  if (config.RUN_BACKGROUND_JOBS) stopBackgroundJobs = startBackgroundJobs();
+  else logger.info('background jobs disabled in this process (RUN_BACKGROUND_JOBS=false)');
   const operationsMonitoringTask = operationsMonitoringService.start();
   stopOperationsMonitoring = () => operationsMonitoringTask.stop();
   server.listen(config.PORT, () => logger.info({ port: config.PORT }, 'POS API listening'));
@@ -316,27 +308,14 @@ async function start() {
     healthState.kafkaProducer = false;
     healthState.kafkaConsumer = false;
     stopOutboxPublisher();
-    stopDailyReportCron();
-    stopScheduledCustomReportCron();
-    stopAssetDepreciationCron();
-    stopAccountingRecurringJournalCron();
-    stopInventoryReservationMaintenanceCron();
-    stopReceivableReminderCron();
-    stopLoyaltyPointsExpirationCron();
-    stopCustomerOrderScheduleCron();
-    stopStoreTaskReminderCron();
-    stopMarketplaceSyncCron();
-    stopWebhookDeliveryCron();
-    stopLayawayReminderCron();
-    stopDatabaseBackup();
     stopOperationsMonitoring();
     clearInterval(supportSlaTimer);
-    await stopEmailWorker();
-    await stopNotificationWorker();
+    await stopBackgroundJobs();
     server.close();
     io.close();
     await Promise.allSettled([
       consumer?.disconnect(),
+      accountingConsumer?.disconnect(),
       producer?.disconnect(),
       admin?.disconnect(),
       redis.quit(),
@@ -350,23 +329,11 @@ async function start() {
 start().catch(async (error) => {
   logger.fatal({ err: error }, 'failed to start POS API');
   stopOutboxPublisher();
-  stopDailyReportCron();
-  stopScheduledCustomReportCron();
-  stopAssetDepreciationCron();
-  stopAccountingRecurringJournalCron();
-  stopInventoryReservationMaintenanceCron();
-  stopReceivableReminderCron();
-  stopLoyaltyPointsExpirationCron();
-  stopCustomerOrderScheduleCron();
-  stopMarketplaceSyncCron();
-  stopWebhookDeliveryCron();
-  stopLayawayReminderCron();
-  stopDatabaseBackup();
   stopOperationsMonitoring();
-  await stopEmailWorker();
-  await stopNotificationWorker();
+  await stopBackgroundJobs();
   await Promise.allSettled([
     consumer?.disconnect(),
+    accountingConsumer?.disconnect(),
     producer?.disconnect(),
     admin?.disconnect(),
     redis.quit(),

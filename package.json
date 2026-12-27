@@ -9,6 +9,8 @@
   "scripts": {
     "start": "node --env-file=.env src/server.js",
     "dev": "node --env-file=.env --watch src/server.js",
+    "worker": "node --env-file=.env src/worker.js",
+    "worker:dev": "node --env-file=.env --watch src/worker.js",
     "dev:docker": "docker compose up --build",
     "start:production": "node --env-file=.env.production src/server.js",
     "prod:docker": "docker compose -f docker-compose.production.yml up -d --build",
@@ -71,6 +73,7 @@
     "pg-hstore": "^2.3.4",
     "pino": "^9.6.0",
     "pino-http": "^10.4.0",
+    "prom-client": "^15.1.3",
     "sequelize": "^6.37.5",
     "socket.io": "^4.8.1"
   },

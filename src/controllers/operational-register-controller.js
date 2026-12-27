@@ -27,6 +27,11 @@ export const createOperationalRecord = asyncHandler(async (request, response) =>
   )));
 });
 
+export const lookupOperationalReference = asyncHandler(async (request, response) => {
+  response.json(successResponse(await operationalRegisterService.lookup(
+    request.operationalModule, request.params.fieldKey, request.validatedQuery.search
+  )));
+});
 export const reviewOperationalRecord = asyncHandler(async (request, response) => {
   response.json(successResponse(await operationalRegisterService.review(
     request.operationalModule, request.params.id, request.body, request.user.id

@@ -82,6 +82,16 @@ import internalWorkflowRoutes from './routes/internal-workflow-routes.js';
 import { createAuditTrailMiddleware } from './middleware/audit-trail.js';
 import { requestSchemas } from './dto/request-schemas.js';
 import { successResponse } from './utils/api-response.js';
+import { correlationIdMiddleware } from './middleware/correlation-id.js';
+import { httpMetricsMiddleware, registerRuntimeGauges, registry as metricsRegistry } from './config/metrics.js';
+import { createHash, timingSafeEqual } from 'node:crypto';
+
+/** Constant-time comparison of `Authorization: Bearer <token>` against the configured token. */
+function bearerMatches(header, expected) {
+  const supplied = typeof header === 'string' && header.startsWith('Bearer ') ? header.slice(7) : '';
+  const digest = (value) => createHash('sha256').update(value).digest();
+  return supplied !== '' && timingSafeEqual(digest(supplied), digest(expected));
+}
 
 export const healthState = { kafkaProducer: false, kafkaConsumer: false };
 
@@ -96,12 +106,20 @@ export function createApp() {
       if (!origin || config.corsOrigins.includes(origin)) return callback(null, true);
       return callback(new AppError(403, 'CORS_ORIGIN_DENIED', 'Origin is not allowed'));
     },
-    credentials: true
+    credentials: true,
+    // Lets the browser read the id to show it in error reports.
+    exposedHeaders: ['X-Correlation-ID']
   }));
+  app.use(correlationIdMiddleware());
+  app.use(httpMetricsMiddleware());
   app.use(compression({ threshold: 1024 }));
   app.use(express.json({ limit: '64kb', strict: true }));
   app.use(express.urlencoded({ extended: false, limit: '16kb' }));
-  app.use(pinoHttp({ logger, autoLogging: { ignore: (request) => request.url.startsWith('/health/') } }));
+  app.use(pinoHttp({
+    logger,
+    genReqId: (request) => request.correlationId,
+    autoLogging: { ignore: (request) => request.url.startsWith('/health/') || request.url === '/metrics' }
+  }));
   app.use(createAuditTrailMiddleware());
   app.use('/uploads', express.static(config.uploadsDir, {
     dotfiles: 'deny',
@@ -110,6 +128,25 @@ export function createApp() {
   }));
 
   app.get('/health/live', (request, response) => response.json(successResponse({ status: 'ok' })));
+  // Prometheus scrape endpoint: off unless METRICS_TOKEN is set, then only with `Authorization: Bearer <token>`.
+  registerRuntimeGauges({
+    pool: () => sequelize.connectionManager.pool ?? null,
+    outbox: async () => {
+      const [row] = await sequelize.query(`SELECT
+          count(*) FILTER (WHERE published_at IS NULL AND dead_at IS NULL)::int AS pending,
+          count(*) FILTER (WHERE dead_at IS NOT NULL)::int AS dead
+        FROM outbox_events`, { type: 'SELECT' });
+      return row;
+    }
+  });
+  app.get('/metrics', async (request, response, next) => {
+    if (!config.METRICS_TOKEN) return next(new AppError(404, 'NOT_FOUND', 'Route not found'));
+    if (!bearerMatches(request.headers.authorization, config.METRICS_TOKEN)) {
+      return next(new AppError(401, 'METRICS_UNAUTHORIZED', 'Metrics token required'));
+    }
+    response.set('Content-Type', metricsRegistry.contentType);
+    response.send(await metricsRegistry.metrics());
+  });
   app.get('/health/ready', async (request, response) => {
     const checks = await Promise.allSettled([sequelize.authenticate(), redis.ping()]);
     const services = {

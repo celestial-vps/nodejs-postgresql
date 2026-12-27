@@ -49,6 +49,25 @@ export class ProductRepository {
     return Product.findOne({ where: { barcode }, attributes: ['id', 'barcode'] });
   }
 
+  /**
+   * Active product whose SKU (case-insensitive), primary barcode, or active barcode alias equals `code` exactly.
+   * Barcode matches win over SKU matches. Returns `{ id, sellable }` or null; `sellable` is false for a parent
+   * product that has variants.
+   */
+  async findActiveIdByCode(code) {
+    const [row] = await sequelize.query(`SELECT p.id,
+        NOT EXISTS (SELECT 1 FROM product_variants pv WHERE pv.product_id = p.id) AS sellable
+      FROM products p
+      WHERE p.active = true AND (
+        p.barcode = :code
+        OR EXISTS (SELECT 1 FROM product_barcode_aliases a WHERE a.product_id = p.id AND a.active = true AND a.barcode = :code)
+        OR LOWER(p.sku) = LOWER(:code)
+      )
+      ORDER BY (LOWER(p.sku) = LOWER(:code)) ASC
+      LIMIT 1`, { replacements: { code }, type: QueryTypes.SELECT });
+    return row ?? null;
+  }
+
   hasVariants(parentProductId) {
     return Product.count({ where: { parentProductId } }).then((count) => count > 0);
   }

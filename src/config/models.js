@@ -1,4 +1,5 @@
 import { DataTypes } from 'sequelize';
+import { decryptField } from '../utils/field-crypto.js';
 import { sequelize } from './database.js';
 
 export const UserRole = sequelize.define('UserRole', {
@@ -155,8 +156,8 @@ export const Product = sequelize.define('Product', {
   description: { type: DataTypes.TEXT, allowNull: true },
   warrantyDays: { type: DataTypes.INTEGER, allowNull: false, defaultValue: 0, field: 'warranty_days' },
   shippingWeightKg: { type: DataTypes.DECIMAL(10, 3), allowNull: false, defaultValue: 0, field: 'shipping_weight_kg' },
-  salePrice: { type: DataTypes.DECIMAL(10, 2), allowNull: false, field: 'sale_price' },
-  costPrice: { type: DataTypes.DECIMAL(10, 2), allowNull: false, field: 'cost_price' },
+  salePrice: { type: DataTypes.DECIMAL(19, 2), allowNull: false, field: 'sale_price' },
+  costPrice: { type: DataTypes.DECIMAL(19, 2), allowNull: false, field: 'cost_price' },
   stock: { type: DataTypes.INTEGER, allowNull: false, defaultValue: 0 },
   trackingMode: { type: DataTypes.STRING(20), allowNull: false, defaultValue: 'none', field: 'tracking_mode' },
   minStock: { type: DataTypes.INTEGER, allowNull: false, defaultValue: 0, field: 'min_stock' },
@@ -239,9 +240,12 @@ export const Customer = sequelize.define('Customer', {
   creditTermDays: { type: DataTypes.INTEGER, allowNull: false, defaultValue: 30, field: 'credit_term_days' },
   imageUrl: { type: DataTypes.STRING(500), allowNull: true, field: 'image_url' },
   salesmanId: { type: DataTypes.UUID, allowNull: true, field: 'salesman_id' },
-  npwp: { type: DataTypes.STRING(16), allowNull: true },
-  nik: { type: DataTypes.STRING(16), allowNull: true },
-  nitku: { type: DataTypes.STRING(22), allowNull: true },
+  // Encrypted at rest (utils/field-crypto.js); repositories encrypt on write, these getters decrypt on read.
+  npwp: { type: DataTypes.STRING(512), allowNull: true, get() { return decryptField(this.getDataValue('npwp')); } },
+  nik: { type: DataTypes.STRING(512), allowNull: true, get() { return decryptField(this.getDataValue('nik')); } },
+  nitku: { type: DataTypes.STRING(512), allowNull: true, get() { return decryptField(this.getDataValue('nitku')); } },
+  npwpHash: { type: DataTypes.STRING(64), allowNull: true, field: 'npwp_hash' },
+  nikHash: { type: DataTypes.STRING(64), allowNull: true, field: 'nik_hash' },
   taxName: { type: DataTypes.STRING(160), allowNull: true, field: 'tax_name' },
   taxAddress: { type: DataTypes.STRING(500), allowNull: true, field: 'tax_address' },
   isPkp: { type: DataTypes.BOOLEAN, allowNull: false, defaultValue: false, field: 'is_pkp' },
@@ -282,9 +286,12 @@ export const Vendor = sequelize.define('Vendor', {
   email: { type: DataTypes.STRING(254), allowNull: true },
   address: { type: DataTypes.STRING(500), allowNull: true },
   notes: { type: DataTypes.TEXT, allowNull: true },
-  npwp: { type: DataTypes.STRING(16), allowNull: true },
-  nik: { type: DataTypes.STRING(16), allowNull: true },
-  nitku: { type: DataTypes.STRING(22), allowNull: true },
+  // Encrypted at rest (utils/field-crypto.js); repositories encrypt on write, these getters decrypt on read.
+  npwp: { type: DataTypes.STRING(512), allowNull: true, get() { return decryptField(this.getDataValue('npwp')); } },
+  nik: { type: DataTypes.STRING(512), allowNull: true, get() { return decryptField(this.getDataValue('nik')); } },
+  nitku: { type: DataTypes.STRING(512), allowNull: true, get() { return decryptField(this.getDataValue('nitku')); } },
+  npwpHash: { type: DataTypes.STRING(64), allowNull: true, field: 'npwp_hash' },
+  nikHash: { type: DataTypes.STRING(64), allowNull: true, field: 'nik_hash' },
   taxName: { type: DataTypes.STRING(160), allowNull: true, field: 'tax_name' },
   taxAddress: { type: DataTypes.STRING(500), allowNull: true, field: 'tax_address' },
   isPkp: { type: DataTypes.BOOLEAN, allowNull: false, defaultValue: false, field: 'is_pkp' },
@@ -300,7 +307,7 @@ export const RawMaterial = sequelize.define('RawMaterial', {
   unit: { type: DataTypes.STRING(30), allowNull: false },
   stock: { type: DataTypes.DECIMAL(12, 3), allowNull: false, defaultValue: 0 },
   reorderLevel: { type: DataTypes.DECIMAL(12, 3), allowNull: false, defaultValue: 0, field: 'reorder_level' },
-  unitCost: { type: DataTypes.DECIMAL(10, 2), allowNull: false, field: 'unit_cost' },
+  unitCost: { type: DataTypes.DECIMAL(19, 2), allowNull: false, field: 'unit_cost' },
   trackingMode: { type: DataTypes.STRING(20), allowNull: false, defaultValue: 'none', field: 'tracking_mode' },
   storageLocation: { type: DataTypes.STRING(160), allowNull: true, field: 'storage_location' },
   preferredVendorId: { type: DataTypes.UUID, allowNull: true, field: 'preferred_vendor_id' },
@@ -311,8 +318,8 @@ export const SupplierCostChangeRequest = sequelize.define('SupplierCostChangeReq
   id: { type: DataTypes.UUID, primaryKey: true },
   rawMaterialId: { type: DataTypes.UUID, allowNull: false, field: 'raw_material_id' },
   vendorId: { type: DataTypes.UUID, allowNull: false, field: 'vendor_id' },
-  currentUnitCost: { type: DataTypes.DECIMAL(10, 2), allowNull: false, field: 'current_unit_cost' },
-  proposedUnitCost: { type: DataTypes.DECIMAL(10, 2), allowNull: false, field: 'proposed_unit_cost' },
+  currentUnitCost: { type: DataTypes.DECIMAL(19, 2), allowNull: false, field: 'current_unit_cost' },
+  proposedUnitCost: { type: DataTypes.DECIMAL(19, 2), allowNull: false, field: 'proposed_unit_cost' },
   changePercent: { type: DataTypes.DECIMAL(9, 4), allowNull: false, field: 'change_percent' },
   reason: { type: DataTypes.STRING(1000), allowNull: false },
   status: { type: DataTypes.STRING(12), allowNull: false, defaultValue: 'pending' },
@@ -360,7 +367,7 @@ export const PurchaseItem = sequelize.define('PurchaseItem', {
   materialName: { type: DataTypes.STRING(160), allowNull: false, field: 'material_name' },
   sku: { type: DataTypes.STRING(80), allowNull: false },
   quantity: { type: DataTypes.DECIMAL(12, 3), allowNull: false },
-  unitCost: { type: DataTypes.DECIMAL(10, 2), allowNull: false, field: 'unit_cost' },
+  unitCost: { type: DataTypes.DECIMAL(19, 2), allowNull: false, field: 'unit_cost' },
   lineTotal: { type: DataTypes.DECIMAL(12, 2), allowNull: false, field: 'line_total' },
   lotNumber: { type: DataTypes.STRING(100), allowNull: true, field: 'lot_number' },
   expiryDate: { type: DataTypes.DATEONLY, allowNull: true, field: 'expiry_date' }
@@ -464,7 +471,7 @@ export const InventoryLoss = sequelize.define('InventoryLoss', {
   rawMaterialId: { type: DataTypes.UUID, allowNull: true, field: 'raw_material_id' },
   itemName: { type: DataTypes.STRING(160), allowNull: false, field: 'item_name' },
   quantity: { type: DataTypes.DECIMAL(12, 3), allowNull: false },
-  unitCost: { type: DataTypes.DECIMAL(10, 2), allowNull: false, field: 'unit_cost' },
+  unitCost: { type: DataTypes.DECIMAL(19, 2), allowNull: false, field: 'unit_cost' },
   totalCost: { type: DataTypes.DECIMAL(12, 2), allowNull: false, field: 'total_cost' },
   reason: { type: DataTypes.ENUM('expired', 'damaged'), allowNull: false },
   occurredAt: { type: DataTypes.DATEONLY, allowNull: false, field: 'occurred_at' },
@@ -482,7 +489,7 @@ export const Equipment = sequelize.define('Equipment', {
   manufacturer: { type: DataTypes.STRING(100), allowNull: true },
   model: { type: DataTypes.STRING(100), allowNull: true },
   purchaseDate: { type: DataTypes.DATEONLY, allowNull: true, field: 'purchase_date' },
-  purchaseCost: { type: DataTypes.DECIMAL(10, 2), allowNull: false, field: 'purchase_cost' },
+  purchaseCost: { type: DataTypes.DECIMAL(19, 2), allowNull: false, field: 'purchase_cost' },
   warrantyUntil: { type: DataTypes.DATEONLY, allowNull: true, field: 'warranty_until' },
   lastMaintenanceDate: { type: DataTypes.DATEONLY, allowNull: true, field: 'last_maintenance_date' },
   nextMaintenanceDate: { type: DataTypes.DATEONLY, allowNull: true, field: 'next_maintenance_date' },
@@ -628,21 +635,21 @@ export const Sale = sequelize.define('Sale', {
   paymentReference: { type: DataTypes.STRING(160), allowNull: true, field: 'payment_reference' },
   loyaltyPointsRedeemed: { type: DataTypes.INTEGER, allowNull: false, defaultValue: 0, field: 'loyalty_points_redeemed' },
   loyaltyPointsEarned: { type: DataTypes.INTEGER, allowNull: false, defaultValue: 0, field: 'loyalty_points_earned' },
-  subtotal: { type: DataTypes.DECIMAL(10, 2), allowNull: false },
+  subtotal: { type: DataTypes.DECIMAL(19, 2), allowNull: false },
   discountType: { type: DataTypes.ENUM('percent', 'amount'), allowNull: false, field: 'discount_type' },
-  discountValue: { type: DataTypes.DECIMAL(10, 2), allowNull: false, field: 'discount_value' },
-  discountAmount: { type: DataTypes.DECIMAL(10, 2), allowNull: false, field: 'discount_amount' },
+  discountValue: { type: DataTypes.DECIMAL(19, 2), allowNull: false, field: 'discount_value' },
+  discountAmount: { type: DataTypes.DECIMAL(19, 2), allowNull: false, field: 'discount_amount' },
   taxRate: { type: DataTypes.DECIMAL(5, 2), allowNull: false, field: 'tax_rate' },
-  taxAmount: { type: DataTypes.DECIMAL(10, 2), allowNull: false, field: 'tax_amount' },
-  tipAmount: { type: DataTypes.DECIMAL(10, 2), allowNull: false, defaultValue: 0, field: 'tip_amount' },
-  shippingAmount: { type: DataTypes.DECIMAL(10, 2), allowNull: false, defaultValue: 0, field: 'shipping_amount' },
+  taxAmount: { type: DataTypes.DECIMAL(19, 2), allowNull: false, field: 'tax_amount' },
+  tipAmount: { type: DataTypes.DECIMAL(19, 2), allowNull: false, defaultValue: 0, field: 'tip_amount' },
+  shippingAmount: { type: DataTypes.DECIMAL(19, 2), allowNull: false, defaultValue: 0, field: 'shipping_amount' },
   paymentMethod: { type: DataTypes.STRING(30), allowNull: false, defaultValue: 'cash', field: 'payment_method' },
   paymentBreakdown: { type: DataTypes.JSONB, allowNull: false, defaultValue: [], field: 'payment_breakdown' },
   splitBillGroupId: { type: DataTypes.UUID, allowNull: true, field: 'split_bill_group_id' },
   splitBillLabel: { type: DataTypes.STRING(80), allowNull: true, field: 'split_bill_label' },
-  total: { type: DataTypes.DECIMAL(10, 2), allowNull: false },
-  amountPaid: { type: DataTypes.DECIMAL(10, 2), allowNull: false, field: 'amount_paid' },
-  changeDue: { type: DataTypes.DECIMAL(10, 2), allowNull: false, field: 'change_due' },
+  total: { type: DataTypes.DECIMAL(19, 2), allowNull: false },
+  amountPaid: { type: DataTypes.DECIMAL(19, 2), allowNull: false, field: 'amount_paid' },
+  changeDue: { type: DataTypes.DECIMAL(19, 2), allowNull: false, field: 'change_due' },
   customerEmail: { type: DataTypes.STRING(254), allowNull: true, field: 'customer_email' },
   customerPhone: { type: DataTypes.STRING(20), allowNull: true, field: 'customer_phone' },
   customerWhatsappOptIn: { type: DataTypes.BOOLEAN, allowNull: false, defaultValue: false, field: 'customer_whatsapp_opt_in' },
@@ -734,7 +741,7 @@ export const PosPromotion = sequelize.define('PosPromotion', {
   name: { type: DataTypes.STRING(120), allowNull: false },
   code: { type: DataTypes.STRING(40), allowNull: true },
   promotionType: { type: DataTypes.STRING(16), allowNull: false, field: 'promotion_type' },
-  value: { type: DataTypes.DECIMAL(10, 2), allowNull: false },
+  value: { type: DataTypes.DECIMAL(19, 2), allowNull: false },
   productId: { type: DataTypes.UUID, allowNull: true, field: 'product_id' },
   bundleItems: { type: DataTypes.JSONB, allowNull: true, field: 'bundle_items' },
   minimumSubtotal: { type: DataTypes.DECIMAL(12, 2), allowNull: false, defaultValue: 0, field: 'minimum_subtotal' },
@@ -754,7 +761,7 @@ export const CrmCampaign = sequelize.define('CrmCampaign', {
   channel: { type: DataTypes.STRING(12), allowNull: false },
   message: { type: DataTypes.STRING(1000), allowNull: false },
   offerType: { type: DataTypes.STRING(12), allowNull: false, field: 'offer_type' },
-  offerValue: { type: DataTypes.DECIMAL(10, 2), allowNull: false, field: 'offer_value' },
+  offerValue: { type: DataTypes.DECIMAL(19, 2), allowNull: false, field: 'offer_value' },
   minimumSubtotal: { type: DataTypes.DECIMAL(12, 2), allowNull: false, defaultValue: 0, field: 'minimum_subtotal' },
   couponCode: { type: DataTypes.STRING(40), allowNull: false, unique: true, field: 'coupon_code' },
   startsAt: { type: DataTypes.DATE, allowNull: false, field: 'starts_at' },
@@ -929,7 +936,7 @@ export const PosOfflineSubmission = sequelize.define('PosOfflineSubmission', {
 
 export const PosBusinessPolicy = sequelize.define('PosBusinessPolicy', {
   id: { type: DataTypes.SMALLINT, primaryKey: true },
-  currencyPerPoint: { type: DataTypes.DECIMAL(10, 2), allowNull: false, field: 'currency_per_point' },
+  currencyPerPoint: { type: DataTypes.DECIMAL(19, 2), allowNull: false, field: 'currency_per_point' },
   spendPerEarnedPoint: { type: DataTypes.DECIMAL(12, 2), allowNull: false, field: 'spend_per_earned_point' },
   silverTierPoints: { type: DataTypes.INTEGER, allowNull: false, field: 'silver_tier_points' },
   goldTierPoints: { type: DataTypes.INTEGER, allowNull: false, field: 'gold_tier_points' },
@@ -945,7 +952,7 @@ export const PosPriceRule = sequelize.define('PosPriceRule', {
   customerId: { type: DataTypes.UUID, allowNull: true, field: 'customer_id' },
   warehouseId: { type: DataTypes.UUID, allowNull: true, field: 'warehouse_id' },
   channel: { type: DataTypes.STRING(20), allowNull: false },
-  unitPrice: { type: DataTypes.DECIMAL(10, 2), allowNull: false, field: 'unit_price' },
+  unitPrice: { type: DataTypes.DECIMAL(19, 2), allowNull: false, field: 'unit_price' },
   minimumQuantity: { type: DataTypes.INTEGER, allowNull: false, defaultValue: 1, field: 'minimum_quantity' },
   effectiveFrom: { type: DataTypes.DATEONLY, allowNull: false, field: 'effective_from' },
   effectiveTo: { type: DataTypes.DATEONLY, allowNull: true, field: 'effective_to' },
@@ -1931,10 +1938,10 @@ export const SaleItem = sequelize.define('SaleItem', {
   sku: { type: DataTypes.STRING(80), allowNull: false },
   warrantyDays: { type: DataTypes.INTEGER, allowNull: false, defaultValue: 0, field: 'warranty_days' },
   itemNote: { type: DataTypes.STRING(500), allowNull: true, field: 'item_note' },
-  unitPrice: { type: DataTypes.DECIMAL(10, 2), allowNull: false, field: 'unit_price' },
-  costPrice: { type: DataTypes.DECIMAL(10, 2), allowNull: false, field: 'cost_price' },
+  unitPrice: { type: DataTypes.DECIMAL(19, 2), allowNull: false, field: 'unit_price' },
+  costPrice: { type: DataTypes.DECIMAL(19, 2), allowNull: false, field: 'cost_price' },
   quantity: { type: DataTypes.INTEGER, allowNull: false },
-  lineTotal: { type: DataTypes.DECIMAL(10, 2), allowNull: false, field: 'line_total' }
+  lineTotal: { type: DataTypes.DECIMAL(19, 2), allowNull: false, field: 'line_total' }
 }, { tableName: 'sale_items', underscored: true, timestamps: true });
 
 export const ProductWarrantyClaim = sequelize.define('ProductWarrantyClaim', {
@@ -2067,7 +2074,10 @@ export const OutboxEvent = sequelize.define('OutboxEvent', {
   payload: { type: DataTypes.JSONB, allowNull: false },
   attempts: { type: DataTypes.INTEGER, allowNull: false, defaultValue: 0 },
   nextAttemptAt: { type: DataTypes.DATE, allowNull: false, defaultValue: DataTypes.NOW, field: 'next_attempt_at' },
-  publishedAt: { type: DataTypes.DATE, allowNull: true, field: 'published_at' }
+  publishedAt: { type: DataTypes.DATE, allowNull: true, field: 'published_at' },
+  /** Set when publishing gave up after OUTBOX_MAX_ATTEMPTS; the event is no longer claimed. */
+  deadAt: { type: DataTypes.DATE, allowNull: true, field: 'dead_at' },
+  lastError: { type: DataTypes.STRING(1000), allowNull: true, field: 'last_error' }
 }, { tableName: 'outbox_events', underscored: true, timestamps: true });
 
 export const EmailOutbox = sequelize.define('EmailOutbox', {

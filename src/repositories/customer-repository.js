@@ -1,6 +1,7 @@
 import { pageOptions } from './resource-list-query.js';
 import { Customer, User, UserRole } from '../config/models.js';
 import { pagedResult, searchWhere } from './resource-list-query.js';
+import { encryptTaxIdentity } from '../utils/field-crypto.js';
 
 export class CustomerRepository {
   findActiveSalesman(id, transaction) {
@@ -56,11 +57,11 @@ export class CustomerRepository {
   }
 
   create(values, transaction) {
-    return Customer.create(values, { transaction });
+    return Customer.create(encryptTaxIdentity(values), { transaction });
   }
 
   async update(id, values, transaction) {
-    const [count] = await Customer.update(values, { where: { id }, transaction });
+    const [count] = await Customer.update(encryptTaxIdentity(values), { where: { id }, transaction });
     return count ? this.findById(id, transaction) : null;
   }
 

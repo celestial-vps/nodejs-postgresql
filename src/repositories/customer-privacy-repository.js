@@ -1,5 +1,6 @@
 import { fn, col, where as sqlWhere, Op } from 'sequelize';
 import { sequelize } from '../config/database.js';
+import { decryptTaxIdentity } from '../utils/field-crypto.js';
 import {
   AccountingOpenItem, Customer, CustomerPrivacyRequest, Sale, SaleItem, SaleReturn, SupportTicket, ProductWarrantyClaim, PosGiftCard,
   CustomerOrderSchedule, CustomerAddress, LoyaltyReward, LoyaltyRewardRedemption, LoyaltyTransaction, CustomerStoreCreditTransaction,
@@ -65,7 +66,7 @@ export class CustomerPrivacyRepository {
     return [{ total }];
   }
   statementUpdateCustomers(params = {}, transaction = undefined) {
-    return Customer.update({ name: 'Pelanggan teranonimkan', phone: null, email: null, address: null, notes: null, customerCode: null, customerType: null, companyName: null, latitude: null, longitude: null, imageUrl: null, npwp: null, nik: null, nitku: null, taxName: null, taxAddress: null, isPkp: false, active: false }, { where: { id: params.customerId }, transaction });
+    return Customer.update({ name: 'Pelanggan teranonimkan', phone: null, email: null, address: null, notes: null, customerCode: null, customerType: null, companyName: null, latitude: null, longitude: null, imageUrl: null, npwp: null, nik: null, nitku: null, npwpHash: null, nikHash: null, taxName: null, taxAddress: null, isPkp: false, active: false }, { where: { id: params.customerId }, transaction });
   }
   /** Anonymises the requester's account and bumps auth_version so existing sessions stop working. */
   async statementUpdateUsers(params = {}, transaction = undefined) {
@@ -107,8 +108,10 @@ export class CustomerPrivacyRepository {
   exportCustomerDataCustomerPrivacyRequests(params = {}, transaction = undefined) {
     return CustomerPrivacyRequest.findAll({ attributes: ['id'], where: { id: params.requestId, customerId: params.customerId, requestType: 'access', status: { [Op.in]: ['approved', 'completed'] } }, raw: true, transaction });
   }
-  exportCustomerDataCustomers(params = {}, transaction = undefined) {
-    return Customer.findAll({ attributes: ['id', 'name', 'phone', 'email', 'address', 'customerCode', 'customerType', 'companyName', 'npwp', 'nik', 'nitku', 'taxName', 'taxAddress', 'isPkp', 'createdAt', 'updatedAt'], where: { id: params.customerId }, raw: true, transaction });
+  async exportCustomerDataCustomers(params = {}, transaction = undefined) {
+    // raw rows bypass the model getters, so decrypt the tax identity explicitly for the customer's own export.
+    const rows = await Customer.findAll({ attributes: ['id', 'name', 'phone', 'email', 'address', 'customerCode', 'customerType', 'companyName', 'npwp', 'nik', 'nitku', 'taxName', 'taxAddress', 'isPkp', 'createdAt', 'updatedAt'], where: { id: params.customerId }, raw: true, transaction });
+    return rows.map(decryptTaxIdentity);
   }
   exportCustomerDataCustomerAddresses(params = {}, transaction = undefined) {
     return CustomerAddress.findAll({ attributes: ['label', 'recipientName', 'phone', 'address', 'city', 'province', 'postalCode', 'notes', 'isDefault', 'createdAt'], where: { customerId: params.customerId }, order: [['createdAt', 'DESC']], raw: true, transaction });

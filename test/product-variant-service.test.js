@@ -9,7 +9,9 @@ function productService(parent) {
       findById: async () => parent,
       create: async (values) => { created = values; return values; },
       findActiveCategory: async () => null,
-      findActiveVendor: async () => null
+      findActiveVendor: async () => null,
+      findBySkus: async () => [],
+      findByPrimaryBarcode: async () => null
     }
   });
   return { service, get created() { return created; } };

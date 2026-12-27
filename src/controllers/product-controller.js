@@ -29,6 +29,14 @@ export const list = asyncHandler(async (request, response) => {
   response.json(await formatResult());
 });
 
+export const lookup = asyncHandler(async (request, response) => {
+  const isAdmin = request.user?.role === 'admin';
+  response.json(successResponse(productDto(
+    await productService.lookupProductByCode(request.validatedQuery.code),
+    { includeCostPrice: isAdmin, includeInventoryDetails: Boolean(request.user) }
+  )));
+});
+
 export const listDataQuality = asyncHandler(async (request, response) => {
   response.json(successResponse(await productService.listProductDataQuality(request.validatedQuery)));
 });

@@ -8,12 +8,17 @@ const multilineText = (max) => Joi.string().trim().min(1).max(max)
 const decimalString = ({ maximum = 99999999.99 } = {}) => Joi.any().custom((value, helpers) => {
   if (typeof value !== 'string' && typeof value !== 'number') return helpers.error('any.invalid');
   const normalized = String(value);
-  if (!/^\d{1,8}(\.\d{1,2})?$/.test(normalized) || Number(normalized) > maximum) {
+  if (!/^\d{1,15}(\.\d{1,2})?$/.test(normalized) || Number(normalized) > maximum) {
     return helpers.error('any.invalid');
   }
   return normalized;
 }).messages({ 'any.invalid': 'must be a non-negative amount with at most two decimals' });
+/** POS sale amounts and product prices; sale columns are numeric(19,2), related columns at least numeric(14,2). */
+const saleAmount = () => decimalString({ maximum: 999999999999.99 });
 const positiveAmount = decimalString().custom((value, helpers) =>
+  Number(value) > 0 ? value : helpers.error('number.positive')
+);
+const positiveSaleAmount = saleAmount().custom((value, helpers) =>
   Number(value) > 0 ? value : helpers.error('number.positive')
 );
 const quantityString = Joi.any().custom((value, helpers) => {
@@ -741,11 +746,11 @@ export const requestSchemas = {
       warehouseId: uuid.optional(),
       discount: Joi.object({
         type: Joi.string().valid('percent', 'amount').required(),
-        value: decimalString().required()
+        value: saleAmount().required()
       }).default({ type: 'amount', value: '0' }),
-      amountPaid: decimalString().default('0'),
+      amountPaid: saleAmount().default('0'),
       paymentMethod: Joi.string().valid('cash', 'bank_transfer', 'card', 'qris', 'edc').default('cash'),
-      storeCreditAmount: decimalString().default('0'),
+      storeCreditAmount: saleAmount().default('0'),
       cashierShiftId: uuid.optional(),
       couponCode: Joi.string().trim().uppercase().max(40).pattern(/^[A-Z0-9_-]+$/).optional(),
       loyaltyPoints: Joi.number().integer().min(0).max(10000000).default(0),
@@ -995,6 +1000,7 @@ export const requestSchemas = {
     status: Joi.string().valid('all','pending_review','approved','rejected','closed').default('all')
   }),
   operationalRegisterCreate: Joi.object({ title: text(180).required(), data: Joi.object().required() }),
+  operationalRegisterLookup: Joi.object({ search: Joi.string().trim().max(100).allow('').default('') }),
   operationalRegisterReview: Joi.object({
     decision: Joi.string().valid('approved','rejected','closed').required(),
     note: Joi.string().trim().max(1000).allow('', null)
@@ -1529,8 +1535,8 @@ export const requestSchemas = {
     description: Joi.string().trim().max(4000).allow('', null),
     warrantyDays: Joi.number().integer().min(0).max(3650).default(0),
     shippingWeightKg: Joi.number().min(0).max(10000).precision(3).default(0),
-    salePrice: decimalString().required(),
-    costPrice: decimalString().required(),
+    salePrice: saleAmount().required(),
+    costPrice: saleAmount().required(),
     stock: Joi.number().integer().min(0).max(2147483647).default(0),
     minStock: Joi.number().integer().min(0).max(2147483647).default(0),
     unit: text(30).required(),
@@ -1553,8 +1559,8 @@ export const requestSchemas = {
     description: Joi.string().trim().max(4000).allow('', null),
     warrantyDays: Joi.number().integer().min(0).max(3650),
     shippingWeightKg: Joi.number().min(0).max(10000).precision(3),
-    salePrice: decimalString(),
-    costPrice: decimalString(),
+    salePrice: saleAmount(),
+    costPrice: saleAmount(),
     minStock: Joi.number().integer().min(0).max(2147483647),
     unit: text(30),
     active: Joi.boolean()
@@ -1593,6 +1599,9 @@ export const requestSchemas = {
     conversionId: uuid.required()
   }),
 
+  productLookup: Joi.object({
+    code: Joi.string().trim().min(1).max(100).pattern(/^[^\u0000-\u001f\u007f]*$/).required()
+  }),
   productList: Joi.object({
     page: Joi.number().integer().min(1).default(1),
     limit: Joi.number().integer().min(1).max(100).default(20),
@@ -1654,10 +1663,10 @@ export const requestSchemas = {
     warehouseId: uuid.optional(),
     discount: Joi.object({
       type: Joi.string().valid('percent', 'amount').required(),
-      value: decimalString().required()
+      value: saleAmount().required()
     }).default({ type: 'amount', value: '0' }),
     taxRate: decimalString({ maximum: 100 }).optional(),
-    tipAmount: decimalString().default('0'),
+    tipAmount: saleAmount().default('0'),
     amountPaid: Joi.when('channel', {
       is: 'online',
       then: Joi.forbidden(),
@@ -1667,7 +1676,7 @@ export const requestSchemas = {
         otherwise: Joi.when('paymentMethod', {
           is: 'store_credit',
           then: Joi.any().valid(0, '0', '0.00').default('0'),
-          otherwise: decimalString().required()
+          otherwise: saleAmount().required()
         })
       })
     }),
@@ -1680,12 +1689,12 @@ export const requestSchemas = {
       is: 'mixed',
       then: Joi.array().items(Joi.object({
         method: Joi.string().valid('cash', 'qris', 'edc').required(),
-        amount: positiveAmount.required()
+        amount: positiveSaleAmount.required()
       }).unknown(false)).min(2).max(3).required(),
       otherwise: Joi.forbidden()
     }),
     giftCardCode: Joi.string().trim().uppercase().length(40).pattern(/^[A-F0-9]{40}$/).optional(),
-    storeCreditAmount: decimalString().default('0'),
+    storeCreditAmount: saleAmount().default('0'),
     customerId: uuid.optional(),
     cashierShiftId: uuid.optional(),
     couponCode: Joi.string().trim().uppercase().max(40).pattern(/^[A-Z0-9_-]+$/).optional(),
@@ -1708,7 +1717,7 @@ export const requestSchemas = {
       notes: Joi.string().trim().max(500).allow(null, ''),
       postalCode: Joi.string().trim().pattern(/^\d{5,10}$/).optional(),
       shippingZoneId: uuid.optional(),
-      quotedShippingAmount: decimalString().optional()
+      quotedShippingAmount: saleAmount().optional()
     }).optional(),
     customerEmail: Joi.string().trim().lowercase().email().max(254).optional(),
     customerPhone: Joi.string().trim().pattern(/^\+[1-9]\d{7,14}$/)
@@ -1789,10 +1798,10 @@ export const requestSchemas = {
         serialNumbers: Joi.array().items(text(160)).unique().max(100000), note: optionalText(500)
       }).unknown(false)).min(1).max(100).unique('productId').required(),
       paymentMethod: Joi.string().valid('cash', 'bank_transfer', 'card', 'qris', 'edc', 'mixed').default('cash'),
-      amountPaid: decimalString().required(),
+      amountPaid: saleAmount().required(),
       paymentTenders: Joi.when('paymentMethod', {
         is: 'mixed', then: Joi.array().items(Joi.object({
-          method: Joi.string().valid('cash', 'qris', 'edc').required(), amount: positiveAmount.required()
+          method: Joi.string().valid('cash', 'qris', 'edc').required(), amount: positiveSaleAmount.required()
         }).unknown(false)).min(2).max(3).required(), otherwise: Joi.forbidden()
       })
     }).unknown(false).custom((bill, helpers) => {

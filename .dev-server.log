@@ -1,0 +1,48 @@
+
+> retail-pos-api@1.0.0 dev
+> node --env-file=.env --watch src/server.js
+
+{"level":30,"time":1798374149383,"pid":217784,"hostname":"DESKTOP-LG1AV8D","jobs":["inventory-reservation-maintenance","receivable-reminder","loyalty-points-expiration","customer-order-schedule","store-task-reminder","marketplace-sync","webhook-delivery","layaway-reminder","database-backup"],"msg":"background jobs started"}
+{"level":30,"time":1798374149467,"pid":217784,"hostname":"DESKTOP-LG1AV8D","port":3000,"msg":"POS API listening"}
+{"level":30,"time":1798374600041,"pid":217784,"hostname":"DESKTOP-LG1AV8D","expired":0,"allocated":0,"blockedByStock":false,"msg":"inventory reservation maintenance completed"}
+Restarting 'src/server.js'
+Restarting 'src/server.js'
+Restarting 'src/server.js'
+Restarting 'src/server.js'
+Restarting 'src/server.js'
+{"level":30,"time":1798375013240,"pid":16080,"hostname":"DESKTOP-LG1AV8D","jobs":["inventory-reservation-maintenance","receivable-reminder","loyalty-points-expiration","customer-order-schedule","store-task-reminder","marketplace-sync","webhook-delivery","layaway-reminder","database-backup"],"msg":"background jobs started"}
+{"level":30,"time":1798375013246,"pid":16080,"hostname":"DESKTOP-LG1AV8D","port":3000,"msg":"POS API listening"}
+Restarting 'src/server.js'
+{"level":30,"time":1798375043285,"pid":524,"hostname":"DESKTOP-LG1AV8D","jobs":["inventory-reservation-maintenance","receivable-reminder","loyalty-points-expiration","customer-order-schedule","store-task-reminder","marketplace-sync","webhook-delivery","layaway-reminder","database-backup"],"msg":"background jobs started"}
+{"level":30,"time":1798375043297,"pid":524,"hostname":"DESKTOP-LG1AV8D","port":3000,"msg":"POS API listening"}
+Restarting 'src/server.js'
+{"level":30,"time":1798375078472,"pid":220896,"hostname":"DESKTOP-LG1AV8D","jobs":["inventory-reservation-maintenance","receivable-reminder","loyalty-points-expiration","customer-order-schedule","store-task-reminder","marketplace-sync","webhook-delivery","layaway-reminder","database-backup"],"msg":"background jobs started"}
+{"level":30,"time":1798375078484,"pid":220896,"hostname":"DESKTOP-LG1AV8D","port":3000,"msg":"POS API listening"}
+{"level":30,"time":1798375500033,"pid":220896,"hostname":"DESKTOP-LG1AV8D","expired":0,"allocated":0,"blockedByStock":false,"msg":"inventory reservation maintenance completed"}
+Restarting 'src/server.js'
+{"level":30,"time":1798375905499,"pid":206960,"hostname":"DESKTOP-LG1AV8D","jobs":["inventory-reservation-maintenance","receivable-reminder","loyalty-points-expiration","customer-order-schedule","store-task-reminder","marketplace-sync","webhook-delivery","layaway-reminder","database-backup"],"msg":"background jobs started"}
+{"level":30,"time":1798375905504,"pid":206960,"hostname":"DESKTOP-LG1AV8D","port":3000,"msg":"POS API listening"}
+{"level":30,"time":1798376400040,"pid":206960,"hostname":"DESKTOP-LG1AV8D","expired":0,"allocated":0,"blockedByStock":false,"msg":"inventory reservation maintenance completed"}
+{"level":30,"time":1798377300025,"pid":206960,"hostname":"DESKTOP-LG1AV8D","expired":0,"allocated":0,"blockedByStock":false,"msg":"inventory reservation maintenance completed"}
+{"level":30,"time":1798378200032,"pid":206960,"hostname":"DESKTOP-LG1AV8D","expired":0,"allocated":0,"blockedByStock":false,"msg":"inventory reservation maintenance completed"}
+{"level":30,"time":1798379100049,"pid":206960,"hostname":"DESKTOP-LG1AV8D","expired":0,"allocated":0,"blockedByStock":false,"msg":"inventory reservation maintenance completed"}
+Restarting 'src/server.js'
+Restarting 'src/server.js'
+Restarting 'src/server.js'
+Restarting 'src/server.js'
+Restarting 'src/server.js'
+Restarting 'src/server.js'
+Restarting 'src/server.js'
+{"level":30,"time":1798379172308,"pid":13056,"hostname":"DESKTOP-LG1AV8D","jobs":["inventory-reservation-maintenance","receivable-reminder","loyalty-points-expiration","customer-order-schedule","store-task-reminder","marketplace-sync","webhook-delivery","layaway-reminder","database-backup"],"msg":"background jobs started"}
+{"level":30,"time":1798379172316,"pid":13056,"hostname":"DESKTOP-LG1AV8D","port":3000,"msg":"POS API listening"}
+Restarting 'src/server.js'
+{"level":30,"time":1798379202410,"pid":5532,"hostname":"DESKTOP-LG1AV8D","jobs":["inventory-reservation-maintenance","receivable-reminder","loyalty-points-expiration","customer-order-schedule","store-task-reminder","marketplace-sync","webhook-delivery","layaway-reminder","database-backup"],"msg":"background jobs started"}
+{"level":30,"time":1798379202422,"pid":5532,"hostname":"DESKTOP-LG1AV8D","port":3000,"msg":"POS API listening"}
+Restarting 'src/server.js'
+{"level":30,"time":1798379237579,"pid":59700,"hostname":"DESKTOP-LG1AV8D","jobs":["inventory-reservation-maintenance","receivable-reminder","loyalty-points-expiration","customer-order-schedule","store-task-reminder","marketplace-sync","webhook-delivery","layaway-reminder","database-backup"],"msg":"background jobs started"}
+{"level":30,"time":1798379237596,"pid":59700,"hostname":"DESKTOP-LG1AV8D","port":3000,"msg":"POS API listening"}
+Restarting 'src/server.js'
+{"level":30,"time":1798379926293,"pid":203168,"hostname":"DESKTOP-LG1AV8D","jobs":["inventory-reservation-maintenance","receivable-reminder","loyalty-points-expiration","customer-order-schedule","store-task-reminder","marketplace-sync","webhook-delivery","layaway-reminder","database-backup"],"msg":"background jobs started"}
+{"level":30,"time":1798379926304,"pid":203168,"hostname":"DESKTOP-LG1AV8D","port":3000,"msg":"POS API listening"}
+{"level":30,"time":1798380000176,"pid":203168,"hostname":"DESKTOP-LG1AV8D","expired":0,"allocated":0,"blockedByStock":false,"msg":"inventory reservation maintenance completed"}
+{"level":30,"time":1798380900051,"pid":203168,"hostname":"DESKTOP-LG1AV8D","expired":0,"allocated":0,"blockedByStock":false,"msg":"inventory reservation maintenance completed"}

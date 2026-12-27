@@ -26,7 +26,11 @@ const pay = async (openItemId, amount, paidAt) => {
 const cleanup = async () => {
   await sequelize.query("DELETE FROM accounting_open_item_payments WHERE open_item_id IN (SELECT id FROM accounting_open_items WHERE reference LIKE 'IT-%')");
   await sequelize.query("DELETE FROM accounting_open_items WHERE reference LIKE 'IT-%'");
-  await sequelize.query("DELETE FROM accounting_journals WHERE description LIKE 'IT %'");
+  // Posted journals are immutable (migration 190); test cleanup opts out for this transaction only.
+  await sequelize.transaction(async (transaction) => {
+    await sequelize.query("SET LOCAL app.allow_journal_mutation = 'on'", { transaction });
+    await sequelize.query("DELETE FROM accounting_journals WHERE description LIKE 'IT %'", { transaction });
+  });
   await deleteFixtures();
 };
 

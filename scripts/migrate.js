@@ -3,6 +3,11 @@ import { fileURLToPath } from 'node:url';
 import { sequelize } from '../src/config/database.js';
 import '../src/config/models.js';
 
+/** Arbitrary constant identifying the migration lock (pg_advisory_lock takes a bigint). */
+const MIGRATION_LOCK_KEY = 7_420_188_001;
+/** A file whose first line is this comment runs outside a transaction (see applyWithoutTransaction). */
+const NO_TRANSACTION_MARKER = /^\s*--\s*migrate:no-transaction\b/;
+
 const migrations = [
   '001-initial',
   '002-user-roles',
@@ -189,31 +194,70 @@ const migrations = [
   '184-accounting-journal-reversals',
   '185-customer-vendor-tax-identity',
   '186-pph23-withholding',
-  '187-vat-input-invoices'
+  '187-vat-input-invoices',
+  '188-sales-unpaid-order-checks',
+  '189-widen-money-columns',
+  '190-accounting-journal-integrity',
+  '191-outbox-dead-events',
+  '192-encrypt-tax-identity',
+  '193-immutable-audit-history'
 ];
 
 try {
   await sequelize.authenticate();
-  await sequelize.query('CREATE TABLE IF NOT EXISTS schema_migrations (id varchar(100) PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now())');
-  for (const migrationId of migrations) {
-    const [existing] = await sequelize.query('SELECT id FROM schema_migrations WHERE id = :id', {
-      replacements: { id: migrationId }
-    });
-    if (existing.length === 0) {
-      const migrationPath = fileURLToPath(new URL(`../src/config/migrations/${migrationId}.sql`, import.meta.url));
-      const sql = await readFile(migrationPath, 'utf8');
-      await sequelize.transaction(async (transaction) => {
-        await sequelize.query(sql, { transaction });
-        await sequelize.query('INSERT INTO schema_migrations (id) VALUES (:id)', {
-          replacements: { id: migrationId },
-          transaction
-        });
-      });
-      console.info(`Applied migration ${migrationId}`);
-    } else {
-      console.info(`Migration ${migrationId} already applied`);
+  // One dedicated connection for the whole run: the advisory lock is session-scoped, so it must not be
+  // released by the pool handing queries to a different connection.
+  const client = await sequelize.connectionManager.getConnection({ type: 'write' });
+  try {
+    // Replicas that start together wait here; the next one in finds the migrations already applied.
+    await client.query('SELECT pg_advisory_lock($1)', [MIGRATION_LOCK_KEY]);
+    try {
+      await client.query('CREATE TABLE IF NOT EXISTS schema_migrations (id varchar(100) PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now())');
+      for (const migrationId of migrations) {
+        const { rows } = await client.query('SELECT id FROM schema_migrations WHERE id = $1', [migrationId]);
+        if (rows.length) {
+          console.info(`Migration ${migrationId} already applied`);
+          continue;
+        }
+        const migrationPath = fileURLToPath(new URL(`../src/config/migrations/${migrationId}.sql`, import.meta.url));
+        const sql = await readFile(migrationPath, 'utf8');
+        if (NO_TRANSACTION_MARKER.test(sql)) await applyWithoutTransaction(client, migrationId, sql);
+        else await applyInTransaction(client, migrationId, sql);
+        console.info(`Applied migration ${migrationId}`);
+      }
+    } finally {
+      await client.query('SELECT pg_advisory_unlock($1)', [MIGRATION_LOCK_KEY]);
     }
+  } finally {
+    sequelize.connectionManager.releaseConnection(client);
   }
 } finally {
   await sequelize.close();
+}
+
+async function applyInTransaction(client, migrationId, sql) {
+  await client.query('BEGIN');
+  try {
+    await client.query(sql);
+    await client.query('INSERT INTO schema_migrations (id) VALUES ($1)', [migrationId]);
+    await client.query('COMMIT');
+  } catch (error) {
+    await client.query('ROLLBACK');
+    throw error;
+  }
+}
+
+/**
+ * For statements PostgreSQL refuses inside a transaction, such as `CREATE INDEX CONCURRENTLY`.
+ * Each statement runs on its own, so a failure can leave earlier statements applied: write every
+ * statement to be re-runnable (`IF NOT EXISTS`). A failed `CONCURRENTLY` build leaves an INVALID index;
+ * drop it before retrying. Function bodies (`$$`) are not supported here because statements are split on `;`.
+ */
+async function applyWithoutTransaction(client, migrationId, sql) {
+  if (sql.includes('$$')) throw new Error(`${migrationId}: no-transaction migrations cannot contain $$ bodies`);
+  const statements = sql
+    .split('\n').filter((line) => !line.trim().startsWith('--')).join('\n')
+    .split(';').map((statement) => statement.trim()).filter(Boolean);
+  for (const statement of statements) await client.query(statement);
+  await client.query('INSERT INTO schema_migrations (id) VALUES ($1)', [migrationId]);
 }

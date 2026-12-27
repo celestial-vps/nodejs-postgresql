@@ -14,6 +14,8 @@ import { TransactionManager } from '../repositories/transaction-manager.js';
 import { PaymentDataRepository } from '../repositories/payment-data-repository.js';
 import { records } from '../repositories/record-repository.js';
 const dataRepository = new PaymentDataRepository();
+/** Outbox event type for a settled sale (routed to SALE_COMPLETED_TOPIC). */
+export const SALE_COMPLETED_EVENT = 'pos.order.completed';
 
 const sales = new SaleRepository();
 
@@ -24,6 +26,12 @@ export function createPaymentService(gateway, {
   inventory = defaultInventoryService,
   notificationRepository = new NotificationOutboxRepository(),
   accountingPoster = postSaleJournal,
+  // Queues the sale journal for the accounting consumer instead of posting it inside the payment transaction.
+  saleJournalDispatcher = (sale, transaction) => saleRepository.createOutboxEvent({
+    aggregateId: sale.id,
+    eventType: SALE_COMPLETED_EVENT,
+    payload: { saleId: sale.id }
+  }, transaction),
   loyaltyPolicyProvider = getPosBusinessPolicy,
   loyaltyPoints = defaultLoyaltyPointsService,
   storeCreditTransactionModel = PaymentDataRepository.models.CustomerStoreCreditTransaction,
@@ -57,7 +65,11 @@ export function createPaymentService(gateway, {
         if (sale.fulfillmentType !== 'counter' && sale.fulfillmentDetails) {
           await dataRepository.settleFulfillmentOrderCreate(sale, transaction);
         }
-        await accountingPoster(sale, transaction);
+        // Credit (on_account) sales post synchronously: the journal also opens the receivable that the next
+        // sale's credit-limit check reads, so it cannot lag behind. Other sales post asynchronously, so a closed
+        // accounting period or an accounting outage cannot stop the cashier from taking payment.
+        if (sale.paymentMethod === 'on_account') await accountingPoster(sale, transaction);
+        else await saleJournalDispatcher(sale, transaction);
         if (sale.customerId) {
           const customer = await dataRepository.settleCustomerFindByPk(sale, transaction);
           const updatedPoints = loyaltyPointsEarned

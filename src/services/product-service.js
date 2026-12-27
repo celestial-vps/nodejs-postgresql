@@ -179,6 +179,16 @@ export function createProductService({
       };
     },
 
+    /** Exact scan lookup by barcode, barcode alias, or SKU, limited to active sellable products. */
+    async lookupProductByCode(code) {
+      const match = await productRepository.findActiveIdByCode(code);
+      if (!match) throw new AppError(404, 'PRODUCT_CODE_NOT_FOUND', 'Barcode tidak ditemukan pada katalog aktif.');
+      if (!match.sellable) {
+        throw new AppError(409, 'PRODUCT_HAS_VARIANTS', 'Barcode ini milik produk induk yang memiliki varian. Pilih varian di katalog atau pindai barcode varian.');
+      }
+      return this.getProduct(match.id);
+    },
+
     async getProduct(id, canSeeInactive = false) {
       const product = await productRepository.findById(id);
       if (!product || (!product.active && !canSeeInactive)) {
@@ -350,6 +360,7 @@ export const listProducts = (...args) => productService.listProducts(...args);
 export const listProductDataQuality = (...args) => productService.listProductDataQuality(...args);
 export const previewProductImport = (...args) => productService.previewProductImport(...args);
 export const getProduct = (...args) => productService.getProduct(...args);
+export const lookupProductByCode = (...args) => productService.lookupProductByCode(...args);
 export const createProduct = (...args) => productService.createProduct(...args);
 export const updateProduct = (...args) => productService.updateProduct(...args);
 export const listProductBarcodeAliases = (...args) => productService.listProductBarcodeAliases(...args);

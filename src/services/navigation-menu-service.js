@@ -6,6 +6,13 @@ const dataRepository = new NavigationMenuDataRepository();
 const menus = new NavigationMenuRepository();
 const ACTION_FLAGS = { allow_read: 'allowRead', allow_create: 'allowCreate', allow_update: 'allowUpdate', allow_delete: 'allowDelete' };
 
+/**
+ * Customer self-service endpoints are checked against the customer account menu, like `/customers/me`.
+ * Their routes still require authorize('customer') (or admin) and scope data to the signed-in customer.
+ */
+const CUSTOMER_ACCOUNT_MENU = ['/account/security'];
+const selfServiceOr = (pattern, fallback) => (method, path) => (pattern.test(path) ? CUSTOMER_ACCOUNT_MENU : fallback);
+
 const crudMenuRoutes = [
   { prefix: '/api/v1/sales', menuPaths: ['/'] },
   { prefix: '/api/v1/pos/registers', menuPaths: ['/admin/pos/registers'] },
@@ -23,15 +30,18 @@ const crudMenuRoutes = [
   { prefix: '/api/v1/support', menuPaths: ['/support'] },
   { prefix: '/api/v1/notification-center', menuPaths: ['/notifications'] },
   { prefix: '/api/v1/notifications', menuPaths: ['/notifications'] },
-  { prefix: '/api/v1/customer-engagement', menuPaths: ['/admin/customer-analytics'] },
+  { prefix: '/api/v1/customer-engagement', menuPaths: (method, path) => (
+    /^\/api\/v1\/customer-engagement\/compatibilities(?:\/|$)/.test(path) ? ['/admin/customer-analytics'] : CUSTOMER_ACCOUNT_MENU) },
   { prefix: '/api/v1/crm/campaigns', menuPaths: ['/admin/crm-campaigns'] },
-  { prefix: '/api/v1/privacy', menuPaths: ['/admin/customer-privacy'] },
+  { prefix: '/api/v1/privacy', menuPaths: selfServiceOr(/^\/api\/v1\/privacy\/me(?:\/|$)/, ['/admin/customer-privacy']) },
   { prefix: '/api/v1/hris-governance', menuPaths: ['/admin/hris/governance'] },
   { prefix: '/api/v1/hris-workforce', menuPaths: ['/admin/hris/workforce'] },
   { prefix: '/api/v1/hris/me', menuPaths: ['/my-hr/attendance'] },
   { prefix: '/api/v1/hris', menuPaths: ['/admin/hris/employees'] },
   { prefix: '/api/v1/accounting', menuPaths: ['/admin/accounting/journals'] },
-  { prefix: '/api/v1/inventory', menuPaths: ['/admin/inventory'] },
+  // POS/storefront warehouse picker is scoped to the user's branches by the service, so it follows the POS menu.
+  { prefix: '/api/v1/inventory', menuPaths: (method, path) => (
+    method === 'GET' && path === '/api/v1/inventory/pos/warehouses' ? ['/'] : ['/admin/inventory']) },
   { prefix: '/api/v1/raw-materials', menuPaths: ['/admin/raw-materials'] },
   { prefix: '/api/v1/vendors', menuPaths: ['/admin/vendors'] },
   { prefix: '/api/v1/equipment', menuPaths: ['/admin/equipment'] },
@@ -40,9 +50,17 @@ const crudMenuRoutes = [
   { prefix: '/api/v1/pos-merchandising', menuPaths: ['/admin/pos-merchandising'] },
   { prefix: '/api/v1/pos/service-orders', menuPaths: ['/admin/pos-service-orders'] },
   { prefix: '/api/v1/pos-productivity', menuPaths: ['/admin/pos-productivity'] },
-  { prefix: '/api/v1/loyalty', menuPaths: ['/admin/pos/loyalty-rewards'] },
-  { prefix: '/api/v1/sales-returns', menuPaths: ['/admin/sales-returns'] },
-  { prefix: '/api/v1/warranty-claims', menuPaths: ['/admin/warranty-claims'] },
+  { prefix: '/api/v1/loyalty', menuPaths: (method, path) => (
+    (method === 'GET' && path === '/api/v1/loyalty/rewards')
+    || /^\/api\/v1\/loyalty\/rewards\/[^/]+\/redeem$/.test(path)
+    || /^\/api\/v1\/loyalty\/redemptions\/me$/.test(path)
+      ? CUSTOMER_ACCOUNT_MENU : ['/admin/pos/loyalty-rewards']) },
+  { prefix: '/api/v1/sales-returns', menuPaths: (method, path) => (
+    /^\/api\/v1\/sales-returns\/(?:mine|requests\/mine)$/.test(path)
+    || (method === 'POST' && /^\/api\/v1\/sales-returns\/requests\/sales\/[^/]+$/.test(path))
+    || (method === 'GET' && /^\/api\/v1\/sales-returns\/sales\/[^/]+$/.test(path))
+      ? CUSTOMER_ACCOUNT_MENU : ['/admin/sales-returns']) },
+  { prefix: '/api/v1/warranty-claims', menuPaths: selfServiceOr(/^\/api\/v1\/warranty-claims\/mine$/, ['/admin/warranty-claims']) },
   { prefix: '/api/v1/store-operations', menuPaths: ['/admin/store-operations'] },
   { prefix: '/api/v1/internal', menuPaths: ['/admin/internal-workflows'] },
   { prefix: '/api/v1/branch-operating-costs', menuPaths: ['/admin/branch-operating-costs'] },

@@ -7,8 +7,33 @@ const date = () => Joi.date().iso();
 const number = (max = 999999999999) => Joi.number().min(0).max(max).precision(4);
 const choice = (values) => Joi.string().valid(...values);
 const field = (key, label, type = 'text', required = true, options = undefined, maxLength = undefined) => ({ key, label, type, required, ...(options ? { options } : {}), ...(maxLength ? { maxLength } : {}) });
+/**
+ * A field picked from master data (`source`: products | customers | branches). The client sends the row id;
+ * the service checks it exists, stores the readable value in the field and the id as `<key>Id`.
+ */
+const reference = (key, label, source, required = true) => ({ key, label, type: 'reference', source, required });
+/**
+ * Sibling fields each reference source fills from master data (kept in sync with the lookup repository's `fill`).
+ * Such fields are read-only in the form, optional in validation, and always set by the service.
+ */
+export const referenceFillKeys = Object.freeze({
+  products: ['productName', 'category'],
+  giftRegistries: ['ownerName', 'eventDate']
+});
+function markFilledFields(fields) {
+  return fields.map((item) => {
+    if (item.type === 'reference') return item;
+    const source = fields.find((other) => other.type === 'reference' && (referenceFillKeys[other.source] ?? []).includes(item.key));
+    return source ? { ...item, filledBy: source.key } : item;
+  });
+}
+const salesChannelOptions = [
+  {value:'online_store',label:'Toko online sendiri'},{value:'tokopedia',label:'Tokopedia'},{value:'shopee',label:'Shopee'},
+  {value:'lazada',label:'Lazada'},{value:'tiktok_shop',label:'TikTok Shop'},{value:'blibli',label:'Blibli'},{value:'other',label:'Lainnya'}
+];
 const candidateFields = {
-  product: () => [field('sku','SKU'),field('productName','Nama produk'),field('category','Kategori'),field('effectiveOn','Tanggal efektif','date'),field('reference','Referensi dokumen','text',false),field('notes','Catatan','text',false)],
+  // Picking the product fills its name and category.
+  product: () => [reference('sku','Produk (SKU)','products'),field('productName','Nama produk'),field('category','Kategori'),field('effectiveOn','Tanggal efektif','date'),field('reference','Referensi dokumen','text',false),field('notes','Catatan','text',false)],
   procurement: () => [field('supplierName','Pemasok'),field('reference','Referensi terkait'),field('amount','Nilai terkait','money'),field('dueOn','Tanggal target','date'),field('ownerName','Penanggung jawab'),field('notes','Catatan','text',false)],
   inventory: () => [field('warehouseName','Gudang / cabang'),field('sku','SKU'),field('quantity','Jumlah','number'),field('location','Lokasi'),field('checkedOn','Tanggal pemeriksaan','date'),field('notes','Catatan','text',false)],
   sales: () => [field('reference','Referensi pesanan / aktivitas'),field('customerName','Pelanggan'),field('activityOn','Tanggal aktivitas','date'),field('status','Status','select',true,[{value:'pending',label:'Menunggu'},{value:'in_progress',label:'Berjalan'},{value:'completed',label:'Selesai'},{value:'exception',label:'Pengecualian'}]),field('amount','Nilai terkait','money'),field('ownerName','Penanggung jawab','text',false),field('notes','Catatan','text',false)],
@@ -18,7 +43,9 @@ const candidateFields = {
   hr: () => [field('employeeName','Nama karyawan'),field('employeeCode','Kode karyawan'),field('activityOn','Tanggal aktivitas','date'),field('workItem','Aktivitas / kewajiban'),field('status','Status','select',true,[{value:'pending',label:'Menunggu'},{value:'in_progress',label:'Berjalan'},{value:'completed',label:'Selesai'},{value:'overdue',label:'Terlambat'}]),field('ownerName','Penanggung jawab','text',false),field('evidenceReference','Referensi bukti','text',false)],
   governance: () => [field('requestReference','Referensi permintaan'),field('controlName','Kontrol / ketentuan'),field('ownerName','Penanggung jawab'),field('reviewedOn','Tanggal tinjauan','date'),field('decision','Keputusan','select',true,[{value:'approved',label:'Disetujui'},{value:'rejected',label:'Ditolak'},{value:'follow_up',label:'Tindak lanjut'}]),field('evidenceReference','Referensi bukti','text',false),field('notes','Catatan','text',false)],
   report: () => [field('reportName','Nama analisis'),field('periodStart','Awal periode','date'),field('periodEnd','Akhir periode','date'),field('metric','Metrik'),field('metricValue','Nilai metrik','number'),field('findings','Temuan utama','text',false),field('notes','Catatan','text',false)],
-  priceHistory: () => [field('sku','SKU'),field('productName','Nama produk'),field('previousPrice','Harga sebelumnya','money'),field('newPrice','Harga baru','money'),field('effectiveOn','Berlaku sejak','date'),field('changeSource','Sumber perubahan'),field('reason','Alasan perubahan','text',false)],
+  // Picking the product fills its name and current sale price as the previous price.
+  priceHistory: () => [reference('sku','Produk (SKU)','products'),field('productName','Nama produk'),field('previousPrice','Harga sebelumnya','money'),field('newPrice','Harga baru','money'),field('effectiveOn','Berlaku sejak','date'),
+    field('changeSource','Sumber perubahan','select',true,[{value:'manual',label:'Penyesuaian manual'},{value:'supplier_cost',label:'Perubahan harga pemasok'},{value:'promotion',label:'Promosi'},{value:'competitor',label:'Harga pesaing'},{value:'policy',label:'Kebijakan harga'},{value:'other',label:'Lainnya'}]),field('reason','Alasan perubahan','text',false)],
   landedCost: () => [field('purchaseOrderReference','Nomor PO'),field('supplierName','Pemasok'),field('freightAmount','Biaya angkut','money'),field('dutyAmount','Bea masuk','money'),field('otherCharges','Biaya lainnya','money'),field('unitCount','Jumlah unit','number'),field('totalLandedCost','Total landed cost','money'),field('allocatedOn','Tanggal alokasi','date')],
   remittance: () => [field('supplierName','Pemasok'),field('paymentBatch','Batch pembayaran'),field('invoiceReferences','Daftar faktur'),field('grossAmount','Nilai bruto','money'),field('deductions','Potongan','money'),field('netAmount','Nilai bersih','money'),field('paidOn','Tanggal pembayaran','date'),field('paymentReference','Referensi pembayaran','text',false)],
   customerStatement: () => [field('customerName','Pelanggan B2B'),field('statementReference','Nomor rekening koran'),field('periodStart','Awal periode','date'),field('periodEnd','Akhir periode','date'),field('openingBalance','Saldo awal','money'),field('invoiceTotal','Total faktur','money'),field('paymentTotal','Total pembayaran','money'),field('closingBalance','Saldo akhir','money')],
@@ -39,7 +66,9 @@ const candidateFields = {
   apiKey: () => [field('keyLabel','Label kunci'),field('serviceName','Layanan'),field('createdOn','Tanggal dibuat','date'),field('expiresOn','Tanggal kedaluwarsa','date'),field('scopes','Cakupan akses'),field('keyStatus','Status','select',true,[{value:'active',label:'Aktif'},{value:'rotation_due',label:'Perlu rotasi'},{value:'revoked',label:'Dicabut'}]),field('rotatedBy','Dikelola oleh','text',false),field('secretStorageReference','Referensi vault (tanpa nilai rahasia)','text',false)],
   deliveryRoute: () => [field('routeCode','Kode rute'),field('serviceDate','Tanggal layanan','date'),field('originBranch','Cabang asal'),field('destinationArea','Area / wilayah tujuan'),field('carrier','Kurir'),field('vehicleReference','Kendaraan'),field('driverName','Pengemudi'),field('originLatitude','Lintang titik asal','latitude',false),field('originLongitude','Bujur titik asal','longitude',false),field('destinationLatitude','Lintang titik akhir','latitude',false),field('destinationLongitude','Bujur titik akhir','longitude',false),field('stopsSummary','Urutan / daftar titik pengiriman','text',false,undefined,3000),field('plannedDistanceKm','Jarak rencana (km)','number',false),field('estimatedDurationMinutes','Estimasi durasi (menit)','number',false),field('vehicleCapacity','Kapasitas kendaraan','number'),field('departureOn','Jadwal berangkat','date'),field('returnBy','Perkiraan kembali','date',false),field('routeStatus','Status rute','select',true,[{value:'draft',label:'Draft'},{value:'ready',label:'Siap berangkat'},{value:'in_transit',label:'Dalam perjalanan'},{value:'completed',label:'Selesai'},{value:'exception',label:'Kendala'}])]
 };
-const moduleDefinition = (key, label, group, fields) => ({
+const moduleDefinition = (key, label, group, rawFields) => {
+  const fields = markFilledFields(rawFields);
+  return {
   key, label, group,
   fields,
   schema: Joi.object(Object.fromEntries(fields.map((item) => {
@@ -48,10 +77,13 @@ const moduleDefinition = (key, label, group, fields) => ({
         : item.type === 'longitude' ? Joi.number().min(-180).max(180).precision(7)
       : item.type === 'number' || item.type === 'money' ? number(item.max)
         : item.type === 'select' ? choice(item.options.map((option) => option.value))
+          : item.type === 'reference' ? Joi.string().guid({ version: ['uuidv4', 'uuidv5', 'uuidv7'] })
           : text(item.maxLength ?? 500);
-    return [item.key, item.required ? schema.required() : schema.allow('', null)];
+    // Filled fields are optional here: the service sets them from the picked row after validation.
+    return [item.key, item.required && !item.filledBy ? schema.required() : schema.allow('', null)];
   }))).unknown(false)
-});
+  };
+};
 
 export const operationalRegisterModules = [
   moduleDefinition('franchise-royalties','Royalti Franchise','OPERASIONAL TOKO',[
@@ -93,8 +125,9 @@ export const operationalRegisterModules = [
     field('targetPrice','Harga baru','money'),field('publishOn','Waktu publikasi','date'),field('deviceGroup','Grup perangkat')
   ]),
   moduleDefinition('family-accounts','Akun Keluarga','DATA MASTER',[
-    field('householdName','Nama akun keluarga'),field('ownerName','Pemilik akun'),field('memberName','Anggota'),
-    field('relationship','Hubungan'),field('memberContact','Kontak anggota','text',false),field('consentReference','Referensi persetujuan','text',false)
+    field('householdName','Nama akun keluarga'),reference('ownerName','Pemilik akun (pelanggan)','customers'),field('memberName','Anggota'),
+    field('relationship','Hubungan','select',true,[{value:'spouse',label:'Pasangan'},{value:'child',label:'Anak'},{value:'parent',label:'Orang tua'},{value:'sibling',label:'Saudara kandung'},{value:'other',label:'Lainnya'}]),
+    field('memberContact','Kontak anggota','text',false),field('consentReference','Referensi persetujuan','text',false)
   ]),
   moduleDefinition('b2b-consolidated-billing','Tagihan B2B Konsolidasi','ACCOUNTING',[
     field('customerName','Pelanggan bisnis'),field('periodStart','Awal periode','date'),field('periodEnd','Akhir periode','date'),
@@ -105,7 +138,9 @@ export const operationalRegisterModules = [
     field('amount','Jumlah setoran','money'),field('bankName','Bank tujuan'),field('depositedOn','Tanggal setor','date'),field('receiptReference','Referensi bukti setor','text',false)
   ]),
   moduleDefinition('product-regulatory-documents','Dokumen Regulasi Produk','DATA MASTER',[
-    field('sku','SKU'),field('productName','Nama produk'),field('documentType','Jenis dokumen'),field('documentNumber','Nomor dokumen'),
+    reference('sku','Produk (SKU)','products'),field('productName','Nama produk'),
+    field('documentType','Jenis dokumen','select',true,[{value:'bpom',label:'BPOM / izin edar'},{value:'sni',label:'SNI'},{value:'halal',label:'Sertifikat halal'},{value:'tkdn',label:'TKDN'},{value:'msds',label:'MSDS / lembar keselamatan'},{value:'other',label:'Lainnya'}]),
+    field('documentNumber','Nomor dokumen'),
     field('issuedOn','Tanggal terbit','date'),field('expiresOn','Tanggal kedaluwarsa','date'),field('documentReference','Referensi dokumen','text',false)
   ]),
   moduleDefinition('recall-outreach','Tindak Lanjut Recall','RETUR & LAYANAN',[
@@ -144,8 +179,10 @@ export const operationalRegisterModules = [
     field('rewardValue','Nilai hadiah','money'),field('qualifiedOn','Tanggal memenuhi syarat','date')
   ]),
   moduleDefinition('gift-registries','Gift Registry','DATA MASTER',[
-    field('registryName','Nama daftar'),field('ownerName','Pemilik daftar'),field('occasion','Acara'),field('eventDate','Tanggal acara','date'),
-    field('branchOrChannel','Cabang / kanal'),field('productList','Produk yang diinginkan','text',true),field('expiresOn','Berlaku sampai','date',false)
+    field('registryName','Nama daftar'),reference('ownerName','Pemilik daftar (pelanggan)','customers'),
+    field('occasion','Acara','select',true,[{value:'wedding',label:'Pernikahan'},{value:'birthday',label:'Ulang tahun'},{value:'baby_shower',label:'Kelahiran / baby shower'},{value:'anniversary',label:'Anniversary'},{value:'other',label:'Lainnya'}]),
+    field('eventDate','Tanggal acara','date'),
+    reference('branchOrChannel','Cabang','branches'),field('productList','Produk yang diinginkan','text',true),field('expiresOn','Berlaku sampai','date',false)
   ]),
   moduleDefinition('salesman-commissions','Komisi Salesman','PENJUALAN & KASIR',[
     field('salesmanName','Nama salesman'),field('periodStart','Awal periode','date'),field('periodEnd','Akhir periode','date'),
@@ -153,11 +190,11 @@ export const operationalRegisterModules = [
     field('payoutReference','Referensi pembayaran','text',false)
   ]),
   moduleDefinition('product-catalog-syndication','Sinkronisasi Katalog Produk','DATA MASTER',[
-    field('sku','SKU'),field('productName','Nama produk'),field('channel','Kanal tujuan'),field('contentVersion','Versi konten'),
+    reference('sku','Produk (SKU)','products'),field('productName','Nama produk'),field('channel','Kanal tujuan','select',true,salesChannelOptions),field('contentVersion','Versi konten'),
     field('scheduledOn','Jadwal publikasi','date'),field('publishedOn','Waktu publikasi','date',false),field('externalReference','Referensi kanal','text',false)
   ]),
   moduleDefinition('product-content-validation','Validasi Konten Produk','DATA MASTER',[
-    field('sku','SKU'),field('productName','Nama produk'),field('channel','Kanal'),field('missingFields','Atribut belum lengkap','text',true),
+    reference('sku','Produk (SKU)','products'),field('productName','Nama produk'),field('channel','Kanal','select',true,salesChannelOptions),field('missingFields','Atribut belum lengkap','text',true),
     field('imageCount','Jumlah foto','number'),field('validationDate','Tanggal validasi','date'),field('notes','Catatan','text',false)
   ]),
   moduleDefinition('courier-claims','Klaim Biaya Kurir','PENJUALAN & KASIR',[
@@ -249,7 +286,7 @@ export const operationalRegisterModules = [
     field('suggestedQuantity','Jumlah usulan','number'),field('estimatedCost','Estimasi biaya','money'),field('plannedOn','Tanggal rencana','date')
   ]),
   moduleDefinition('channel-content-health','Kesehatan Konten Katalog Kanal','DATA MASTER',[
-    field('channel','Kanal penjualan'),field('sku','SKU'),field('productName','Produk'),field('completenessScore','Skor kelengkapan (%)','number'),
+    field('channel','Kanal penjualan','select',true,salesChannelOptions),reference('sku','Produk (SKU)','products'),field('productName','Produk'),field('completenessScore','Skor kelengkapan (%)','number'),
     field('imageScore','Skor gambar (%)','number'),field('issues','Masalah yang ditemukan','text',false),field('checkedOn','Tanggal pemeriksaan','date')
   ]),
   moduleDefinition('marketplace-commission-reconciliation','Rekonsiliasi Komisi Marketplace','ACCOUNTING',[
@@ -266,7 +303,8 @@ export const operationalRegisterModules = [
     field('riskScore','Skor risiko','number'),field('reviewedOn','Tanggal tinjauan','date'),field('reviewNotes','Catatan pemeriksa','text',false)
   ]),
   moduleDefinition('gift-registry-progress','Progres Gift Registry','DATA MASTER',[
-    field('registryReference','Referensi registry'),field('ownerName','Pemilik'),field('eventDate','Tanggal acara','date'),field('desiredItemCount','Jumlah item diinginkan','number'),
+    // Picking the registry fills its owner and event date.
+    reference('registryReference','Gift registry','giftRegistries'),field('ownerName','Pemilik'),field('eventDate','Tanggal acara','date'),field('desiredItemCount','Jumlah item diinginkan','number'),
     field('purchasedItemCount','Jumlah item terbeli','number'),field('progressPercent','Progres (%)','number'),field('checkedOn','Tanggal pemeriksaan','date')
   ]),
   moduleDefinition('referral-payout-reconciliation','Rekonsiliasi Pembayaran Referral','ACCOUNTING',[
@@ -355,7 +393,7 @@ export const operationalRegisterModules = [
     field('renewalDueOn','Batas perpanjangan','date'),field('renewalStatus','Status perpanjangan','select',true,[{value:'not_started',label:'Belum dimulai'},{value:'in_progress',label:'Berjalan'},{value:'completed',label:'Selesai'},{value:'blocked',label:'Terhambat'}]),field('evidenceReference','Referensi bukti','text',false)
   ]),
   moduleDefinition('assortment-coverage-reviews','Tinjauan Cakupan Assortment','DATA MASTER',[
-    field('branchName','Cabang'),field('category','Kategori'),field('assortmentPeriod','Periode assortment'),field('activeSkuCount','Jumlah SKU aktif','number'),field('targetSkuCount','Target SKU','number'),
+    reference('branchName','Cabang','branches'),reference('category','Kategori','categories'),field('assortmentPeriod','Periode assortment'),field('activeSkuCount','Jumlah SKU aktif','number'),field('targetSkuCount','Target SKU','number'),
     field('coveragePercent','Cakupan (%)','number'),field('missingSegments','Segmen belum tersedia','text',false),field('reviewedOn','Tanggal tinjauan','date')
   ]),
   moduleDefinition('basket-analysis-reports','Laporan Analisis Keranjang Belanja','LAPORAN',[
@@ -527,7 +565,7 @@ export const operationalRegisterModules = [
     field('exceptionType','Jenis pengecualian'),field('resolution','Keputusan','select',true,[{value:'approve','label':'Setujui'},{value:'deny','label':'Tolak'},{value:'escalate','label':'Eskalasi'}]),field('reviewedBy','Peninjau'),field('reviewedOn','Tanggal tinjauan','date')
   ]),
   moduleDefinition('customer-duplicate-merge-reviews','Tinjauan Penggabungan Akun Pelanggan Duplikat','DATA MASTER',[
-    field('primaryCustomerReference','Referensi akun utama'),field('duplicateCustomerReference','Referensi akun duplikat'),field('matchReason','Dasar kecocokan'),field('matchedFields','Atribut yang cocok'),
+    reference('primaryCustomerReference','Akun utama (pelanggan)','customers'),reference('duplicateCustomerReference','Akun duplikat (pelanggan)','customers'),field('matchReason','Dasar kecocokan'),field('matchedFields','Atribut yang cocok'),
     field('consentImpact','Dampak persetujuan'),field('decision','Keputusan','select',true,[{value:'merge',label:'Gabungkan'},{value:'keep_separate',label:'Pisahkan'},{value:'investigate',label:'Investigasi'}]),field('reviewedOn','Tanggal tinjauan','date'),field('notes','Catatan','text',false)
   ]),
   moduleDefinition('employee-overtime-approvals','Persetujuan Lembur Karyawan','KARYAWAN & REKRUTMEN',[

@@ -7,6 +7,6 @@ after(() => sequelize.close());
 test('integration tests run against the dedicated test database with every migration applied', async () => {
   const [[{ database }]] = await sequelize.query('SELECT current_database() AS database');
   assert.match(database, /_test$/);
-  const [rows] = await sequelize.query("SELECT id FROM schema_migrations WHERE id = '187-vat-input-invoices'");
+  const [rows] = await sequelize.query("SELECT id FROM schema_migrations WHERE id = '193-immutable-audit-history'");
   assert.equal(rows.length, 1, 'the latest migration must be applied');
 });

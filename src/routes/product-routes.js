@@ -9,6 +9,7 @@ import {
   list,
   listDataQuality,
   listBarcodeAliases,
+  lookup,
   previewImport,
   searchByImage,
   update,
@@ -25,6 +26,7 @@ const router = Router();
 
 router.param('id', validateUuidParam);
 router.get('/', optionalAuthenticate, validateQuery(requestSchemas.productList), list);
+router.get('/lookup', optionalAuthenticate, validateQuery(requestSchemas.productLookup), lookup);
 router.post('/search-by-image', optionalAuthenticate, uploadProductSearchImage, searchByImage);
 router.get('/data-quality', authenticate, authorize('admin'), validateQuery(requestSchemas.productDataQualityList), listDataQuality);
 router.post('/import-preview', authenticate, authorize('admin'), validate(requestSchemas.productImportPreview), previewImport);

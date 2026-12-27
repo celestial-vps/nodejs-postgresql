@@ -39,7 +39,15 @@ const schema = Joi.object({
   }).messages({ 'string.kafkaBrokers': '"KAFKA_BROKERS" must be a comma-separated list of host:port values' }).required(),
   KAFKA_CLIENT_ID: Joi.string().default('retail-pos'),
   KAFKA_GROUP_ID: Joi.string().default('retail-pos-payments'),
+  KAFKA_ACCOUNTING_GROUP_ID: Joi.string().default('retail-pos-accounting'),
+  // Bearer token for GET /metrics (Prometheus). Unset: the endpoint returns 404.
+  METRICS_TOKEN: Joi.string().min(24).optional(),
+  // Run cron and delivery jobs in the API process. Set false on API replicas when `npm run worker` runs them.
+  RUN_BACKGROUND_JOBS: Joi.boolean().truthy('1').falsy('0').default(true),
   JWT_ACCESS_SECRET: Joi.string().min(32).required(),
+  // Column encryption of NIK/NPWP/NITKU and their lookup hashes: base64 of 32 random bytes each, kept apart.
+  DATA_ENCRYPTION_KEY: Joi.string().optional(),
+  DATA_BLIND_INDEX_KEY: Joi.string().optional(),
   JWT_ACCESS_TTL: Joi.string().pattern(/^\d+[smhd]$/).default('15m'),
   REFRESH_TOKEN_TTL_SECONDS: Joi.number().integer().min(60).default(2592000),
   MFA_ENCRYPTION_KEY: Joi.string().optional(),
@@ -114,6 +122,11 @@ const schema = Joi.object({
   COURIER_RETRY_ATTEMPTS: Joi.number().integer().min(1).max(5).default(3),
   COURIER_API_VERSION: Joi.string().trim().max(40).allow('').default(''),
   OUTBOX_POLL_INTERVAL_MS: Joi.number().integer().min(100).default(1000),
+  // Publish attempts before an outbox event is marked dead (backoff 2^n s, capped at 1 h: 20 ≈ 10 h of retries).
+  OUTBOX_MAX_ATTEMPTS: Joi.number().integer().min(1).max(1000).default(20),
+  // Kafka consumer: attempts per message before it is sent to the dead letter topic, and the first backoff.
+  KAFKA_CONSUMER_MAX_ATTEMPTS: Joi.number().integer().min(1).max(10).default(3),
+  KAFKA_CONSUMER_RETRY_BASE_MS: Joi.number().integer().min(0).max(30000).default(500),
   DAILY_REPORT_CRON: Joi.string().default('0 21 * * *').custom((value, helpers) => (
     validateCronExpression(value) ? value : helpers.error('string.cron')
   )).messages({ 'string.cron': '"DAILY_REPORT_CRON" must be a valid cron expression' }),
@@ -243,6 +256,16 @@ if (environment.DB_POOL_MIN > environment.DB_POOL_MAX) {
   configurationErrors.push('DB_POOL_MIN: must be less than or equal to DB_POOL_MAX');
 }
 
+if (environment.NODE_ENV === 'production') {
+  for (const name of ['DATA_ENCRYPTION_KEY', 'DATA_BLIND_INDEX_KEY']) {
+    if (!environment[name] || Buffer.from(environment[name], 'base64').length !== 32) {
+      configurationErrors.push(`${name}: required in production (base64 of 32 random bytes)`);
+    }
+  }
+  if (environment.DATA_ENCRYPTION_KEY && environment.DATA_ENCRYPTION_KEY === environment.DATA_BLIND_INDEX_KEY) {
+    configurationErrors.push('DATA_BLIND_INDEX_KEY: must differ from DATA_ENCRYPTION_KEY');
+  }
+}
 if (environment.NODE_ENV === 'production' && environment.PAYMENT_PROVIDER === 'mock') {
   configurationErrors.push('PAYMENT_PROVIDER: mock payments are forbidden in production; configure a real payment gateway');
 }

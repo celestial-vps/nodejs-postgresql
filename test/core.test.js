@@ -2102,6 +2102,7 @@ function paymentFixture(status = 'waiting', {
   const notifications = [];
   const inboxNotifications = [];
   let accountingPostCount = 0;
+  const dispatchedSaleJournals = [];
   const defaultGateway = {
     async charge() {
       gatewayCalls += 1;
@@ -2130,6 +2131,10 @@ function paymentFixture(status = 'waiting', {
       assert.deepEqual(transaction, paymentTransaction);
       accountingPostCount += 1;
     },
+    saleJournalDispatcher: async (dispatchedSale, transaction) => {
+      assert.deepEqual(transaction, paymentTransaction);
+      dispatchedSaleJournals.push(dispatchedSale.id);
+    },
     loyaltyPolicyProvider: async () => loyaltyPolicy,
     loyaltyPoints,
     pushEnabled,
@@ -2146,6 +2151,7 @@ function paymentFixture(status = 'waiting', {
     getGatewayCalls: () => gatewayCalls,
     getReceiptCount: () => receiptCount,
     getAccountingPostCount: () => accountingPostCount,
+    dispatchedSaleJournals,
     notifications,
     inboxNotifications
   };
@@ -2158,7 +2164,8 @@ test('manual POS cash, QRIS and EDC settle without calling an external gateway',
     const result = await fixture.service.process({ saleId: 'sale-1' });
     assert.equal(result.status, 'done');
     assert.equal(fixture.sale.status, 'done');
-    assert.equal(fixture.getAccountingPostCount(), 1);
+    assert.equal(fixture.getAccountingPostCount(), 0);
+    assert.deepEqual(fixture.dispatchedSaleJournals, ['sale-1']);
   }
 });
 
@@ -2434,7 +2441,8 @@ test('marks successful payments done and processes a terminal sale idempotently'
   assert.equal(fixture.getGatewayCalls(), 1);
   assert.equal(fixture.getRefundCount(), 0);
   assert.equal(fixture.getReceiptCount(), 1);
-  assert.equal(fixture.getAccountingPostCount(), 1);
+  assert.equal(fixture.getAccountingPostCount(), 0);
+  assert.deepEqual(fixture.dispatchedSaleJournals, ['sale-1'], 'a repeated settle does not queue a second journal');
   assert.equal(fixture.getCompletedReservationCount(), 1);
 });
 
