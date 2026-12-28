@@ -71,6 +71,8 @@ export default function () {
   if (!created || Math.random() >= retryShare) return;
 
   const retry = postSale(body, key);
+  // Only an accepted retry can be a duplicate; a rejected one (429, 5xx) shows up in http_req_failed instead.
+  if (retry.status !== 200 && retry.status !== 202) return;
   const sameSale = retry.json('data.id') === response.json('data.id');
   if (!sameSale) duplicateSales.add(1);
   check(retry, { 'idempotent retry returns the same sale': () => sameSale });
