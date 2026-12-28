@@ -127,7 +127,9 @@ export class HrisDataRepository {
           where: { employeeId: employee.id, workDate },
           include: [{ model: HRShiftTemplate, as: 'shift' }],
           transaction,
-          lock: transaction.LOCK.UPDATE
+          // Lock only the assignment row: PostgreSQL rejects a plain FOR UPDATE on the nullable side of the
+          // LEFT JOIN to the shift template, which made every self-service check-in fail.
+          lock: { level: transaction.LOCK.UPDATE, of: HRShiftAssignment }
         });
   }
   checkInHRAttendanceRecordFindOne(HRAttendanceRecord, employee, workDate, transaction) {
