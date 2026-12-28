@@ -200,7 +200,9 @@ const migrations = [
   '190-accounting-journal-integrity',
   '191-outbox-dead-events',
   '192-encrypt-tax-identity',
-  '193-immutable-audit-history'
+  '193-immutable-audit-history',
+  '194-partition-audit-logs',
+  '195-inventory-movements-brin'
 ];
 
 try {

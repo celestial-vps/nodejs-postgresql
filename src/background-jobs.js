@@ -14,6 +14,7 @@ import { createMarketplaceSyncCron } from './services/marketplace-sync-cron.js';
 import { createWebhookDeliveryCron } from './services/webhook-delivery-cron.js';
 import { createLayawayReminderCron } from './services/layaway-reminder-cron.js';
 import { databaseBackupService } from './services/database-backup-service.js';
+import { createDatabaseMaintenanceJob } from './services/database-maintenance-cron.js';
 
 /**
  * Scheduled and queue-draining jobs that need no HTTP or Socket.IO context: email and notification delivery,
@@ -49,6 +50,7 @@ export function startBackgroundJobs() {
     track('webhook-delivery', createWebhookDeliveryCron().start());
     track('layaway-reminder', createLayawayReminderCron().start());
     track('database-backup', databaseBackupService.start());
+    track('database-maintenance', createDatabaseMaintenanceJob().start());
   } catch (error) {
     // Do not leave half the jobs running if one fails to start.
     void stopAll();

@@ -130,6 +130,7 @@ const schema = Joi.object({
   OUTBOX_POLL_INTERVAL_MS: Joi.number().integer().min(100).default(1000),
   // Publish attempts before an outbox event is marked dead (backoff 2^n s, capped at 1 h: 20 ≈ 10 h of retries).
   OUTBOX_MAX_ATTEMPTS: Joi.number().integer().min(1).max(1000).default(20),
+  OUTBOX_RETENTION_DAYS: Joi.number().integer().min(1).max(365).default(7),
   // Kafka consumer: attempts per message before it is sent to the dead letter topic, and the first backoff.
   KAFKA_CONSUMER_MAX_ATTEMPTS: Joi.number().integer().min(1).max(10).default(3),
   KAFKA_CONSUMER_RETRY_BASE_MS: Joi.number().integer().min(0).max(30000).default(500),
