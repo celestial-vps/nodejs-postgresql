@@ -6,6 +6,7 @@ import {
 } from './config/kafka.js';
 import { createDeadLetterHandler, NonRetryableMessageError } from './services/kafka-dead-letter.js';
 import { createSaleJournalHandler } from './services/sale-journal-consumer.js';
+import { kafkaTopicSpecs } from './config/kafka-topics.js';
 import { logger } from './config/logger.js';
 import { redis } from './config/redis.js';
 import { sequelize } from './config/database.js';
@@ -217,15 +218,16 @@ async function start() {
     await consumer.connect();
     await accountingConsumer.connect();
     await admin.connect();
+    // Topic durability comes from config: production runs 3 brokers with replication 3 (see kafka-topics.js).
+    // createTopics only creates missing topics; existing ones keep their settings.
     await admin.createTopics({
       waitForLeaders: true,
-      topics: [
-        { topic: PAYMENT_TOPIC, numPartitions: 3, replicationFactor: 1 },
-        { topic: SALE_COMPLETED_TOPIC, numPartitions: 3, replicationFactor: 1 },
-        // One partition is enough: DLTs are low volume and read only for inspection or replay.
-        { topic: PAYMENT_DEAD_LETTER_TOPIC, numPartitions: 1, replicationFactor: 1 },
-        { topic: SALE_COMPLETED_DEAD_LETTER_TOPIC, numPartitions: 1, replicationFactor: 1 }
-      ]
+      topics: kafkaTopicSpecs({
+        mainTopics: [PAYMENT_TOPIC, SALE_COMPLETED_TOPIC],
+        deadLetterTopics: [PAYMENT_DEAD_LETTER_TOPIC, SALE_COMPLETED_DEAD_LETTER_TOPIC],
+        partitions: config.KAFKA_TOPIC_PARTITIONS,
+        replicationFactor: config.KAFKA_REPLICATION_FACTOR
+      })
     });
     await consumer.subscribe({ topic: PAYMENT_TOPIC, fromBeginning: true });
 

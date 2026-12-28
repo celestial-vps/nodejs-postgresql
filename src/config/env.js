@@ -40,6 +40,10 @@ const schema = Joi.object({
   KAFKA_CLIENT_ID: Joi.string().default('retail-pos'),
   KAFKA_GROUP_ID: Joi.string().default('retail-pos-payments'),
   KAFKA_ACCOUNTING_GROUP_ID: Joi.string().default('retail-pos-accounting'),
+  // 1 for a single development broker; 3 in production (one broker can fail without data loss).
+  KAFKA_REPLICATION_FACTOR: Joi.number().integer().min(1).max(5).default(1),
+  // Partitions per main topic = maximum parallel consumers per group. Ordering is per key (sale id).
+  KAFKA_TOPIC_PARTITIONS: Joi.number().integer().min(1).max(64).default(3),
   // Bearer token for GET /metrics (Prometheus). Unset: the endpoint returns 404.
   METRICS_TOKEN: Joi.string().min(24).optional(),
   // Run cron and delivery jobs in the API process. Set false on API replicas when `npm run worker` runs them.
