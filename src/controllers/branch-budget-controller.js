@@ -1,3 +1,4 @@
+import { runOnReadReplica } from '../utils/read-replica.js';
 import { branchBudgetService } from '../services/branch-budget-service.js';
 import { asyncHandler } from '../utils/async-handler.js';
 import { successResponse } from '../utils/api-response.js';
@@ -13,5 +14,5 @@ export const listBranchBudgets = asyncHandler(async (request, response) => {
 });
 
 export const reportBranchBudgets = asyncHandler(async (request, response) => {
-  response.json(successResponse(await branchBudgetService.report(request.validatedQuery, request.branchIds)));
+  response.json(successResponse(await runOnReadReplica(() => branchBudgetService.report(request.validatedQuery, request.branchIds))));
 });

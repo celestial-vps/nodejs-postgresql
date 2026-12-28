@@ -1,3 +1,4 @@
+import { runOnReadReplica } from '../utils/read-replica.js';
 import { customerService } from '../services/customer-service.js';
 import { customerDto } from '../dto/customer-dto.js';
 import { asyncHandler } from '../utils/async-handler.js';
@@ -20,7 +21,7 @@ export const listCustomers = asyncHandler(async (request, response, next) => {
 });
 
 export const getCustomerRfmAnalytics = asyncHandler(async (request, response) => {
-  response.json(successResponse(await getCustomerRfm(request.validatedQuery)));
+  response.json(successResponse(await runOnReadReplica(() => getCustomerRfm(request.validatedQuery))));
 });
 
 export const getMyCustomerProfile = asyncHandler(async (request, response) => {

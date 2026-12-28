@@ -1,3 +1,4 @@
+import { runOnReadReplica } from '../utils/read-replica.js';
 import { accountingService } from '../services/accounting-service.js';
 import { accountingRecurringJournalService } from '../services/accounting-recurring-journal-service.js';
 import { accountingCloseChecklistService } from '../services/accounting-close-checklist-service.js';
@@ -148,10 +149,10 @@ export const listOpenItems = asyncHandler(async (request, response) => {
 });
 
 export const getPayablesAging = asyncHandler(async (request, response) => {
-  response.json(successResponse(await payablesAgingService.report(request.validatedQuery)));
+  response.json(successResponse(await runOnReadReplica(() => payablesAgingService.report(request.validatedQuery))));
 });
 export const getReceivablesAging = asyncHandler(async (request, response) => {
-  response.json(successResponse(await accountingService.receivablesAging(request.validatedQuery.asOf)));
+  response.json(successResponse(await runOnReadReplica(() => accountingService.receivablesAging(request.validatedQuery.asOf))));
 });
 
 export const recordReceivableFollowUp = asyncHandler(async (request, response) => {
@@ -263,5 +264,5 @@ export const reopenPeriod = asyncHandler(async (request, response) => {
 });
 
 export const report = asyncHandler(async (request, response) => {
-  response.json(successResponse(await accountingService.report(request.params.type, request.validatedQuery)));
+  response.json(successResponse(await runOnReadReplica(() => accountingService.report(request.params.type, request.validatedQuery))));
 });

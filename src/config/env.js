@@ -14,6 +14,8 @@ const schema = Joi.object({
     Joi.string().ip({ version: ['ipv4', 'ipv6'] })
   ).optional(),
   DB_PORT: Joi.number().integer().min(1).max(65535).optional(),
+  // Read replicas for heavy reports, comma separated "host[:port]". Unset: everything uses the primary.
+  DB_READ_HOSTS: Joi.string().pattern(/^\s*[\w.-]+(:\d{1,5})?(\s*,\s*[\w.-]+(:\d{1,5})?)*\s*$/).optional(),
   DB_USERNAME: Joi.string().optional(),
   DB_PASSWORD: Joi.string().allow('').optional(),
   DATABASE: Joi.string().optional(),
@@ -344,6 +346,12 @@ export const config = {
   ...environment,
   hrPayrollFinanceEnabled: environment.HR_PAYROLL_FINANCE_ENABLED,
   hrBankExportColumns: environment.HR_BANK_EXPORT_COLUMNS.split(',').map((column) => column.trim()),
+  // "host[:port]" entries; empty when no replica is configured.
+  readReplicaHosts: (environment.DB_READ_HOSTS ?? '').split(',').map((entry) => entry.trim()).filter(Boolean)
+    .map((entry) => {
+      const [host, port] = entry.split(':');
+      return { host, ...(port ? { port: Number(port) } : {}) };
+    }),
   databaseConfig: environment.DB_HOST
     ? {
         dialect: 'postgres',
