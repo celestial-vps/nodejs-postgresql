@@ -7,3 +7,5 @@ uploads/
 private/hr-documents/
 logs/
 npm-debug.log*
+# Output of the local dev server (npm run dev > .dev-server.log)
+.dev-server.log
