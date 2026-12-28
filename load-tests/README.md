@@ -16,7 +16,8 @@ environment you own, never production: checkout creates real sales and moves sto
 
 - **Tokens.** Login is rate limited (10/min), so the scripts take access tokens instead of logging in. Access tokens
   live `JWT_ACCESS_TTL` (15 min by default). For longer runs raise it in the test environment's `.env`.
-  - `CASHIER_TOKEN`: a cashier or admin with access to `WAREHOUSE_ID`.
+  - `CASHIER_TOKENS_FILE`: JSON array of tokens of cashiers/admins with access to `WAREHOUSE_ID`; each VU uses one.
+    A single `CASHIER_TOKEN` also works, but only up to ~2 requests per second (see rate limit below).
   - `ADMIN_TOKEN`: an admin (accounting reports).
   - `EMPLOYEE_TOKENS_FILE`: JSON array of tokens, one per employee user that has an HR employee record. One VU per token.
 - **Stock.** `PRODUCT_IDS` must have enough stock in `WAREHOUSE_ID` for `PEAK_RPS × duration` sales, otherwise the
@@ -24,16 +25,17 @@ environment you own, never production: checkout creates real sales and moves sto
 - **Attendance.** Check-in works once per employee per day; a second run the same day gets 409 (counted in
   `attendance_already_checked_in`, not as a failure). Use a fresh database or the next day for clean numbers.
 
-- **Rate limit.** `/api/v1` allows 120 requests per minute per client IP (`src/app.js`). From one machine every
-  VU shares one IP, so a peak test mostly measures 429s. Spread the VUs over loopback addresses with
-  `--local-ips=127.0.0.10-127.0.0.29` (each address gets its own 120/min), as the commands below do.
+- **Rate limit.** `/api/v1` allows 120 requests per minute per signed-in user, and per client IP for requests
+  without a valid token (`userOrIpKey` in `src/middleware/rate-limit.js`). A peak test therefore needs about
+  `PEAK_RPS × 60 / 100` distinct users, e.g. 12 cashier tokens for 20 requests per second. One token for every VU
+  measures 429s instead of the API.
 
 ## Running
 
 ```sh
-k6 run --local-ips=127.0.0.10-127.0.0.29 -e CASHIER_TOKEN=$TOKEN -e WAREHOUSE_ID=<uuid> -e PRODUCT_IDS=<uuid>,<uuid> -e PEAK_RPS=20 load-tests/checkout.js
-k6 run --local-ips=127.0.0.40-127.0.0.59 -e EMPLOYEE_TOKENS_FILE=./employee-tokens.json -e WINDOW=5m load-tests/attendance-peak.js
-k6 run --local-ips=127.0.0.30-127.0.0.34 -e ADMIN_TOKEN=$TOKEN -e REPORTS_PER_MINUTE=30 load-tests/balance-sheet.js
+k6 run -e CASHIER_TOKENS_FILE=./cashier-tokens.json -e WAREHOUSE_ID=<uuid> -e PRODUCT_IDS=<uuid>,<uuid> -e PEAK_RPS=20 load-tests/checkout.js
+k6 run -e EMPLOYEE_TOKENS_FILE=./employee-tokens.json -e WINDOW=5m load-tests/attendance-peak.js
+k6 run -e ADMIN_TOKEN=$TOKEN -e REPORTS_PER_MINUTE=30 load-tests/balance-sheet.js
 ```
 
 Run `checkout.js` and `balance-sheet.js` at the same time to check that month-end reports do not slow down

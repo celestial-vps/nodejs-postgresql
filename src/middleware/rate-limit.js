@@ -1,5 +1,27 @@
+import jwt from 'jsonwebtoken';
+import { config } from '../config/env.js';
 import { redis } from '../config/redis.js';
 import { AppError } from '../utils/errors.js';
+
+/**
+ * Rate-limit bucket for an API request: the signed-in user when the request carries a validly signed access token,
+ * otherwise the client IP. Per user, because the cashiers of one store usually share one public IP (NAT) and would
+ * otherwise share one bucket. The signature is checked (HMAC only, no Redis or DB): an unverified `sub` could be
+ * forged to get a fresh bucket per request. Revocation is not checked here; `authenticate` still rejects revoked
+ * tokens, and a revoked token only spends its own user's bucket.
+ */
+export function userOrIpKey(request) {
+  const header = request.headers.authorization;
+  if (typeof header === 'string' && header.startsWith('Bearer ')) {
+    try {
+      const { sub } = jwt.verify(header.slice(7), config.JWT_ACCESS_SECRET, { issuer: 'retail-pos' });
+      if (typeof sub === 'string' && sub) return `user:${sub}`;
+    } catch {
+      // Expired or invalid token: count it against the IP like an anonymous request.
+    }
+  }
+  return `ip:${request.ip}`;
+}
 
 const incrementScript = `
 local count = redis.call('INCR', KEYS[1])

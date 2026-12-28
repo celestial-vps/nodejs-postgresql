@@ -2,14 +2,22 @@
 // iterations re-send the same request with the same key (the cashier tapping "Bayar" twice or a network retry) and
 // must get the same sale back, never a second sale.
 //
-//   k6 run -e CASHIER_TOKEN=... -e WAREHOUSE_ID=... -e PRODUCT_IDS=uuid1,uuid2 load-tests/checkout.js
+//   k6 run -e CASHIER_TOKENS_FILE=./cashier-tokens.json -e WAREHOUSE_ID=... -e PRODUCT_IDS=uuid1,uuid2 load-tests/checkout.js
+// The API allows 120 requests per minute per user, so a peak needs several cashier tokens (a JSON array; each VU
+// uses one). CASHIER_TOKEN (a single token) is still accepted for runs below ~2 requests per second.
 import http from 'k6/http';
 import { check } from 'k6';
 import { Counter, Trend } from 'k6/metrics';
+import { SharedArray } from 'k6/data';
 import { uuidv4 } from 'https://jslib.k6.io/k6-utils/1.4.0/index.js';
 import { API, authHeaders, required } from './lib/config.js';
 
-const token = required('CASHIER_TOKEN');
+const tokens = new SharedArray('cashier tokens', () => {
+  if (!__ENV.CASHIER_TOKENS_FILE) return [required('CASHIER_TOKEN')];
+  const list = JSON.parse(open(__ENV.CASHIER_TOKENS_FILE));
+  if (!Array.isArray(list) || !list.length) throw new Error('CASHIER_TOKENS_FILE must be a non-empty JSON array');
+  return list;
+});
 const warehouseId = required('WAREHOUSE_ID');
 const productIds = required('PRODUCT_IDS').split(',').map((id) => id.trim()).filter(Boolean);
 const peakRate = Number(__ENV.PEAK_RPS || 20);
@@ -54,7 +62,7 @@ function saleBody() {
 
 function postSale(body, key) {
   return http.post(`${API}/sales`, body, {
-    headers: authHeaders(token, { 'Idempotency-Key': key }),
+    headers: authHeaders(tokens[(__VU - 1) % tokens.length], { 'Idempotency-Key': key }),
     tags: { name: 'POST /sales' }
   });
 }

@@ -7,7 +7,7 @@ import { config } from './config/env.js';
 import { logger } from './config/logger.js';
 import { redis } from './config/redis.js';
 import { sequelize } from './config/database.js';
-import { redisRateLimit } from './middleware/rate-limit.js';
+import { redisRateLimit, userOrIpKey } from './middleware/rate-limit.js';
 import { errorHandler } from './middleware/error-handler.js';
 import { AppError } from './utils/errors.js';
 import authRoutes from './routes/auth-routes.js';
@@ -166,7 +166,8 @@ export function createApp() {
     response.set('Cache-Control', 'no-store');
     next();
   });
-  app.use('/api/v1', redisRateLimit({ keyPrefix: 'rate:api', limit: 120, windowSeconds: 60 }));
+  // 120 requests per minute per signed-in user (per IP for anonymous requests); see userOrIpKey.
+  app.use('/api/v1', redisRateLimit({ keyPrefix: 'rate:api', limit: 120, windowSeconds: 60, key: userOrIpKey }));
   app.use('/api/v1/auth', authRoutes);
   app.use('/api/v1/navigation', navigationRoutes);
   app.use('/api/v1/audit-logs', auditLogRoutes);
