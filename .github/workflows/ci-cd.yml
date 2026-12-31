@@ -8,7 +8,6 @@ on:
 
 permissions:
   contents: read
-  packages: write
 
 concurrency:
   group: pos-${{ github.ref }}
@@ -24,7 +23,7 @@ jobs:
         env:
           POSTGRES_USER: postgres
           POSTGRES_PASSWORD: postgres_test_password
-          POSTGRES_DB: retail_pos_test
+          POSTGRES_DB: node_posdb_test
         ports:
           - 5432:5432
         options: >-
@@ -33,17 +32,40 @@ jobs:
           --health-timeout 5s
           --health-retries 5
 
+      redis:
+        image: redis:7
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
     env:
       NODE_ENV: test
-      DATABASE_URL: postgresql://postgres:postgres_test_password@localhost:5432/retail_pos_test
-      PGHOST: localhost
-      PGPORT: 5432
-      PGUSER: postgres
-      PGPASSWORD: postgres_test_password
-      PGDATABASE: retail_pos_test
-      KAFKA_BROKERS: localhost:9092
-      JWT_ACCESS_SECRET: test-jwt-access-secret-key-minimum-32-chars
-      JWT_REFRESH_SECRET: test-jwt-refresh-secret-key-minimum-32-chars
+      DB_HOST: localhost
+      DB_PORT: 5432
+      DB_USERNAME: postgres
+      DB_PASSWORD: postgres_test_password
+      DATABASE: node_posdb_test
+      DB_DIALECT: postgres
+      REDIS_HOST: localhost
+      REDIS_PORT: 6379
+      KAFKA_BROKERS: 127.0.0.1:9092
+      KAFKA_CLIENT_ID: retail-pos-test
+      KAFKA_GROUP_ID: retail-pos-payments-test
+      JWT_ACCESS_SECRET: test-jwt-access-secret-minimum-32-characters
+      JWT_ACCESS_TTL: 15m
+      REFRESH_TOKEN_TTL_SECONDS: 2592000
+      CORS_ORIGINS: http://localhost:5173,http://localhost:4200
+      PAYMENT_PROVIDER: mock
+      MOCK_PAYMENT_FAILURE_RATE: 0
+      ADMIN_NAME: Store Administrator
+      ADMIN_EMAIL: admin@example.com
+      ADMIN_PASSWORD: TestPassword123!
+      DATA_ENCRYPTION_KEY: dGVzdC1kYXRhLWVuY3J5cHRpb24ta2V5LTMyLWJ5dGVzIQ==
+      DATA_BLIND_INDEX_KEY: dGVzdC1kYXRhLWJsaW5kLWluZGV4LWtleS0zMi1ieXRlcyE=
 
     steps:
       - uses: actions/checkout@v4
@@ -52,37 +74,13 @@ jobs:
           node-version: 20
           cache: npm
       - run: npm ci
-      - run: node --test "test/**/*.test.js"
+      - run: node --test test/
       - name: Check JavaScript syntax
         run: find src scripts test -name '*.js' -print0 | xargs -0 -n1 node --check
-      - name: Build production image
-        run: docker build -t retail-pos:${{ github.sha }} .
 
-  publish:
+  deploy:
     if: github.event_name == 'push'
     needs: test
-    runs-on: ubuntu-latest
-    outputs:
-      image: ${{ steps.image.outputs.name }}
-    steps:
-      - uses: actions/checkout@v4
-      - name: Set image name
-        id: image
-        run: echo "name=ghcr.io/$(echo '${{ github.repository }}' | tr '[:upper:]' '[:lower:]'):${{ github.sha }}" >> "$GITHUB_OUTPUT"
-      - uses: docker/login-action@v3
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-      - uses: docker/build-push-action@v6
-        with:
-          context: .
-          push: true
-          tags: ${{ steps.image.outputs.name }}
-
-  deploy-staging:
-    if: github.event_name == 'push'
-    needs: publish
     runs-on: ubuntu-latest
     steps:
       - name: Configure SSH
@@ -92,11 +90,10 @@ jobs:
           install -m 700 -d ~/.ssh
           printf '%s\n' "$SERVER_SSH_KEY" > ~/.ssh/id_ed25519
           chmod 600 ~/.ssh/id_ed25519
-      - name: Deploy through VPS SSH
+      - name: Deploy to Ubuntu VM via SSH
         env:
           SERVER_HOST: ${{ secrets.SERVER_HOST }}
           SERVER_USER: ${{ secrets.SERVER_USER }}
-          IMAGE: ${{ needs.publish.outputs.image }}
         run: |
           ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new "$SERVER_USER@$SERVER_HOST" \
-            "docker pull '$IMAGE' && docker stop pos-api || true && docker rm pos-api || true && docker run -d --name pos-api --restart unless-stopped -p 3000:3000 '$IMAGE'"
+            "cd /var/www/retail-pos-api && git pull origin main && npm ci --omit=dev && pm2 restart pos-api"
