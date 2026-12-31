@@ -103,13 +103,13 @@ jobs:
   deploy:
     if: github.event_name == 'push'
     needs: test
-    # Gunakan self-hosted jika runner terpasang di VM Ubuntu Proxmox
     runs-on: self-hosted
     steps:
       - name: Deploy to Local Ubuntu VM
         run: |
-          cd /var/www/retail-pos-api
+          export PATH=$PATH:/usr/local/bin:~/.nvm/versions/node/$(node -v)/bin
+          cd /var/www/nodejs-postgresql
           git pull origin main
           npm ci --omit=dev
-          node --env-file=.env scripts/migrate.js
-          pm2 restart pos-api
+          npm run db:migrate
+          pm2 restart all
