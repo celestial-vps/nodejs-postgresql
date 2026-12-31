@@ -74,6 +74,8 @@ jobs:
           node-version: 20
           cache: npm
       - run: npm ci
+      - name: Run Database Migrations
+        run: npm run migrate
       - run: node --test test/
       - name: Check JavaScript syntax
         run: find src scripts test -name '*.js' -print0 | xargs -0 -n1 node --check
@@ -96,4 +98,4 @@ jobs:
           SERVER_USER: ${{ secrets.SERVER_USER }}
         run: |
           ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new "$SERVER_USER@$SERVER_HOST" \
-            "cd /var/www/retail-pos-api && git pull origin main && npm ci --omit=dev && pm2 restart pos-api"
+            "cd /var/www/retail-pos-api && git pull origin main && npm ci --omit=dev && npm run migrate && pm2 restart pos-api"
